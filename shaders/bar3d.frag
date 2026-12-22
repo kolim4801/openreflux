@@ -26,6 +26,7 @@ const int u_room_id = 0;
 const bool u_has_restroom_tex = false;
 const bool u_use_prologue_spot = false;
 const int u_duel_spot_count = 0;
+const float u_duel_fg_z = -1000.0;
 #else
 uniform bool u_mobile_layout;
 uniform bool u_bar_lighting;
@@ -40,6 +41,7 @@ uniform int u_restroom_candles;
 uniform sampler2D u_restroom_tiles;
 uniform bool u_use_prologue_spot;
 uniform int u_duel_spot_count;
+uniform float u_duel_fg_z;
 #endif
 
 in vec2 v_uv;
@@ -187,14 +189,11 @@ vec3 bar_finish(vec3 rgb, bool emissive) {
     return graded;
 }
 
-vec3 duel_backdrop_fade(vec3 col) {
-    float back_fade = 1.0 - smoothstep(-2.85, -2.15, v_pos.z);
-    float wall_glow = exp(-0.18 * v_pos.x * v_pos.x - 0.55 * (v_pos.y - 1.35) * (v_pos.y - 1.35));
-    vec3 duel_wall = vec3(0.022, 0.004, 0.012) + vec3(0.13, 0.026, 0.062) * wall_glow;
-    return mix(col, duel_wall, back_fade);
-}
-
 void main() {
+#ifndef RFX_FREE_MOBILE_BAR
+    if (u_duel_fg_z > -100.0 && (v_pos.z < u_duel_fg_z || v_pos.y > 1.68 || abs(v_pos.x) > 2.35))
+        discard;
+#endif
     if (u_shaft_part != 0) {
         if (u_shaft_part == 1) {
             float height = clamp((v_pos.y - u_shaft_profile.x) / (u_shaft_profile.y - u_shaft_profile.x), 0.0, 1.0);
@@ -221,7 +220,7 @@ void main() {
         if ((flags & 1) != 0 && diffuse.a < 0.5) discard;
 #endif
         if ((flags & 4) != 0) {
-            vec3 radiance = base_tint * diffuse.rgb * (u_duel_spot_count > 0 ? 0.010 : 0.32);
+            vec3 radiance = base_tint * diffuse.rgb * 0.32;
             vec3 compression = radiance;
             if (u_bar_look == 1) {
                 // A shared highlight limit preserves the tint of the installed light planes.
@@ -230,7 +229,6 @@ void main() {
             }
             vec3 glow = pow(radiance / (1.0 + compression), vec3(1.0 / 2.2));
             vec3 out_glow = room_atmosphere(glow, v_pos);
-            if (u_duel_spot_count > 0) out_glow = duel_backdrop_fade(out_glow);
             frag_color = vec4(bar_finish(out_glow, true), 1.0);
             return;
         }
@@ -288,7 +286,6 @@ void main() {
         if (u_entry_detail != 0 && (flags & 2) == 0)
             lit = entry_surface(lit, albedo);
         if (u_use_prologue_spot) lit = spotlight(lit, albedo);
-        if (u_duel_spot_count > 0) lit = duel_backdrop_fade(lit);
         vec3 ambient = u_has_room_fog ? room_atmosphere(lit, v_pos) : mix(lit, fog_color, fog);
         float coverage = 1.0;
         int hint_slot = (flags >> 8) & 3;

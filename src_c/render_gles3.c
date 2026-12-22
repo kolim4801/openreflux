@@ -265,6 +265,8 @@ struct rfx_render_ctx {
     struct duel_view duel;
     GLuint duel_backdrop, tray_texture;
     GLuint duel_table_backdrop, duel_lineup_backdrop;
+    GLuint duel_pick_backdrop, duel_fg_table, duel_pick_fg, duel_table_fg;
+    bool duel_fg_pass;
     struct bar_framebuffer scene_target;
     struct bar_bloom bloom;
     float soul_hint_profile[8], soul_focus_profile[8];
@@ -458,6 +460,11 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     c->gl_ready = true;
     c->ui = PROGRAM(rfx_ui_sdf_vert, rfx_ui_sdf_frag, false);
     c->bar = PROGRAM(rfx_bar3d_vert, rfx_bar3d_frag, false);
+    if (c->bar) {
+        glUseProgram(c->bar);
+        GLint duel_fg_z = glGetUniformLocation(c->bar, "u_duel_fg_z");
+        if (duel_fg_z >= 0) glUniform1f(duel_fg_z, -1000.0f);
+    }
     c->video = PROGRAM(rfx_video_drunk_vert, rfx_video_drunk_frag, false);
     if (!c->ui || !c->bar || !c->video) { rfx_render_shutdown(c); return false; }
     c->bloom.program = PROGRAM(rfx_bar_bloom_vert, rfx_bar_bloom_frag, false);
@@ -847,9 +854,13 @@ static void release_bar_layout(rfx_render_ctx_t *c)
     c->bar_shadow_volume = 0;
     if (c->bar_gallery_light) glDeleteTextures(1, &c->bar_gallery_light);
     c->bar_gallery_light = 0;
-    const GLuint duel_textures[] = {c->duel_backdrop, c->duel_table_backdrop, c->duel_lineup_backdrop};
-    glDeleteTextures(3, duel_textures);
-    c->duel_backdrop = c->duel_table_backdrop = c->duel_lineup_backdrop = 0;
+    const GLuint duel_textures[] = {
+        c->duel_backdrop, c->duel_pick_backdrop, c->duel_table_backdrop,
+        c->duel_fg_table, c->duel_pick_fg, c->duel_table_fg,
+    };
+    glDeleteTextures(6, duel_textures);
+    c->duel_backdrop = c->duel_pick_backdrop = c->duel_table_backdrop = c->duel_lineup_backdrop = 0;
+    c->duel_fg_table = c->duel_pick_fg = c->duel_table_fg = 0;
     c->duel_cache_failed = false;
     c->duel = (struct duel_view){0};
 }
@@ -2460,13 +2471,12 @@ static void draw_first_win_text(rfx_render_ctx_t *c, uint8_t line, bool at_table
 static void draw_duel_subtitle(rfx_render_ctx_t *c, GLuint texture, float w, float h, float y)
 {
     const float x = (1280.f - w) / 2.f;
-    ui_shape(x - 12.f, y - 2.f, w + 24.f, h + 4.f, .025f, .015f, .025f, .62f,
-             (h + 4.f) / 2.f, 0, 0);
-    const float offsets[][2] = {{-1.6f, -1.6f}, {1.6f, -1.6f}, {-1.6f, 1.6f}, {1.6f, 1.6f}, {0, 0}};
-    for (unsigned i = 0; i < 5; ++i) {
-        const float tone = i == 4 ? 1.f : 0.f;
+    const float offsets[][2] = {{-1.6f, -1.6f}, {1.6f, -1.6f}, {-1.6f, 1.6f}, {1.6f, 1.6f},
+                                {1.5f, 2.2f}, {0, 0}};
+    for (unsigned i = 0; i < 6; ++i) {
+        const float tone = i == 5 ? 1.f : 0.f;
         const float instance[] = {x + offsets[i][0], y + offsets[i][1], w, h,
-                                  tone, tone, tone, 1.f, 0, 0, 0, 5};
+                                  tone, tone, tone, i == 4 ? .55f : 1.f, 0, 0, 0, 5};
         memcpy(ui_verts + ui_count++ * 12, instance, sizeof instance);
     }
     flush_ui(c, 1280, 720, texture);
@@ -2637,9 +2647,8 @@ void rfx_render_set_ending_scene(rfx_render_ctx_t *c, rfx_ending_scene_t scene)
 }
 
 static void set_bar_lighting(const rfx_render_ctx_t *c, const rfx_render_state_t *s,
-                             GLuint bar, int bar_look)
+                             GLuint bar, int bar_look, bool shadows, bool duel)
 {
-    const bool shadows = bar_look == 1;
     glUniform1i(glGetUniformLocation(bar, "u_tex_array"), 2);
     glUniform1i(glGetUniformLocation(bar, "u_shadow_volume"), 3);
     glUniform1i(glGetUniformLocation(bar, "u_entry_normals"), 4);
@@ -2662,9 +2671,13 @@ static void set_bar_lighting(const rfx_render_ctx_t *c, const rfx_render_state_t
         GLint viewport[4];
         glGetIntegerv(GL_VIEWPORT,viewport);
         if (bar_look == 1) {
-            float eye_height = c->bar_navigation ? c->bar_eye_height : 1.45f;
-            glUniform3f(glGetUniformLocation(bar, "u_view_eye"),
-                        s->cam_pos[0], s->cam_pos[1] + eye_height, s->cam_pos[2]);
+            GLint eye_field = glGetUniformLocation(bar, "u_view_eye");
+            if (duel) {
+                glUniform3fv(eye_field, 1, c->duel.eye);
+            } else {
+                float eye_height = c->bar_navigation ? c->bar_eye_height : 1.45f;
+                glUniform3f(eye_field, s->cam_pos[0], s->cam_pos[1] + eye_height, s->cam_pos[2]);
+            }
         }
         glUniform4f(glGetUniformLocation(bar, "u_bar_viewport"),
                     (float)viewport[0],(float)viewport[1],1.0f / viewport[2],1.0f / viewport[3]);
@@ -2769,12 +2782,13 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
     struct mesh *m=&c->meshes[id];
     const bool layout = id == 0 && c->bar_layout.uploaded_batches > 0;
     if (!layout && !m->vao) return;
-    const bool shadows = layout && c->bar_shadow_volume && !duel && !s->prologue_light;
+    const bool shadows = layout && c->bar_shadow_volume &&
+        (duel ? c->bar_layout.lighting : !s->prologue_light);
     const bool show_passage = layout && !duel && !s->prologue_light &&
         c->bar_search_passage.uploaded_batches;
     const bool mobile_passage = !show_passage || c->bar_search_passage.mobile;
-    GLuint bar = shadows && c->bar_layout.mobile && c->bar_layout.lighting && mobile_passage && c->free_mobile_bar
-        ? c->free_mobile_bar : c->bar;
+    GLuint bar = !duel && shadows && c->bar_layout.mobile && c->bar_layout.lighting &&
+        mobile_passage && c->free_mobile_bar ? c->free_mobile_bar : c->bar;
     float mvp[16];
     if (duel) {
         const struct duel_view *view = &c->duel;
@@ -2792,7 +2806,7 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
             glUniformMatrix4fv(glGetUniformLocation(program, "u_mvp"), 1, GL_FALSE, mvp);
             glUniform2f(glGetUniformLocation(program, "u_fog_range"), .985f, 1.0f);
             set_room_fog(c, s, program, true);
-            set_bar_lighting(c, s, program, 1);
+            set_bar_lighting(c, s, program, 1, shadows, false);
         }
         float planes[6][4];
         bar_view_planes(planes, mvp);
@@ -2803,13 +2817,10 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
         return;
     }
     glUseProgram(bar);
-    glUniform1i(glGetUniformLocation(bar,"u_duel_spot_count"),duel ? (GLint)c->duel.spot_count : 0);
-    if (duel) {
-        glUniform4fv(glGetUniformLocation(bar,"u_duel_sun_color"),1,c->duel.sun_color);
-        glUniform4fv(glGetUniformLocation(bar,"u_duel_sun_direction"),1,c->duel.sun_direction);
-        glUniform4fv(glGetUniformLocation(bar,"u_duel_spots[0]"),(GLsizei)(3 * c->duel.spot_count),
-                     &c->duel.spots[0][0][0]);
-    }
+    GLint duel_fg_z = glGetUniformLocation(bar, "u_duel_fg_z");
+    if (duel_fg_z >= 0)
+        glUniform1f(duel_fg_z, duel && c->duel_fg_pass ? -2.05f : -1000.0f);
+    glUniform1i(glGetUniformLocation(bar,"u_duel_spot_count"),0);
     glUniformMatrix4fv(glGetUniformLocation(bar,"u_mvp"),1,GL_FALSE,mvp);
     glUniform1f(glGetUniformLocation(bar,"u_time"),time_sec);
     glUniform1i(glGetUniformLocation(bar,"u_room_id"),(GLint)id);
@@ -2839,8 +2850,9 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
         glUniform3fv(glGetUniformLocation(bar, "u_spot_color"), 1, p + 3);
         glUniform3fv(glGetUniformLocation(bar, "u_spot_cone"), 1, p + 6);
     }
-    const int bar_look = shadows ? 1 : layout && c->prologue_light && s->prologue_light == 1 ? 2 : 0;
-    set_bar_lighting(c, s, bar, bar_look);
+    const int bar_look = duel ? (c->bar_layout.lighting ? 1 : 0) :
+        shadows ? 1 : layout && c->prologue_light && s->prologue_light == 1 ? 2 : 0;
+    set_bar_lighting(c, s, bar, bar_look, shadows, duel);
     GLint is_prop = glGetUniformLocation(bar, "u_is_prop");
     if (layout) {
         glUniform1i(is_prop, 1);
@@ -2859,6 +2871,7 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
             draw_bar_geometry(bar,&c->bar_entry,0,false,
                               c->bar_entry.surface_normals ? SURFACE_ENTRY : SURFACE_NONE,planes);
         }
+        if (duel && c->duel_fg_pass && duel_fg_z >= 0) glUniform1f(duel_fg_z, -1000.0f);
         return;
     }
     glUniform1i(glGetUniformLocation(bar, "u_mobile_layout"),0);
@@ -2889,7 +2902,12 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
         glDrawElements(GL_TRIANGLES, prop->count, GL_UNSIGNED_SHORT, 0);
     }
 }
-static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, GLuint *out_tex)
+static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect,
+                          const GLint viewport[4]);
+static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s,
+                               const float room[16], float time);
+
+static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, bool fg_only, GLuint *out_tex)
 {
     enum { WIDTH = 1280, HEIGHT = 720 };
     GLint draw, read, renderbuffer, viewport[4];
@@ -2913,14 +2931,32 @@ static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, GLu
         glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
         const rfx_render_state_t view = {.scene_mode = RFX_SCENE_BAR3D};
         const struct duel_view orig = c->duel;
+        const float aspect = (float)WIDTH / HEIGHT;
+        const bool soul_hints = c->soul_hints_active;
         c->duel = *dv;
+        c->soul_hints_active = false;
+        c->duel_fg_pass = fg_only;
         glViewport(0,0,WIDTH,HEIGHT);
-        glClearColor(.06f,.01f,.025f,1);
+        if (fg_only) glClearColor(0,0,0,0);
+        else glClearColor(.01f,.005f,.01f,1);
+        glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
         glDepthMask(GL_TRUE);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        scene3d(c,&view,(float)WIDTH / HEIGHT,0,true,0);
+        scene3d(c,&view,aspect,0,true,0);
+        c->duel_fg_pass = false;
+        const bool scene_ok = glGetError() == GL_NO_ERROR;
+        if (fg_only) {
+            float mvp[16];
+            view_projection(mvp,dv->eye,dv->yaw,dv->pitch,1.0f / tanf(dv->fov * 0.00872664626f),aspect);
+            draw_bar_flames_mvp(c,&view,mvp,.4f);
+        } else if (scene_ok && c->bloom.program) {
+            draw_bar_bloom(c,&view,aspect,(const GLint[4]){0,0,WIDTH,HEIGHT});
+        }
+        glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        glDisable(GL_BLEND);
+        c->soul_hints_active = soul_hints;
         c->duel = orig;
-        if (glGetError() == GL_NO_ERROR) *out_tex = texture;
+        if (glGetError() == GL_NO_ERROR && scene_ok) *out_tex = texture;
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,(GLuint)draw);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,(GLuint)read);
@@ -2933,18 +2969,31 @@ static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, GLu
 
 static void cache_duel_backdrop(rfx_render_ctx_t *c)
 {
-    if (c->duel_backdrop || c->duel_cache_failed || !c->duel.spot_count ||
+    if (c->duel_backdrop || c->duel_cache_failed || c->duel.fov < 35.0f ||
         !c->bar_layout.uploaded_batches) return;
     const struct duel_view orig = c->duel;
+    struct duel_view eye_level = orig;
+    eye_level.pitch = orig.pitch - 0.055f;
+    eye_level.fov = 68.0f;
+    struct duel_view pick = orig;
+    pick.eye[1] = orig.eye[1] + 0.02f;
+    pick.eye[2] = orig.eye[2] - 0.06f;
+    pick.pitch = orig.pitch - 0.180f;
+    pick.fov = 66.0f;
     struct duel_view table = orig;
-    table.eye[1] = orig.eye[1] + 0.02f;
-    table.eye[2] = orig.eye[2] - 0.08f;
-    table.pitch = orig.pitch - 0.24f;
-    table.fov = 50.0f;
-    render_duel_tex(c,&orig,&c->duel_backdrop);
-    render_duel_tex(c,&table,&c->duel_table_backdrop);
-    render_duel_tex(c,&orig,&c->duel_lineup_backdrop);
-    if (!c->duel_backdrop || !c->duel_table_backdrop || !c->duel_lineup_backdrop) {
+    table.eye[1] = orig.eye[1] + 0.04f;
+    table.eye[2] = orig.eye[2] - 0.14f;
+    table.pitch = orig.pitch - 0.373f;
+    table.fov = 56.0f;
+    render_duel_tex(c,&eye_level,false,&c->duel_backdrop);
+    render_duel_tex(c,&eye_level,true,&c->duel_fg_table);
+    render_duel_tex(c,&pick,false,&c->duel_pick_backdrop);
+    render_duel_tex(c,&pick,true,&c->duel_pick_fg);
+    render_duel_tex(c,&table,false,&c->duel_table_backdrop);
+    render_duel_tex(c,&table,true,&c->duel_table_fg);
+    c->duel_lineup_backdrop = c->duel_backdrop;
+    if (!c->duel_backdrop || !c->duel_pick_backdrop || !c->duel_table_backdrop ||
+        !c->duel_fg_table || !c->duel_pick_fg || !c->duel_table_fg) {
         c->duel_cache_failed = true;
         fprintf(stderr,"render: duel backdrop cache incomplete\n");
     }
@@ -3163,11 +3212,10 @@ static void draw_sprite_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s, 
                      glGetUniformLocation(c->video, "u_video_uv_rect"), room, world, uv);
 }
 
-static void draw_bar_flames(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect, float time)
+static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s,
+                               const float room[16], float time)
 {
     if (!c->flames.texture) return;
-    float room[16];
-    room_projection(c, room, s, aspect);
     float fps = c->flames.fps, ticks = (float)c->flames.ticks;
     float elapsed = fmodf(fmaxf(time,0), ticks / fps) * fps;
     unsigned order[32];
@@ -3209,6 +3257,13 @@ static void draw_bar_flames(rfx_render_ctx_t *c, const rfx_render_state_t *s, fl
     }
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
+}
+
+static void draw_bar_flames(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect, float time)
+{
+    float room[16];
+    room_projection(c, room, s, aspect);
+    draw_bar_flames_mvp(c, s, room, time);
 }
 
 static void draw_restroom_flames(rfx_render_ctx_t *c, const rfx_render_state_t *s,
@@ -3829,8 +3884,8 @@ static int tray_slot_tile(const rfx_render_ctx_t *c,const rfx_hud_state_t *h,
         unsigned id = h->tray_drink_ids[slot];
         if ((h->tray_revealed_mask & (1u << slot)) && id && id <= TRAY_BOTTLES) return (int)id - 1;
     }
-    if (h->match_phase == RFX_PHASE_GLASS_PICK || h->match_phase == RFX_PHASE_PREP_CARDS)
-        return clips[TRAY_LOOP].first;
+    if (h->match_phase == RFX_PHASE_GLASS_PICK && slot == (unsigned)motion->focus && clips[TRAY_SELECTED].count)
+        return tray_frame(&clips[TRAY_SELECTED],now - motion->focus_start,true);
     int tile = tray_frame(&clips[TRAY_START],now - motion->start,false);
     if (tile >= 0 && h->match_phase != RFX_PHASE_LINEUP_AND_CHANGE) return tile;
     float start_length = (float)clips[TRAY_START].count / clips[TRAY_START].fps;
@@ -3889,47 +3944,57 @@ static void draw_rune_coaster(float cx, float cy)
 
 static float tray_slot_x(unsigned phase, unsigned count, unsigned slot)
 {
-    float spacing = phase == RFX_PHASE_LINEUP_AND_CHANGE ? (count <= 3 ? 78.f : count == 4 ? 74.f : 68.f) :
-        phase == RFX_PHASE_GLASS_PICK ? 195.f : phase == RFX_PHASE_PREP_CARDS ? 175.f : 220.f;
+    float spacing = phase == RFX_PHASE_LINEUP_AND_CHANGE ? (count <= 3 ? 96.f : count == 4 ? 84.f : 74.f) :
+        phase == RFX_PHASE_GLASS_PICK ? 195.f : phase == RFX_PHASE_PREP_CARDS ? 172.f : 185.f;
     return 640 + (slot - ((float)count - 1) / 2) * spacing;
 }
 
 static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned count,
-                          unsigned cursor,float now)
+                          unsigned cursor,float now,bool toast_mode)
 {
     bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
     bool glass_pick = h->match_phase == RFX_PHASE_GLASS_PICK;
     bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
     if (lineup) {
-        float shelf_w = count <= 3 ? 308.f : 356.f;
+        float shelf_w = count <= 3 ? 352.f : 420.f;
         float sx = 640.f - shelf_w * 0.5f;
         for (unsigned i = 0; i < 2; ++i) {
             float x = i == 0 ? sx + 10 : sx + shelf_w - 20;
-            rect(x,0,10,426,.07f,.06f,.08f,1);
-            for (unsigned y = 0; y < 426; y += 14) {
-                float shade = (y / 14) % 2 ? .08f : .16f;
-                rect(x+1,y,8,4,shade,shade,shade,1);
+            for (unsigned y = 0; y < 426; y += 18) {
+                if ((y / 18) % 2 == 0) {
+                    ui_shape(x,y,12,22,.11f,.10f,.13f,1,6,3.0f,0);
+                    rect(x+2,y+4,1.5f,10,.46f,.42f,.48f,.55f);
+                } else {
+                    rect(x+4.5f,y+2,3,18,.08f,.07f,.10f,1);
+                    rect(x+5.5f,y+4,1,14,.42f,.38f,.44f,.5f);
+                }
             }
-            rect(x + (i == 0 ? 8 : 0),0,2,426,.40f,.25f,.25f,.30f);
         }
-        rect(sx,424,shelf_w,12,.12f,.075f,.08f,.98f);
-        rect(sx+18,424,shelf_w-36,2.5f,.90f,.84f,.86f,.86f);
-        rect(536,424,208,2.0f,1.0f,.96f,.97f,.76f);
+        if (c->ui_chrome[62]) draw_chrome(c,62,sx,422,shelf_w,16,.88f,.82f,.86f,1);
+        else rect(sx,424,shelf_w,12,.12f,.075f,.08f,.98f);
+        rect(sx+16,422,shelf_w-32,2.5f,.92f,.86f,.88f,.88f);
     }
-    if (glass_pick || prep) {
-        if (!c->duel_table_backdrop) draw_chrome(c,63,240,500,800,76,.55f,.49f,.57f,1);
+    if (glass_pick || prep || toast_mode) {
+        GLuint table = toast_mode ? c->duel_fg_table : glass_pick ? c->duel_pick_backdrop : c->duel_table_backdrop;
+        if (!table) draw_chrome(c,63,240,500,800,76,.55f,.49f,.57f,1);
+        float base_y = toast_mode ? 634.f : glass_pick ? 546.f : 372.f;
         for (unsigned i = 0; i < count; ++i) {
             if (h->tray_consumed_mask & (1u << i)) continue;
             float cx = tray_slot_x(h->match_phase,count,i);
-            float base_y = glass_pick ? 544.f : 386.f;
             draw_tex_mode(c,c->white,cx-52,base_y-10,104,26,1.0f,.72f,.84f,.14f,2.6f,0,2.0f,14.0f);
-            if (glass_pick && (h->tray_revealed_mask & (1u << i))) {
+            if (h->tray_revealed_mask & (1u << i)) {
+                float cy = base_y + 2.f;
                 if (c->ui_chrome[95]) {
-                    draw_tex_mode(c,c->white,cx-94,524,188,60,.86f,.90f,1.0f,.34f,2.2f,0,2.0f,14.0f);
-                    draw_tex_mode(c,c->ui_chrome[95],cx-74,532,148,44,1.15f,1.15f,1.22f,1.0f,0,0,0,15.0f);
+                    float rune_w = toast_mode || glass_pick ? 148.f : 118.f;
+                    float rune_h = toast_mode || glass_pick ? 44.f : 36.f;
+                    draw_tex_mode(c,c->white,cx-rune_w/2-20,cy-rune_h/2-8,rune_w+40,rune_h+16,
+                                  .86f,.90f,1.0f,.34f,2.2f,0,2.0f,14.0f);
+                    draw_tex_mode(c,c->ui_chrome[95],cx-rune_w/2,cy-rune_h/2,rune_w,rune_h,
+                                  1.15f,1.15f,1.22f,1.0f,0,0,0,15.0f);
                 }
-                else draw_rune_coaster(cx,548);
+                else draw_rune_coaster(cx,cy);
             }
+            ui_shape(cx-34,base_y-4,68,12,0,0,0,.38f,6,0,0);
         }
     }
     if (!c->tray_texture) return;
@@ -3939,9 +4004,9 @@ static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned 
         int tile = tray_slot_tile(c,h,i,now);
         if (tile < 0) continue;
         float cx = tray_slot_x(h->match_phase,count,i);
-        float size = lineup ? 256.f : glass_pick ? 160.f : prep ? 132.f : 200.f;
-        float y = lineup ? 176.f : glass_pick ? 408.f : prep ? 258.f : 340.f;
-        float light_mode = lineup ? 1.0f : (glass_pick || prep) ? 2.0f : 0.0f;
+        float size = lineup ? 256.f : toast_mode ? 138.f : glass_pick ? 152.f : prep ? 128.f : 200.f;
+        float y = lineup ? 176.f : toast_mode ? 514.f : glass_pick ? 418.f : prep ? 266.f : 340.f;
+        float light_mode = lineup ? 1.0f : 2.0f;
         tray_tile(tile,cx-size/2,y,size,size,light_mode);
     }
     if (ui_count) flush_ui(c,1280,720,c->tray_texture);
@@ -3965,13 +4030,14 @@ static void tabletop_text(rfx_render_ctx_t *c, unsigned font, float cx, float y,
     }
 }
 
-static void menu_badge(rfx_render_ctx_t *c)
+static void menu_badge_at(rfx_render_ctx_t *c, float x, float y)
 {
-    rect(38,28,60,32,1,1,1,1);
-    rect(39.5f,29.5f,57,29,0,0,0,1);
-    for (unsigned i = 0; i < 3; ++i) rect(46,37+6*i,30,2.5f,1,1,1,1);
-    draw_keycap(c,82,36,32,22,"ESC");
+    rect(x,y,60,32,1,1,1,1);
+    rect(x+1.5f,y+1.5f,57,29,0,0,0,1);
+    for (unsigned i = 0; i < 3; ++i) rect(x+8,y+9+6*i,30,2.5f,1,1,1,1);
+    draw_keycap(c,x+44,y+8,32,22,"ESC");
 }
+static void menu_badge(rfx_render_ctx_t *c) { menu_badge_at(c, 38.f, 28.f); }
 
 static int rule_icon_slot(uint8_t rule_id)
 {
@@ -4000,19 +4066,39 @@ static void duel_help_badge(rfx_render_ctx_t *c, float cx, float cy)
 static void draw_rule_crest(unsigned gauge)
 {
     for (unsigned i = 0; i < 2; ++i) {
-        float cx = 1083 + 66*i;
-        ui_shape(cx-16,76,32,32,.09f,.055f,.085f,1,14,5,0);
-        ui_shape(cx-13,88,26,11,.09f,.055f,.085f,1,4,0,0);
+        static const float segments[6][4] = {
+            {1090,60,10,10}, {1082,58,10,9}, {1074,60,10,9},
+            {1068,65,9,10}, {1066,73,8,10}, {1069,81,7,11}
+        };
+        for (unsigned j = 0; j < 6; ++j) {
+            float x = i == 0 ? segments[j][0] : 2232 - segments[j][0] - segments[j][2];
+            float y = segments[j][1], w = segments[j][2], h = segments[j][3];
+            ui_shape(x,y,w,h,.12f,.09f,.12f,1,h/2,0,0);
+            ui_shape(x+2,y+2,w-4,2,.25f,.20f,.24f,1,1,0,0);
+        }
     }
-    ui_shape(1091,76,50,29,.065f,.038f,.060f,1,10,0,0);
-    ui_shape(1105,97,22,18,.065f,.038f,.060f,1,5,0,0);
-    rect(1115,107,2,7,.026f,.018f,.026f,1);
+    ui_shape(1098,64,36,24,.15f,.11f,.15f,1,10,0,0);
+    ui_shape(1101,67,30,10,.22f,.17f,.22f,1,5,0,0);
+    ui_shape(1101,79,30,16,.13f,.09f,.13f,1,8,0,0);
+    ui_shape(1107,89,18,22,.11f,.08f,.12f,1,7,0,0);
+    ui_shape(1110,105,12,8,.08f,.06f,.09f,1,4,0,0);
+    rect(1115,96,2,10,.03f,.02f,.04f,1);
+    for (unsigned i = 0; i < 2; ++i) {
+        float ex = 1107 + 18*i, ey = 84;
+        ui_shape(ex-5,ey-4,10,8,.02f,.01f,.03f,1,4,0,0);
+        ui_shape(ex-5,ey-5,10,10,.22f,1.0f,.16f,.42f,5,1,4);
+        ui_shape(ex-2.5f,ey-2.5f,5,5,.50f,1.0f,.28f,1.0f,2.5f,0,0);
+    }
     for (unsigned i = 0; i < 3; ++i) {
-        float cx = 1102 + 14*i, cy = i == 1 ? 86 : 93;
+        float cx = 1108.f + 8.f * i, cy = i == 1 ? 69.f : 73.f;
         bool lit = i < gauge;
-        if (lit) ui_shape(cx-8,cy-8,16,16,.91f,.18f,.61f,.48f,8,1,5);
-        ui_shape(cx-4,cy-4,8,8,lit ? 1.f : .21f,lit ? .37f : .18f,
-                 lit ? .74f : .22f,1,4,0,0);
+        bool full = gauge >= 3;
+        if (lit)
+            ui_shape(cx-5,cy-5,10,10,full ? .22f : .98f,full ? 1.f : .16f,
+                     full ? .16f : .84f,.45f,5,1,4);
+        ui_shape(cx-2.5f,cy-2.5f,5,5,lit ? (full ? .50f : 1.f) : .21f,
+                 lit ? (full ? 1.f : .37f) : .18f,lit ? (full ? .28f : .74f) : .22f,
+                 1,2.5f,0,0);
     }
 }
 
@@ -4024,14 +4110,22 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
 {
     char text[32];
     float ox = 0, oy = 0;
+    const bool prep_table_view = show_turn_banner && h->match_phase == RFX_PHASE_PREP_CARDS;
     if (h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE) {
-        ox = -138;
-        oy = 160;
-    } else if (h->match_phase == RFX_PHASE_GLASS_PICK) {
-        ox = -64;
-    } else if (h->match_phase == RFX_PHASE_PREP_CARDS) {
-        ox = -100;
-        oy = -28;
+        ox = -148;
+        oy = 152;
+    } else if (prep_table_view) {
+        /* PREP_CARDS uses the pitched-down tablecloth camera inside the ornate gothic
+         * picture frame (ui_chrome[3]); as in the original game, the upper scoreboard
+         * sits above the top border while the max-intox row, no-puke sticker and lower
+         * side gauges remain visible in the top-right corner. The full scoreboard and
+         * rule crest remain visible in LINEUP, GLASS_PICK, TOAST, DRINK, REACTION and
+         * View Status. */
+        ox = -146;
+        oy = -114;
+    } else {
+        ox = -72;
+        oy = 76;
     }
     /* Match the original clean Prep/Pick layout by default while keeping round/turn info
      * accessible whenever the optional odds HUD toggle is active. */
@@ -4047,13 +4141,12 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         tabletop_text(c,0,1118,63,19,1,1,1,text);
     }
 
-    rect(ox+986,oy+82,260,236,.12f,.055f,.045f,1);
-    rect(ox+990,oy+86,252,228,.24f,.105f,.085f,1);
-    rect(ox+992,oy+86,248,224,.08f,.035f,.04f,1);
-    rect(ox+994,oy+88,244,220,.23f,.10f,.085f,1);
-    rect(ox+998,oy+92,236,212,.18f,.075f,.065f,1);
-    rect(ox+1022,oy+96,188,178,.09f,.04f,.035f,1);
-    rect(ox+1024,oy+98,184,174,.035f,.030f,.035f,1);
+    rect(ox+986,oy+82,260,236,.08f,.035f,.030f,1);
+    rect(ox+990,oy+86,252,228,.23f,.10f,.08f,1);
+    rect(ox+994,oy+90,244,220,.14f,.06f,.05f,1);
+    rect(ox+998,oy+92,236,216,.20f,.085f,.07f,1);
+    rect(ox+1022,oy+96,188,178,.08f,.035f,.032f,1);
+    rect(ox+1024,oy+98,184,174,.030f,.025f,.032f,1);
     if (c->ui_chrome[46]) draw_chrome(c,46,ox+1112,oy+103,4,162,1,1,1,1);
     else rect(ox+1113,oy+103,2,162,.52f,.35f,.31f,.70f);
     for (unsigned i=0;i<2;i++) {
@@ -4063,8 +4156,10 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         float fill = max > 0 ? 176*fminf(1,fmaxf(0,(float)value/max)) : 0;
         rect(x,oy+106,14,180,.34f,.23f,.24f,1);
         rect(x+2,oy+108,10,176,.035f,.018f,.024f,1);
-        if (fill > 0)
-            rect(x+2,oy+284-fill,10,fill,i == 0 ? .94f : .10f,i == 0 ? .12f : .82f,i == 0 ? .46f : .72f,1);
+        if (fill > 0) {
+            ui_shape(x-2,oy+284-fill-2,14,fill+4,i==0 ? .98f : .24f,i==0 ? .16f : 1.0f,i==0 ? .84f : .28f,.38f,4,0,0);
+            rect(x+2,oy+284-fill,10,fill,i == 0 ? .96f : .18f,i == 0 ? .12f : .94f,i == 0 ? .82f : .24f,1);
+        }
         rect(x+3,oy+111,1,170,1,.9f,.93f,.22f);
         tabletop_text(c,0,cx,oy+111,20,1,.9f,.85f,i == 0 ? "FEMME" : (c->trick_german ? "DU" : "YOU"));
         snprintf(text,sizeof text,"%d",value);
@@ -4074,13 +4169,15 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         snprintf(text,sizeof text,"%d",max);
         tabletop_text(c,1,cx,oy+205,26,1,.94f,.84f,text);
     }
-    size_t crest_start = ui_count;
-    draw_rule_crest(h->rule_gauge);
-    for (size_t i = crest_start; i < ui_count; ++i) {
-        ui_verts[i*12] += ox;
-        ui_verts[i*12+1] += oy;
+    if (!prep_table_view) {
+        size_t crest_start = ui_count;
+        draw_rule_crest(h->rule_gauge);
+        for (size_t i = crest_start; i < ui_count; ++i) {
+            ui_verts[i*12] += ox;
+            ui_verts[i*12+1] += oy;
+        }
     }
-    draw_rotated_rect_tinted(c,c->ui_chrome[47],ox+1040,oy+268,54,54,-.14f,1,1,1,1);
+    draw_rotated_rect_tinted(c,c->ui_chrome[47],ox+1054,oy+270,46,46,-.14f,1,1,1,1);
     int icon = rule_icon_slot(h->active_rule_id);
     if (h->active_rule_id != RFX_RULE_NONE) {
         bool has_icon = icon && c->ui_chrome[icon];
@@ -4093,8 +4190,21 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
     }
 }
 
+static void draw_active_rule_ribbon(rfx_render_ctx_t *c, const rfx_hud_state_t *h, float x, float y)
+{
+    if (!h || h->active_rule_id == RFX_RULE_NONE) return;
+    const bool german = rfx_render_has_ui_extras(c) ? c->menu_german : c->trick_german;
+    tabletop_text(c, 0, x + 124.f, y, 13.f, 1.f, 1.f, 1.f,
+                  german ? "Femmes Täuschung" : "Femme's Deception");
+    if (c->ui_chrome[45]) draw_chrome(c, 45, x, y + 16.f, 260.f, 30.f, .98f, .04f, .44f, 1.f);
+    else rect(x, y + 16.f, 260.f, 30.f, .98f, .04f, .44f, 1.f);
+    const char *name = h->active_rule_id <= RFX_RULE_LAST_CALL ? rules[h->active_rule_id] : "?";
+    draw_centered_text(c, 0, x + 122.f, y + 31.f, 19.f, .05f, .02f, .04f, name);
+    duel_help_badge(c, x + 242.f, y + 31.f);
+}
+
 static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsigned i,
-                            unsigned count, unsigned cursor, const char *drink, bool art)
+                            unsigned count, unsigned cursor, const char *drink, bool art, bool toast_mode)
 {
     if (h->tray_consumed_mask & (1u<<i)) return;
 
@@ -4104,13 +4214,13 @@ static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsig
     bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
     bool glass_pick = h->match_phase == RFX_PHASE_GLASS_PICK;
     bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
-    bool focus = cursor == i && glass_pick;
+    bool focus = !toast_mode && cursor == i && glass_pick;
     unsigned ferment = h->coaster_fermentation_turns[i];
-    float cy = lineup ? 200.f : glass_pick ? 342.f : prep ? 274.f : 348.f;
-    float height = lineup ? 66.f : glass_pick ? 78.f : prep ? 64.f : 40.f;
+    float cy = lineup ? 200.f : toast_mode ? 478.f : glass_pick ? 376.f : prep ? 222.f : 348.f;
+    float height = lineup ? 66.f : toast_mode ? 74.f : glass_pick ? 78.f : prep ? 66.f : 40.f;
     if (seen && c->ui_chrome[21]) {
         draw_stylized_int(c,h->tray_intox_delta[i],cx,cy,height,focus);
-    } else if (!seen && (lineup || glass_pick || prep) && c->ui_chrome[98]) {
+    } else if (!seen && (lineup || glass_pick || prep || toast_mode) && c->ui_chrome[98]) {
         unsigned slot = focus && c->ui_chrome[99] ? 99 : 98;
         float halo_w = height * 1.5f, halo_h = height * 1.85f;
         draw_tex_mode(c,c->white,cx-halo_w*0.5f,cy-halo_h*0.5f,halo_w,halo_h,
@@ -4120,12 +4230,12 @@ static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsig
     } else {
         if (seen) snprintf(text,sizeof text,"%d",h->tray_intox_delta[i]);
         else snprintf(text,sizeof text,"?");
-        float size = lineup ? 56 : glass_pick || prep ? 62 : seen ? 42 : 52;
+        float size = lineup ? 56 : glass_pick || prep || toast_mode ? 62 : seen ? 42 : 52;
         float y = c->ui_fonts[1].ready && c->ui_fonts[1].tex ?
             prop_text_center_y(&c->ui_fonts[1],cy,size,text) : cy-3.5f*size/10.15f;
         tabletop_text(c,1,cx,y,size,focus ? .95f : 1,focus ? .09f : .94f,focus ? .28f : .68f,text);
     }
-    float label_y = lineup ? 104 : glass_pick ? 576 : 464;
+    float label_y = lineup ? 104.f : toast_mode ? 664.f : glass_pick ? 576.f : 464.f;
     if (lineup && ferment) {
         float fy = label_y - 22.f * (float)(i & 1u);
         snprintf(text,sizeof text,"FERMENT %u",ferment);
@@ -4141,8 +4251,10 @@ static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsig
             snprintf(text,sizeof text,"FERMENT %u",ferment);
             label = text;
         } else label = "UNKNOWN";
-        ui_shape(cx-82,label_y,164,glass_pick ? 20 : 24,.06f,.03f,.05f,.86f,9,0,0);
-        tabletop_text(c,0,cx,label_y+(glass_pick ? 2 : 4),glass_pick ? 14 : 15,1,.94f,.84f,label);
+        bool compact = glass_pick || toast_mode;
+        if (ferment || !art || !(glass_pick || prep || toast_mode))
+            ui_shape(cx-82,label_y,164,compact ? 20 : 24,.06f,.03f,.05f,.86f,9,0,0);
+        tabletop_text(c,0,cx,label_y+(compact ? 2 : 4),compact ? 14 : 15,1,.94f,.84f,label);
     }
     if ((lineup || seen) && i+1<count && (h->volatile_adjacency_mask & (1u<<i)))
         tabletop_text(c,1,(cx+tray_slot_x(h->match_phase,count,i+1))/2,lineup ? 296 : label_y+2,22,1,.80f,.14f,"*");
@@ -4232,8 +4344,8 @@ static void draw_duel_phase_controls(rfx_render_ctx_t *c, const rfx_hud_state_t 
     if (h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE) {
         if (c->ui_extra.active_vfx_kind >= 6 && c->ui_extra.active_vfx_kind <= 7) return;
         draw_duel_lineup_ui(c);
-        draw_outlined_pill(c,1036,356,244,52,false,german ? "Hand" : "View Hand",21);
-        menu_region(c, 1036, 356, 244, 52, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
+        draw_outlined_pill(c,1070,326,196,48,false,german ? "Hand" : "View Hand",21);
+        menu_region(c, 1070, 326, 196, 48, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
         draw_choice_hand(c,true,-40,392,false,german ? "Wechseln" : "Change",
                          h->free_changes_left ? 0 : (int)h->change_cost);
         draw_choice_hand(c,false,960,382,true,german ? "Bestaetigen" : "Lock In",-1);
@@ -4242,8 +4354,8 @@ static void draw_duel_phase_controls(rfx_render_ctx_t *c, const rfx_hud_state_t 
         menu_region(c, 964, 304, 224, 48, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
         draw_choice_hand(c,false,944,402,false,german ? "Waehlen" : "Pick a Shot",-1);
     } else if (h->match_phase == RFX_PHASE_GLASS_PICK) {
-        draw_outlined_pill(c,1036,378,244,54,false,german ? "Status" : "View Status",22);
-        menu_region(c, 1036, 378, 244, 54, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
+        draw_outlined_pill(c,1036,432,244,54,false,german ? "Status" : "View Status",22);
+        menu_region(c, 1036, 432, 244, 54, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
         if (c->ui_chrome[14]) draw_chrome(c,14,416,608,448,60,1,1,1,.90f);
         else ui_shape(416,608,448,60,.06f,.03f,.05f,.90f,22,0,0);
         draw_centered_text(c,0,640,638,28,1,1,1,german ? "Waehlen" : "Choose");
@@ -4275,65 +4387,36 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
     const bool duel_cutscene = femme_reaction || h->active_reel_id == 7 ||
         (h->active_reel_id == 0 && h->active_clip_id >= 4 && h->active_clip_id <= 33);
     if (!h->pvp_connected_mask && (player_hand || duel_cutscene)) {
-        c->tray_motion.active = false;
-        draw_duel_vfx(c,h,h->tray_count ? h->tray_count : s->tray_count);
+        unsigned n = h->tray_count ? h->tray_count : s->tray_count;
+        if (n > RFX_MAX_TRAY_SLOTS) n = RFX_MAX_TRAY_SLOTS;
+        unsigned cursor = n && h->cursor_slot >= n ? n - 1 : h->cursor_slot;
+        const bool styled = c->ui_chrome[11] || c->ui_chrome[15] || c->ui_fonts[1].ready;
+        if (styled) tabletop_scores(c, s, h, false);
+        draw_active_rule_ribbon(c, h, 32.f, 74.f);
+        /* Keep remaining glasses on the tablecloth during toast/drink (matching original); clear them during Femme reactions. */
+        if (player_hand != 0) {
+            if (c->tray_texture) draw_tray_art(c, h, n, cursor, time_sec, true);
+            for (unsigned i = 0; i < n; ++i)
+                tray_slot_label(c, h, i, n, cursor,
+                                h->tray_drink_ids[i] <= RFX_DRINK_ASTAQUILA ? drinks[h->tray_drink_ids[i]] : "?",
+                                c->tray_texture != 0, true);
+        } else {
+            c->tray_motion.active = false;
+        }
+        draw_duel_vfx(c, h, n);
         return;
     }
     const bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
     const bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
     const bool match_over = h->match_phase == RFX_PHASE_MATCH_OVER;
-    if (prep && c->ui_chrome[3]) draw_chrome(c,3,0,0,1280,720,1,1,1,1);
     const bool show_banner = match_over || h->pvp_connected_mask != 0;
-    if (h->key_flags & 3) {
-        unsigned key = (h->key_flags & 2) && c->ui_chrome[75] ? 75 : 74;
-        if (key == 75 || (h->key_flags & 1))
-            draw_chrome(c,key,36,310+sinf(time_sec*2.4f)*6.f,68,110,1,1,1,1);
-    }
     const bool styled = c->ui_chrome[11] || c->ui_chrome[15] || c->ui_fonts[1].ready;
     unsigned n = h->tray_count ? h->tray_count : s->tray_count;
     if (n > RFX_MAX_TRAY_SLOTS) n = RFX_MAX_TRAY_SLOTS;
     unsigned cursor = n && h->cursor_slot >= n ? n-1 : h->cursor_slot;
-    if (styled) {
-        menu_badge(c);
-        menu_region(c, 38, 28, 76, 32, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
-    } else {
-        panel(20,14,1240,84);
-        menu_badge(c);
-        menu_region(c, 38, 28, 76, 32, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
-        LABEL(110,32,2,"PLAYER %d/%d",s->player_intox,s->player_max_intox);
-        LABEL(900,32,2,"FEMME %d/%d",s->femme_intox,s->femme_max_intox);
-        meter(40,68,300,s->player_intox,s->player_max_intox);
-        meter(900,68,340,s->femme_intox,s->femme_max_intox);
-        LABEL(380,66,1.5f,"RULE %s  GAUGE %u/3  [R] SWAP %u",h->active_rule_id<=RFX_RULE_LAST_CALL ?
-              rules[h->active_rule_id] : "?",h->rule_gauge,h->active_rule_swap_cost);
-    }
-    /* Match the original clean tabletop HUD in Prep/Pick by default, while keeping coins visible
-     * in Lineup, whenever Trick Tax applies in Prep, or when the optional odds HUD is toggled on. */
-    if (lineup || (h->ui_flags & RFX_UI_ODDS_HUD) || (prep && h->active_rule_id == RFX_RULE_TRICK_TAX)) {
-        char text[16];
-        if (c->ui_chrome[11]) draw_chrome(c,11,0,154,256,64,1,1,1,1);
-        else {
-            rect(0,154,256,64,.06f,.03f,.05f,.85f);
-            draw_chrome_fit(c,12,198,186,72,72,1,1,1,1);
-        }
-        snprintf(text,sizeof text,"%u",s->coins);
-        draw_centered_text(c,1,112,186,34,1,.94f,.75f,text);
-        duel_help_badge(c,224,152);
-    }
     if (styled) tabletop_scores(c,s,h,true);
-    if (show_banner) phase_banner(c,h,player_hand,femme_reaction);
-    if (h->active_bluff_emote!=RFX_BLUFF_NONE && h->active_bluff_emote<=RFX_BLUFF_FLUSTERED) {
-        if (styled) {
-            panel(992,326,248,40);
-            tabletop_text(c,0,1116,334,20,1,.94f,.84f,emotes[h->active_bluff_emote]);
-        } else {
-            panel(1000,146,260,40);
-            LABEL(1020,158,2,"%s",emotes[h->active_bluff_emote]);
-        }
-    }
-    if (!styled && (h->ui_flags & RFX_UI_ODDS_HUD)) odds_hud(c,s,h,n,146);
     if (!match_over) {
-        if (c->tray_texture) draw_tray_art(c,h,n,cursor,time_sec);
+        if (c->tray_texture) draw_tray_art(c,h,n,cursor,time_sec,false);
         if (styled || c->tray_texture) {
             for (unsigned i=0;i<n;++i) {
                 float cx = tray_slot_x(h->match_phase, n, i);
@@ -4347,7 +4430,7 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                 }
                 tray_slot_label(c,h,i,n,cursor,
                                 h->tray_drink_ids[i] <= RFX_DRINK_ASTAQUILA ? drinks[h->tray_drink_ids[i]] : "?",
-                                c->tray_texture != 0);
+                                c->tray_texture != 0,false);
             }
         } else for (unsigned i=0;i<n;i++) {
             float x=640-110*(int)n+220*i+10;
@@ -4379,6 +4462,54 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                 draw_text(c,x+203,448,3,1,.8f,.14f,1,"*");
             }
         }
+    }
+    if (prep && c->ui_chrome[3]) {
+        if (ui_count) flush_ui(c,1280,720,c->font);
+        draw_chrome(c,3,0,0,1280,720,1,1,1,1);
+    }
+    if (!styled) {
+        panel(20,14,1240,84);
+        LABEL(110,32,2,"PLAYER %d/%d",s->player_intox,s->player_max_intox);
+        LABEL(900,32,2,"FEMME %d/%d",s->femme_intox,s->femme_max_intox);
+        meter(40,68,300,s->player_intox,s->player_max_intox);
+        meter(900,68,340,s->femme_intox,s->femme_max_intox);
+        LABEL(380,66,1.5f,"RULE %s  GAUGE %u/3  [R] SWAP %u",h->active_rule_id<=RFX_RULE_LAST_CALL ?
+              rules[h->active_rule_id] : "?",h->rule_gauge,h->active_rule_swap_cost);
+    }
+    menu_badge_at(c, prep ? 76.f : 38.f, prep ? 82.f : 28.f);
+    menu_region(c, prep ? 76.f : 38.f, prep ? 82.f : 28.f, 76, 32, RFX_POINTER_NO_ROW, RFX_POINTER_BACK);
+    draw_active_rule_ribbon(c, h, prep ? 76.f : 32.f, prep ? 126.f : 74.f);
+    if (h->key_flags & 3) {
+        unsigned key = (h->key_flags & 2) && c->ui_chrome[75] ? 75 : 74;
+        if (key == 75 || (h->key_flags & 1))
+            draw_chrome(c,key,36,310+sinf(time_sec*2.4f)*6.f,68,110,1,1,1,1);
+    }
+    /* Match the original clean tabletop HUD in Prep/Pick by default, while keeping coins visible
+     * in Lineup, whenever Trick Tax applies in Prep, or when the optional odds HUD is toggled on. */
+    if (lineup || (h->ui_flags & RFX_UI_ODDS_HUD) || (prep && h->active_rule_id == RFX_RULE_TRICK_TAX)) {
+        char text[16];
+        const float coin_y = prep ? 184.f : 154.f;
+        if (c->ui_chrome[11]) draw_chrome(c,11,0,coin_y,256,64,1,1,1,1);
+        else {
+            rect(0,coin_y,256,64,.06f,.03f,.05f,.85f);
+            draw_chrome_fit(c,12,198,coin_y + 32.f,72,72,1,1,1,1);
+        }
+        snprintf(text,sizeof text,"%u",s->coins);
+        draw_centered_text(c,1,112,coin_y + 32.f,34,1,.94f,.75f,text);
+        duel_help_badge(c,224,coin_y - 2.f);
+    }
+    if (show_banner) phase_banner(c,h,player_hand,femme_reaction);
+    if (h->active_bluff_emote!=RFX_BLUFF_NONE && h->active_bluff_emote<=RFX_BLUFF_FLUSTERED) {
+        if (styled) {
+            panel(992,326,248,40);
+            tabletop_text(c,0,1116,334,20,1,.94f,.84f,emotes[h->active_bluff_emote]);
+        } else {
+            panel(1000,146,260,40);
+            LABEL(1020,158,2,"%s",emotes[h->active_bluff_emote]);
+        }
+    }
+    if (!styled && (h->ui_flags & RFX_UI_ODDS_HUD)) odds_hud(c,s,h,n,146);
+    if (!match_over) {
         if (prep) {
             static const char *const card_display_names[] = {
                 [RFX_CARD_CHECK] = "Check", [RFX_CARD_COOL_OFF] = "Cool Off",
@@ -4414,6 +4545,8 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                     float x = cards == 1 ? 434.f : fmaxf(332.f,640.f-span*0.5f)+108.f*(float)i;
                     float w = i == sel ? 96.f : 88.f, hpx = i == sel ? 140.f : 128.f;
                     float y = i == sel ? 394.f : 406.f;
+                    float angle = ((float)i - (float)(cards - 1) * 0.5f) * 0.065f;
+                    float arc_y = fabsf((float)i - (float)(cards - 1) * 0.5f) * 7.0f;
                     unsigned cid = h->hand_card_ids[i];
                     unsigned ccat = 0;
                     while (ccat < TRICK_CARD_COUNT && trick_order[ccat] != cid) ++ccat;
@@ -4425,12 +4558,13 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                         choice(x, 424, w, 99, i == sel);
                         tabletop_text(c, 0, x + w * 0.5f, 468, 13, 1, .94f, .84f, cid <= RFX_CARD_PUKEY_KISS ? card_names[cid] : "?");
                     } else if (c->textures[ctex]) {
-                        if (i == sel && cards > 1) rect(x-3,y-3,w+6,hpx+6,1,.78f,.25f,1);
-                        draw_trick_texture(c,ctex,x,y,w,hpx);
+                        if (i == sel && cards > 1)
+                            draw_rotated_rect_tinted(c,c->white,x+w*0.5f,y+arc_y+hpx*0.5f,w+6,hpx+6,angle,1,.78f,.25f,1);
+                        draw_rotated_rect_tinted(c,c->textures[ctex],x+w*0.5f,y+arc_y+hpx*0.5f,w,hpx,angle,1,1,1,1);
                     } else panel(x,y,w,hpx);
                     if (cards > 1 || !c->trick_catalog) {
                         char idx_str[8];
-                        float badge_y = c->trick_catalog ? y : 424.f;
+                        float badge_y = c->trick_catalog ? y + arc_y : 424.f;
                         snprintf(idx_str,sizeof idx_str,"%u",(i+1)%10);
                         rect(x+4,badge_y+4,22,22,.03f,.02f,.03f,.90f);
                         tabletop_text(c,0,x+15,badge_y+5,16,1,.94f,.84f,idx_str);
@@ -5431,7 +5565,7 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
         };
         const unsigned id = h->active_rule_id <= RFX_RULE_LAST_CALL ? h->active_rule_id : RFX_RULE_NONE;
         draw_tex_mode(c,c->ui_chrome[70] ? c->ui_chrome[70] : c->white,0,0,1280,720,
-                      .78f,.04f,.14f,1.0f,(float)c->ui_frame*.016f,0,0.0f,14.0f);
+                      .78f,.04f,.14f,h->story_level >= 2 ? 0.42f : 0.0f,(float)c->ui_frame*.016f,0,0.0f,14.0f);
         menu_badge(c);
         if (c->ui_chrome[11]) draw_chrome(c,11,0,154,256,64,1,1,1,1);
         else panel(0,154,256,64);
@@ -6129,43 +6263,33 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         }
         if (tabletop) cache_duel_backdrop(c);
         if (duel_static_bg) {
-            bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
-            bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
-            GLuint backdrop = lineup ? c->duel_lineup_backdrop : c->duel_table_backdrop;
+            const bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
+            const bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
+            const bool glass_pick = h->match_phase == RFX_PHASE_GLASS_PICK;
+            GLuint backdrop = lineup ? c->duel_backdrop : prep ? c->duel_table_backdrop : c->duel_pick_backdrop;
+            GLuint fg_tex = lineup ? c->duel_fg_table : prep ? c->duel_table_fg : c->duel_pick_fg;
             if (backdrop) {
                 glDisable(GL_CULL_FACE);
-                if (prep) {
-                    rect(0,540,1280,180,.04f,.01f,.02f,1);
-                    draw_tex_mode(c,backdrop,0,562,1280,-720,.86f,.76f,.82f,1,0,0,0,9.0f);
-                } else if (lineup) {
-                    draw_tex_mode(c,backdrop,0,720,1280,-720,.15f,.08f,.11f,1.0f,0,0,0,9.0f);
-                } else {
-                    draw_tex_mode(c,backdrop,0,720,1280,-720,.88f,.78f,.84f,1,0,0,0,9.0f);
-                }
+                draw_tex_mode(c, backdrop, 0, 720, 1280, -720, 1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 9.0f);
+                ui_shape(0, 0, 1280, 720, .02f, .005f, .015f, .52f, 0, 2, 42);
                 if (h->story_level == 2 && c->ui_chrome[70]) {
                     draw_tex_mode(c, c->ui_chrome[70], 0, 0, 1280, 720, .72f, .05f, .10f,
-                                  lineup ? .82f : .58f, time_sec, 0, 0, 14.0f);
+                                  .58f, time_sec, 0, 0, 14.0f);
                 } else if (h->story_level == 3 && c->ui_chrome[71]) {
                     draw_tex_mode(c, c->ui_chrome[71], 0, 0, 1280, 720, .30f, .20f, .52f,
-                                  lineup ? .78f : .54f, time_sec * 0.8f, 0, 0, 14.0f);
+                                  .54f, time_sec * 0.8f, 0, 0, 14.0f);
                 } else if (h->story_level >= 4 && c->ui_chrome[73]) {
                     draw_tex_mode(c, c->ui_chrome[73], 0, 0, 1280, 720, .48f, .03f, .11f,
-                                  lineup ? .86f : .62f, time_sec * 1.1f, 0, 0, 14.0f);
+                                  .62f, time_sec * 1.1f, 0, 0, 14.0f);
                 }
-                if (prep) {
-                    draw_tex_mode(c,c->white,260,60,760,320,.58f,.14f,.28f,.30f,2.0f,0,2.0f,14.0f);
-                    draw_tex_mode(c,c->white,280,316,720,130,.86f,.50f,.56f,.26f,1.9f,0,2.0f,14.0f);
-                } else if (!lineup) {
-                    draw_tex_mode(c,c->white,240,140,800,380,.62f,.14f,.30f,.34f,2.0f,0,2.0f,14.0f);
-                    draw_tex_mode(c,c->white,260,454,760,152,.88f,.52f,.58f,.28f,1.9f,0,2.0f,14.0f);
-                }
+                if (prep)
+                    draw_tex_mode(c, c->white, 320, 328, 640, 72, .96f, .78f, .86f, .14f, 1.9f, 0, 2.0f, 14.0f);
+                else if (glass_pick)
+                    draw_tex_mode(c, c->white, 230, 516, 820, 68, .96f, .78f, .86f, .16f, 1.9f, 0, 2.0f, 14.0f);
                 if (s->rim_glow_warn > 0.0f) {
                     float warn = fminf(1.0f, s->rim_glow_warn) * (.75f + .25f * sinf(time_sec * 5.0f));
                     ui_shape(0, 0, 1280, 720, .58f, .03f, .09f, .34f * warn, 0, 2, 42);
                 }
-                if (lineup)
-                    draw_tex_mode(c, c->white, 430, 0, 420, 452, .92f, .68f, .72f, .28f,
-                                  .16f, .33f, 1.3f, 14.0f);
                 if (ui_count) flush_ui(c, 1280, 720, c->font);
 
                 float fg_scale = scale, off_x = 0.0f, off_y = 0.0f;
@@ -6173,20 +6297,36 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                     const float bp = beat_t * 2.0f;
                     const float wave = sinf(3.14159265f * bp);
                     const float bounce = powf(fabsf(wave), 1.6f);
-                    fg_scale = (lineup ? 0.90f : prep ? 0.80f : 0.88f) * (1.0f + 0.008f * bounce);
-                    off_y = (lineup ? -0.06f : prep ? -0.03f : -0.10f) - 0.014f * bounce;
+                    fg_scale = (lineup ? 0.96f : prep ? 1.18f : 0.94f) * (1.0f + 0.008f * bounce);
+                    off_y = (lineup ? -0.02f : prep ? -0.24f : -0.06f) - (prep ? 0.010f : 0.012f) * bounce;
                     off_x = 0.008f * wave;
                     if (h->active_clip_id == 3)
                         off_x += 0.06f * sinf(2.0f * 3.14159265f * beat_t / 20.0f);
                 }
                 video_pass(c, s, frame, time_sec, tabletop, NULL, fg_scale, off_x, off_y,
                            false, true, (int)h->story_level);
+                if (fg_tex) {
+                    glEnable(GL_BLEND);
+                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    glDisable(GL_DEPTH_TEST);
+                    draw_tex_mode(c, fg_tex, 0, 720, 1280, -720, 1, 1, 1, 1, 0, 0, 0, 9.0f);
+                }
+                if (lineup)
+                    draw_tex_mode(c, c->white, 420, 0, 440, 448, .98f, .86f, .88f, .22f, .17f, .36f, 1.3f, 14.0f);
             } else {
                 video_pass(c, s, frame, time_sec, tabletop, NULL, scale, 0, 0,
                            false, false, (int)h->story_level);
             }
-        } else video_pass(c, s, frame, time_sec, tabletop, NULL, scale, 0, 0, prologue_video || painting, false,
-                          tabletop && h ? (int)h->story_level : 0);
+        } else {
+            video_pass(c, s, frame, time_sec, tabletop, NULL, scale, 0, 0, prologue_video || painting, false,
+                       tabletop && h ? (int)h->story_level : 0);
+            if (tabletop && c->duel_fg_table) {
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                glDisable(GL_DEPTH_TEST);
+                draw_tex_mode(c, c->duel_fg_table, 0, 720, 1280, -720, 1, 1, 1, 1, 0, 0, 0, 9.0f);
+            }
+        }
     }
     if (ending) {
         if (c->ending_scene.active) draw_ending_scene(c, &c->ending_scene);

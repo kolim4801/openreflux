@@ -126,10 +126,8 @@ void main() {
     }
     if (u_use_backdrop_profile || u_use_duel_backdrop || u_story_stage > 0) {
         if (u_story_stage == 1) {
-            backdrop = backdrop * vec3(0.52, 0.36, 0.58) + vec3(0.04, 0.015, 0.055);
-            float beam_x = (v_uv.x - 0.5) * 2.8;
-            backdrop += exp(-beam_x * beam_x) * (1.0 - smoothstep(0.0, 0.85, v_uv.y)) *
-                        vec3(0.16, 0.11, 0.18);
+            float edge_vig = smoothstep(0.45, 1.35, radius2);
+            backdrop *= (1.0 - 0.62 * edge_vig);
         } else if (u_story_stage == 2) {
             vec2 d = v_uv - vec2(0.5, 0.42);
             float r = length(d);
@@ -139,7 +137,7 @@ void main() {
                       (0.5 + 0.5 * sin(ang * 5.0 + sin(r * 14.0 - u_time * 0.6)));
             float vortex = clamp(n * (1.2 - 0.65 * smoothstep(0.05, 0.95, r)), 0.0, 1.0);
             vec3 l2 = mix(vec3(0.035, 0.004, 0.010), vec3(0.56, 0.035, 0.075), vortex);
-            backdrop = mix(backdrop * 0.22, l2, 0.80) * (1.0 - 0.45 * vignette);
+            backdrop = mix(backdrop * 0.35, l2, 0.72) * (1.0 - 0.45 * vignette);
         } else if (u_story_stage == 3) {
             float lum = dot(backdrop, vec3(0.299, 0.587, 0.114));
             vec3 dark = mix(vec3(lum), backdrop, 0.22) * vec3(0.28, 0.20, 0.36);
@@ -155,7 +153,7 @@ void main() {
             float pulse = 0.68 + 0.32 * sin(u_time * 3.2);
             vec3 abyss = mix(vec3(0.014, 0.002, 0.009), vec3(0.27, 0.012, 0.042),
                             smoothstep(0.22, 0.86, blobs) * pulse);
-            backdrop = (backdrop * 0.08 + abyss) * (1.0 - 0.60 * vignette);
+            backdrop = (backdrop * 0.16 + abyss) * (1.0 - 0.55 * vignette);
         }
     }
     vec3 color = mix(foreground, backdrop, key);
