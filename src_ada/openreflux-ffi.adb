@@ -1754,13 +1754,37 @@ package body OpenReflux.FFI is
    procedure Select_Video (E : in out Engine_State; Turbo, Resuming : Boolean;
                            Reel : out U8; Clip : out U32) is
       M renames E.Match;
-      Cap : constant Positive := Integer'Max (1, M.Femme_Max);
-      Femme_Idle : constant U32 := (if M.Femme_Intox * 3 < Cap then 1
-                                    elsif M.Femme_Intox * 3 < 2 * Cap then 2 else 3);
       Bar_Clip : constant U32 := (if E.Scene = Scene_Bar3D and then E.Bar_Dialogue_Open
                                   then Pak.Bar_Motion_Clip (E.Pak, E.Bar_Dialogue_Line) else 0);
       Awaiting_Toast : constant Boolean := E.Hand_Timing.FPS /= 0
         and then M.Active_Clip_Id = 6 and then Player_Holding_Glass (E);
+
+      function Femme_Idle return U32 is
+         Stage : constant Natural range 1 .. 5 :=
+           Natural'Max (1, Natural'Min (5, E.Save.Active.Story_Stage));
+         Intox : constant Natural := M.Femme_Intox;
+         Id : constant U32 :=
+           (case Stage is
+               when 1 => (if Intox < 9 then 1 else 15),
+               when 2 => (if Intox < 9 then 1 elsif Intox <= 26 then 15 else 16),
+               when 3 => (if Intox < 14 then 1 elsif Intox <= 26 then 15
+                          elsif Intox <= 40 then 16 else 2),
+               when 4 => (if Intox < 36 then 14 else 3),
+               when 5 => (if M.Config.Round_Index mod 10 = 0 then (if Intox < 36 then 14 else 3)
+                          elsif Intox < 19 then 1 elsif Intox <= 35 then 15
+                          elsif Intox <= 49 then 16 else 2));
+         Found : Boolean;
+         Cue : Pak.Video_Cue;
+         Cap : constant Positive := Integer'Max (1, M.Femme_Max);
+      begin
+         if Id in 14 .. 16 then
+            Pak.Lookup_Cue (E.Pak, 0, Id, Found, Cue);
+            if not Found or else (Cue.Flags and 1) = 0 then
+               return (if Intox * 3 < Cap then 1 elsif Intox * 3 < 2 * Cap then 2 else 3);
+            end if;
+         end if;
+         return Id;
+      end Femme_Idle;
    begin
       if E.Soul_Playback = Soul_Key_Reveal then
          Reel := U8 (Pak.Soul_Reel);
@@ -3076,7 +3100,10 @@ package body OpenReflux.FFI is
             end if;
             if Found then
                Render.Active_Video := (Cue.Reel_Id, Cue.Start_PTS, Cue.End_PTS, Cue.Outcome_PTS,
-                                       Flag ((Cue.Flags and 1) /= 0),
+                                       Flag ((Cue.Flags and 1) /= 0 and then
+                                         not (Reel = 0 and then Clip = 14 and then E.Scene = Scene_Tabletop
+                                              and then E.Pause_Page /= Menu_Rule_Suggest
+                                              and then E.PvP.Active_Bluff_Emote = Bluff_Flustered)),
                                        (if E.Pause_Page = Menu_Closed and then Input.Turbo_Hold /= 0
                                          and then Cue.Reel_Id not in Pak.Victory_Reel | Pak.Soul_Reel then 40 else 16));
             end if;

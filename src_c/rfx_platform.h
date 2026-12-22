@@ -54,6 +54,7 @@ void rfx_input_shutdown(rfx_input_ctx_t *ctx);
 typedef struct rfx_audio_ctx rfx_audio_ctx_t;
 rfx_audio_ctx_t *rfx_audio_static_ctx(void);
 bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless);
+double rfx_audio_music_time_sec(const rfx_audio_ctx_t *ctx);
 bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak);
 void rfx_audio_set_paused(rfx_audio_ctx_t *ctx, bool paused, uint32_t next_stem);
 void rfx_audio_soul_events(rfx_audio_ctx_t *ctx, uint8_t events);
@@ -109,6 +110,7 @@ void rfx_render_set_ending_scene(rfx_render_ctx_t *ctx, rfx_ending_scene_t scene
 void rfx_render_set_ui_extra(rfx_render_ctx_t *ctx, rfx_ui_extra_state_t extra);
 void rfx_render_set_language(rfx_render_ctx_t *ctx, const rfx_mapped_file_t *pak, uint8_t lang_index);
 void rfx_render_set_banter_line(rfx_render_ctx_t *ctx, uint16_t line_id);
+void rfx_render_set_music_time(rfx_render_ctx_t *ctx, double sec);
 void rfx_render_set_boot_notice(rfx_render_ctx_t *ctx, uint8_t alpha);
 bool rfx_render_has_ui_extras(const rfx_render_ctx_t *ctx);
 void rfx_render_frame(rfx_render_ctx_t *ctx, const rfx_render_state_t *state,

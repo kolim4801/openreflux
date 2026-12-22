@@ -229,6 +229,8 @@ internal static class BarDialogue
         string raw = Path.Combine(work, name + ".gray");
         string path = Path.Combine(work, name + ".bin");
         bool battle = kind == AssetKind.BattleBanterText;
+        if (text.Length == 0 || text.Length > (battle ? BattleBanter.MaxLines : MaxLines))
+            throw new InvalidDataException("Invalid dialogue caption count.");
         int width = battle ? BattleBanter.Width : Width;
         int height = battle ? BattleBanter.Height : Height;
         try

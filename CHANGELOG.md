@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2
+
+- The Lady stays visible behind the hanging bottle shelf and glowing pink shot glasses during Lineup, Trick Prep, and Glass Pick. All six `CT_MovieSource_Fam_V3:Idle` loops follow the BGM cursor, including the `BAR3D` standing bob and `Idle_C_01` drift. Banter appears in clean top-center subtitle pills.
+- Restored the complete original UE5 SE/ME bank with slots 40–53, 42 extended gameplay SE cues (`0x80001..0x8002A`), eight concurrent mixer voices, and zero synthetic beeps.
+- Expanded the Femme voice bank with `SYS_*`, `BAR_F_*`, `PAST_*`, and the full `BATTLE_*` set, plus idle duel chatter every 9 seconds and support for up to 1024 lines per `BVA2`, `BTL1`, or `BBT1` bank.
+- Added opt-in silent stereo PCM capture via `OPENREFLUX_AUDIO_DUMP`.
+
 ## v0.1.1 (22 Dec 2026) — Full In-Duel Voice & 15-Language Subtitle Parity
 
 - Added in-duel Femme banter with original voice playback, music ducking, and synchronized captions.

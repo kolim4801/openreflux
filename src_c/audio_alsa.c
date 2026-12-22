@@ -6,6 +6,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -20,11 +21,28 @@
 #define BATTLE_STEM_FIRST UINT32_C(0x10100)
 #define BATTLE_STEM_END UINT32_C(0x10700)
 #define REACTION_VOICE_BASE UINT32_C(0x30000)
+#define EXTRA_SFX_BASE UINT32_C(0x80001)
+#define EXTRA_SFX_COUNT 42u
+#define BANTER_MAX_LINES 1024u
 #define PI_F 3.14159265358979323846f
 
 enum banter_event {
     BATTLE_START = 1, BOTTLE_WAIT, BOTTLE_CONFIRM, BOTTLE_CHANGE, TRICK_WAIT,
-    TRICK_CARD, GLASS_WAIT, GLASS_SELECTED, CHEERS, FAM_RULE, DUEL_WIN, DUEL_DRAW, DUEL_LOSE
+    TRICK_CARD, GLASS_WAIT, GLASS_SELECTED, CHEERS, FAM_RULE, DUEL_WIN, DUEL_DRAW, DUEL_LOSE,
+    SYS_STARTUP = 14, SYS_NEWGAME, SYS_CONTINUE, SYS_PAUSE, SYS_SETTINGS, SYS_EXIT,
+    BAR_GREETING, PAINTING_LINE
+};
+
+enum extra_sfx {
+    SFX_BOTTLE_CHANGE = 1, SFX_RACK_DOWN, SFX_ROUND_START, SFX_CHALLENGE_BONUS,
+    SFX_SWITCH_PHASE, SFX_FRAMEIN, SFX_FOCUS_HAND, SFX_CLICK_HAND, SFX_ROTATE_BOARD,
+    SFX_JUDGE_BOTTLE_SLOTIN, SFX_NUMBER_UP = 12, SFX_NUMBER_DOWN, SFX_GAIN_COINS,
+    SFX_LOSE_COINS, SFX_LEVEL_UP, SFX_OPEN_MENU = 18, SFX_SWITCH_TAB,
+    SFX_DOOR_BELL = 22, SFX_CLICK_IMPORTANT, SFX_SIT_DOWN,
+    SFX_FOOTSTEP_BAR_L = 27, SFX_FOOTSTEP_TOILET_L = 29,
+    SFX_PLAYER_LIMIT = 31, SFX_PLAYER_VOMIT, SFX_EXTINGUISH_LIFE, SFX_TRICK_IGNITE,
+    SFX_TRICK_SHATTER, SFX_TRICK_BLESSING, SFX_TRICK_SPIRYTUS, SFX_TRICK_WATER,
+    SFX_TRICK_CARD_SERVE = 41
 };
 
 struct pcm_effect {
@@ -35,22 +53,23 @@ struct pcm_effect {
 struct sfx_voice {
     struct pcm_effect pcm;
     size_t cursor;
-    float phase, inc, env, decay, freq_end;
     bool active;
 };
 
 struct rfx_audio_ctx {
     pthread_mutex_t lock;
     snd_pcm_t *pcm;
+    FILE *dump_fp;
     const uint8_t *toc;
     uint32_t count;
     const uint8_t *data, *music;
     size_t frames, cursor;
     uint32_t stem;
-    bool selected, turbo, ws_ready, paused, hardware_pause;
+    bool selected, turbo, ws_ready, paused;
     unsigned ws_pos;
     float x1[2], x2[2], y1[2], y2[2];
     struct pcm_effect effects[RFX_SFX_COUNT];
+    struct pcm_effect extra_sfx[EXTRA_SFX_COUNT];
     struct pcm_effect prologue_effects[16];
     struct pcm_effect soul_effects[7];
     struct pcm_effect trick_effects[12], ending_sfx[64];
@@ -76,13 +95,22 @@ struct rfx_audio_ctx {
     const uint8_t *banter_rows, *banter_voice_rows, *banter_voice_data, *banter_voice_pcm;
     unsigned banter_count, banter_voice_count;
     size_t banter_voice_cursor, banter_voice_frames;
-    double banter_remain_sec;
+    double banter_remain_sec, idle_silence_sec;
+    double dump_accum_frames;
+    enum banter_event banter_event;
     uint32_t banter_rng;
     uint16_t banter_voice_id, banter_last_voice, prev_sfx_mask;
-    bool banter_initialized;
+    bool banter_initialized, pending_bar_greeting;
+    uint8_t prev_painting_line;
     uint8_t prev_scene, prev_phase, prev_tray_count, prev_hand_count, prev_menu_page, prev_cutin_pulse;
     uint8_t prev_lineup[RFX_MAX_TRAY_SLOTS], prev_hand_cards[RFX_MAX_HAND_CARDS];
-    struct sfx_voice voices[4];
+    uint16_t prev_coins;
+    int16_t prev_player_intox, prev_femme_intox;
+    uint8_t prev_candles, prev_level, prev_cursor_slot, prev_menu_cursor, prev_vfx_kind, prev_vfx_frame;
+    float prev_walk_pos[2];
+    double step_dist;
+    bool step_toggle, extra_init;
+    struct sfx_voice voices[8];
     int16_t output[AUDIO_FRAMES * 2u];
 };
 
@@ -141,6 +169,7 @@ static uint16_t read16(const uint8_t *p)
 
 static void clear_banter(rfx_audio_ctx_t *ctx)
 {
+    ctx->banter_event = 0;
     ctx->banter_voice_id = 0;
     ctx->banter_voice_pcm = NULL;
     ctx->banter_voice_cursor = ctx->banter_voice_frames = 0;
@@ -160,6 +189,11 @@ static bool in_range(uint64_t off, uint64_t len, size_t size)
 static bool is_effect(uint32_t id)
 {
     return id >= RFX_SFX_PCM_BASE && id < RFX_SFX_PCM_BASE + RFX_SFX_COUNT;
+}
+
+static bool is_extra_effect(uint32_t id)
+{
+    return id >= EXTRA_SFX_BASE && id < EXTRA_SFX_BASE + EXTRA_SFX_COUNT;
 }
 
 static bool is_prologue_effect(uint32_t id)
@@ -187,8 +221,13 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
     if (!ctx) return false;
     memset(ctx, 0, sizeof(*ctx));
     if (pthread_mutex_init(&ctx->lock, NULL) != 0) return false;
+    const char *dump_path = getenv("OPENREFLUX_AUDIO_DUMP");
+    if (dump_path && *dump_path) {
+        ctx->dump_fp = fopen(dump_path, "wb");
+        if (!ctx->dump_fp) perror(dump_path);
+    }
     const char *driver = getenv("SDL_AUDIODRIVER");
-    if (headless || (driver && !strcmp(driver, "dummy"))) return true;
+    if (headless || ctx->dump_fp || (driver && !strcmp(driver, "dummy"))) return true;
     const char *devices[] = { "plughw:0,0", "default" };
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
         snd_pcm_t *pcm = NULL;
@@ -203,6 +242,11 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
         snd_pcm_close(pcm);
     }
     return true;
+}
+
+double rfx_audio_music_time_sec(const rfx_audio_ctx_t *ctx)
+{
+    return ctx && ctx->music && ctx->frames ? ctx->cursor / 48000.0 : -1.0;
 }
 
 static bool mount_voices(const uint8_t *bank, uint64_t size, bool ending,
@@ -234,13 +278,13 @@ static bool mount_voices(const uint8_t *bank, uint64_t size, bool ending,
     return true;
 }
 
-static bool mount_ending_voices(const uint8_t *bank, uint64_t size,
+static bool mount_ending_voices(const uint8_t *bank, uint64_t size, unsigned max_count,
                                 const uint8_t **out_rows, const uint8_t **out_data, unsigned *out_count)
 {
     if (size < 8 || memcmp(bank, "BVA2", 4) || bank[6] || bank[7]) return false;
     unsigned count = bank[4] | (unsigned)bank[5] << 8;
     uint64_t header = 8u + (uint64_t)count * 12u;
-    if (header > size) return false;
+    if (count > max_count || header > size) return false;
     const uint8_t *rows = bank + 8;
     uint64_t expected = header;
     for (unsigned i = 0; i < count; ++i) {
@@ -301,6 +345,10 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->selected = false;
     ctx->ws_ready = false;
     memset(ctx->effects, 0, sizeof(ctx->effects));
+    memset(ctx->extra_sfx, 0, sizeof(ctx->extra_sfx));
+    ctx->extra_init = false;
+    ctx->step_dist = 0.0;
+    ctx->step_toggle = false;
     memset(ctx->prologue_effects, 0, sizeof(ctx->prologue_effects));
     memset(ctx->trick_effects, 0, sizeof(ctx->trick_effects));
     memset(ctx->femme_trick_sfx, 0, sizeof(ctx->femme_trick_sfx));
@@ -315,6 +363,9 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->banter_rows = ctx->banter_voice_rows = ctx->banter_voice_data = NULL;
     ctx->banter_count = ctx->banter_voice_count = 0;
     ctx->banter_initialized = false;
+    ctx->pending_bar_greeting = false;
+    ctx->idle_silence_sec = 0.0;
+    ctx->dump_accum_frames = 0.0;
     ctx->banter_last_voice = 0;
     ctx->banter_rng = UINT32_C(0x9e3779b9);
     clear_banter(ctx);
@@ -359,19 +410,19 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
             const uint8_t *bank = pak->data + start;
             if (ctx->banter_rows || read32(entry + 4) || len < 8 ||
                 memcmp(bank, "BBT1", 4) || read16(bank + 6) ||
+                !read16(bank + 4) || read16(bank + 4) > BANTER_MAX_LINES ||
                 len != 8u + 8u * read16(bank + 4)) return false;
             ctx->banter_rows = bank + 8;
             ctx->banter_count = read16(bank + 4);
         } else if (kind == 66) {
             if (ctx->banter_voice_rows || read32(entry + 4) || read32(entry + 24) != 48000 ||
-                read32(entry + 28) != 1 || !mount_ending_voices(pak->data + start, len,
+                read32(entry + 28) != 1 || !mount_ending_voices(pak->data + start, len, BANTER_MAX_LINES,
                     &ctx->banter_voice_rows, &ctx->banter_voice_data, &ctx->banter_voice_count)) return false;
             drop_inactive_pages(pak->data + start, (size_t)len, page_size);
         } else if (kind == 57) {
             if (ctx->ending_voice_rows || read32(entry + 4) || read32(entry + 24) != 48000 ||
-                read32(entry + 28) != 1 || !mount_ending_voices(pak->data + start, len,
-                    &ctx->ending_voice_rows, &ctx->ending_voice_data, &ctx->ending_voice_count) ||
-                ctx->ending_voice_count > 255) return false;
+                read32(entry + 28) != 1 || !mount_ending_voices(pak->data + start, len, 255,
+                    &ctx->ending_voice_rows, &ctx->ending_voice_data, &ctx->ending_voice_count)) return false;
             drop_inactive_pages(pak->data + start, (size_t)len, page_size);
         } else if (kind == 58) {
             if (ending_sfx_mounted || read32(entry + 4) || read32(entry + 24) != 48000 ||
@@ -386,7 +437,7 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     for (unsigned i = 0; i < ctx->banter_count; ++i) {
         const uint8_t *row = ctx->banter_rows + 8u * i;
         unsigned voice = read16(row + 4);
-        if (row[0] < BATTLE_START || row[0] > DUEL_LOSE || !row[2] ||
+        if (row[0] < BATTLE_START || row[0] > PAINTING_LINE || !row[2] ||
             row[2] > row[3] || row[3] > 5 || !voice || voice > ctx->banter_voice_count ||
             read16(row + 6)) return false;
     }
@@ -398,6 +449,8 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
         size_t length = (size_t)read64(entry + 16);
         if (is_effect(id)) {
             ctx->effects[id - RFX_SFX_PCM_BASE] = (struct pcm_effect){ data, length / 4u };
+        } else if (is_extra_effect(id)) {
+            ctx->extra_sfx[id - EXTRA_SFX_BASE] = (struct pcm_effect){data, length / 4u};
         } else if (id >= 55u && id <= 56u) {
             ctx->soul_effects[id - 55u] = (struct pcm_effect){data, length / 4u};
         } else if (id >= UINT32_C(0x50020) && id <= UINT32_C(0x50024)) {
@@ -420,6 +473,10 @@ bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->count = count;
     /* The mapping base is recovered from the TOC offset during selection. */
     ctx->data = pak->data;
+    unsigned extra_loaded = 0;
+    for (unsigned i = 0; i < EXTRA_SFX_COUNT; ++i)
+        if (ctx->extra_sfx[i].data) ++extra_loaded;
+    fprintf(stderr, "audio: extra_sfx=%u/%u\n", extra_loaded, EXTRA_SFX_COUNT);
     return true;
 }
 
@@ -475,11 +532,18 @@ static void wsola_next(rfx_audio_ctx_t *ctx, const uint8_t *data)
 static struct sfx_voice *select_effect_voice(rfx_audio_ctx_t *ctx)
 {
     struct sfx_voice *voice = &ctx->voices[0];
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < sizeof(ctx->voices) / sizeof(ctx->voices[0]); ++i) {
         if (!ctx->voices[i].active) return &ctx->voices[i];
-        if (ctx->voices[i].env < voice->env) voice = &ctx->voices[i];
+        if (ctx->voices[i].cursor > voice->cursor) voice = &ctx->voices[i];
     }
     return voice;
+}
+
+static void play_extra(rfx_audio_ctx_t *ctx, unsigned idx)
+{
+    if (idx == 0 || idx > EXTRA_SFX_COUNT) return;
+    struct pcm_effect effect = ctx->extra_sfx[idx - 1u];
+    if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
 }
 
 void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scene)
@@ -488,12 +552,18 @@ void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scen
     pthread_mutex_lock(&ctx->lock);
     if (scene->trick_sfx_card >= 1 && scene->trick_sfx_card <= 12) {
         struct pcm_effect effect = ctx->trick_effects[scene->trick_sfx_card - 1];
-        if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true, .env = 1.f};
+        if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
+        /* These tricks share VFX kinds with other cards. Use the exact card pulse. */
+        switch (scene->trick_sfx_card) {
+        case RFX_CARD_CHECK: play_extra(ctx, SFX_TRICK_IGNITE); break;
+        case RFX_CARD_BREAKTHROUGH: play_extra(ctx, SFX_TRICK_SHATTER); break;
+        case RFX_CARD_DEMONS_BLESSING: play_extra(ctx, SFX_TRICK_BLESSING); break;
+        }
     }
     if (scene->active) {
         if (scene->sfx_id >= 1 && scene->sfx_id <= ctx->ending_sfx_count) {
             struct pcm_effect effect = ctx->ending_sfx[scene->sfx_id - 1];
-            if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true, .env = 1.f};
+            if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
         }
         uint16_t voice = (scene->flags & 4u) && scene->call_voice_id ? scene->call_voice_id : scene->voice_id;
         if (scene->ending_id != ctx->last_ending_id ||
@@ -537,7 +607,7 @@ void rfx_audio_ui_extra(rfx_audio_ctx_t *ctx, const rfx_ui_extra_state_t *extra)
         if (id >= 1u && id <= 6u) {
             struct pcm_effect effect = ctx->femme_trick_sfx[id - 1u];
             if (effect.data)
-                *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true, .env = 1.f};
+                *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
         }
     }
     pthread_mutex_unlock(&ctx->lock);
@@ -549,33 +619,14 @@ void rfx_audio_soul_events(rfx_audio_ctx_t *ctx, uint8_t events)
     for (unsigned i = 0; i < sizeof ctx->soul_effects / sizeof ctx->soul_effects[0]; ++i) {
         struct pcm_effect effect = ctx->soul_effects[i];
         if ((events & (1u << i)) && effect.data)
-            *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true, .env = 1.f};
+            *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
     }
 }
 
 static void trigger_sfx(rfx_audio_ctx_t *ctx, unsigned event)
 {
-    static const struct { float start, end, duration, level; } tones[] = {
-        { 1100, 800, 0.035f, 0.35f }, { 1400, 1800, 0.050f, 0.45f },
-        { 850, 500, 0.055f, 0.45f }, { 1500, 2200, 0.120f, 0.65f },
-        { 2400, 3000, 0.160f, 0.60f }, { 220, 75, 0.150f, 0.75f },
-        { 330, 100, 0.180f, 0.75f }, { 500, 1500, 0.280f, 0.70f },
-        { 180, 55, 0.240f, 0.80f }, { 650, 2000, 0.350f, 0.70f }
-    };
     struct pcm_effect effect = ctx->effects[event];
-    if (!effect.data && ((1u << event) & (RFX_SFX_CHEERS | RFX_SFX_FIRST_WIN))) return;
-    struct sfx_voice *voice = select_effect_voice(ctx);
-    *voice = (struct sfx_voice){ .pcm = effect, .active = true };
-    if (effect.data) {
-        voice->env = 1.0f;
-        return;
-    }
-    if (event == 11 || event == 13) event = 4;
-    if (event == 12) event = 0;
-    voice->inc = 2.0f * PI_F * tones[event].start / 48000.0f;
-    voice->freq_end = 2.0f * PI_F * tones[event].end / 48000.0f;
-    voice->env = tones[event].level;
-    voice->decay = tones[event].level / (tones[event].duration * 48000.0f);
+    if (effect.data) *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
 }
 
 static const uint8_t *select_stem(rfx_audio_ctx_t *ctx, uint32_t stem_id)
@@ -585,7 +636,8 @@ static const uint8_t *select_stem(rfx_audio_ctx_t *ctx, uint32_t stem_id)
     for (uint32_t i = 0; i < ctx->count; ++i) {
         const uint8_t *entry = ctx->toc + (size_t)i * 64u;
         uint32_t id = read32(entry + 4);
-        if (read32(entry) != 4 || is_effect(id) || is_prologue_effect(id) || is_reaction_voice(id)) continue;
+        if (read32(entry) != 4 || is_effect(id) || is_extra_effect(id) ||
+            is_prologue_effect(id) || is_reaction_voice(id)) continue;
         if (id == stem_id) { selected = entry; break; }
         if (id < best) { selected = entry; best = id; }
     }
@@ -614,20 +666,11 @@ static const uint8_t *select_stem(rfx_audio_ctx_t *ctx, uint32_t stem_id)
 
 void rfx_audio_set_paused(rfx_audio_ctx_t *ctx, bool paused, uint32_t next_stem)
 {
-    if (!ctx || ctx->paused == paused) return;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->lock);
     ctx->paused = paused;
-    if (!ctx->pcm) return;
-    if (paused) {
-        // If the device cannot pause, stop supplying frames and let its short queue play out.
-        ctx->hardware_pause = snd_pcm_pause(ctx->pcm, 1) == 0;
-    } else if (ctx->selected && ctx->stem != next_stem) {
-        (void)snd_pcm_drop(ctx->pcm);
-        (void)snd_pcm_prepare(ctx->pcm);
-    } else if (ctx->hardware_pause) {
-        if (snd_pcm_pause(ctx->pcm, 0) < 0) (void)snd_pcm_prepare(ctx->pcm);
-    } else if (snd_pcm_state(ctx->pcm) == SND_PCM_STATE_XRUN) {
-        (void)snd_pcm_prepare(ctx->pcm);
-    }
+    pthread_mutex_unlock(&ctx->lock);
+    (void)next_stem;
 }
 
 uint8_t rfx_audio_reaction_active(const rfx_audio_ctx_t *ctx, uint8_t pending)
@@ -667,7 +710,20 @@ static void start_banter(rfx_audio_ctx_t *ctx, enum banter_event event, uint8_t 
     ctx->banter_voice_frames = read32(row + 8);
     ctx->banter_voice_cursor = 0;
     ctx->banter_voice_id = ctx->banter_last_voice = selected;
+    ctx->banter_event = event;
     ctx->banter_remain_sec = ctx->banter_voice_frames / 48000.0;
+    ctx->idle_silence_sec = 0.0;
+}
+
+static bool keep_scene_banter(const rfx_audio_ctx_t *ctx, uint8_t scene, bool bar_dialogue)
+{
+    return ctx->banter_event >= SYS_STARTUP &&
+        (scene == RFX_SCENE_TITLE || (scene == RFX_SCENE_BAR3D && !bar_dialogue) ||
+         scene == RFX_SCENE_PAINTING || ctx->banter_event == SYS_PAUSE ||
+         ctx->banter_event == SYS_SETTINGS || ctx->banter_event == SYS_EXIT ||
+         ((ctx->banter_event == SYS_NEWGAME || ctx->banter_event == SYS_CONTINUE) &&
+          (scene == RFX_SCENE_PROLOGUE || scene == RFX_SCENE_PROLOGUE_WALK ||
+           scene == RFX_SCENE_TABLETOP)));
 }
 
 static uint8_t removed_banter_card(const rfx_audio_ctx_t *ctx, const uint8_t *hand, unsigned count)
@@ -687,7 +743,7 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
                              const rfx_hud_state_t *hud, const rfx_game_menu_state_t *menu,
                              const rfx_ui_extra_state_t *ux, bool paused, double dt_sec)
 {
-    if (!ctx || !ctx->banter_count || !state || !hud || !menu || !ux) return;
+    if (!ctx || !state || !hud || !menu || !ux) return;
     pthread_mutex_lock(&ctx->lock);
     const uint8_t phase = hud->match_phase;
     const bool tabletop = state->scene_mode == RFX_SCENE_TABLETOP;
@@ -704,22 +760,157 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
         (hud->reaction_voice_id && hud->reaction_voice_id <= RFX_VOICE_TRACK_COUNT &&
          ctx->reaction_tracks[hud->reaction_voice_id - 1u].data);
 
-    if (!paused && ctx->banter_voice_id && dt_sec > 0.0) {
-        ctx->banter_remain_sec -= dt_sec;
-        if (!ctx->pcm && ctx->banter_remain_sec <= 0.0) clear_banter(ctx);
+    const uint8_t scene = state->scene_mode;
+    const bool same_scene = ctx->extra_init && scene == ctx->prev_scene;
+    const bool walking = scene == RFX_SCENE_BAR3D || scene == RFX_SCENE_RESTROOM3D;
+    if (paused || !same_scene || !walking) {
+        ctx->step_dist = 0.0;
+        ctx->step_toggle = false;
     }
-    if (!tabletop || speech || (!rule_menu && (paused || menu->menu_page != RFX_MENU_CLOSED))) {
+    if (!paused) {
+        if (ctx->extra_init && ctx->prev_scene == RFX_SCENE_TITLE &&
+            (scene == RFX_SCENE_BAR3D || tabletop ||
+             scene == RFX_SCENE_PROLOGUE || scene == RFX_SCENE_PROLOGUE_WALK)) {
+            play_extra(ctx, SFX_DOOR_BELL);
+            play_extra(ctx, SFX_CLICK_IMPORTANT);
+        }
+        if (tabletop) {
+            if (!same_scene) {
+                play_extra(ctx, SFX_SIT_DOWN);
+                play_extra(ctx, SFX_RACK_DOWN);
+                play_extra(ctx, SFX_ROUND_START);
+            }
+            if (same_scene && ctx->prev_phase == RFX_PHASE_LINEUP_AND_CHANGE) {
+                if (phase == RFX_PHASE_LINEUP_AND_CHANGE &&
+                    (tray_count != ctx->prev_tray_count ||
+                     memcmp(ctx->prev_lineup, hud->tray_drink_ids, tray_count)))
+                    play_extra(ctx, SFX_BOTTLE_CHANGE);
+                if (phase == RFX_PHASE_PREP_CARDS || phase == RFX_PHASE_GLASS_PICK) {
+                    play_extra(ctx, SFX_CHALLENGE_BONUS);
+                    play_extra(ctx, SFX_SWITCH_PHASE);
+                }
+            }
+            if (!same_scene || phase_changed) {
+                if (phase == RFX_PHASE_PREP_CARDS) {
+                    play_extra(ctx, SFX_FRAMEIN);
+                    play_extra(ctx, SFX_TRICK_CARD_SERVE);
+                } else if (phase == RFX_PHASE_RESOLUTION_AND_RULES) {
+                    play_extra(ctx, SFX_ROTATE_BOARD);
+                    play_extra(ctx, SFX_JUDGE_BOTTLE_SLOTIN);
+                }
+            }
+            if (same_scene) {
+                if (state->coins != ctx->prev_coins)
+                    play_extra(ctx, state->coins > ctx->prev_coins ? SFX_GAIN_COINS : SFX_LOSE_COINS);
+                if (state->player_intox > ctx->prev_player_intox || state->femme_intox > ctx->prev_femme_intox)
+                    play_extra(ctx, SFX_NUMBER_UP);
+                if (state->player_intox < ctx->prev_player_intox || state->femme_intox < ctx->prev_femme_intox)
+                    play_extra(ctx, SFX_NUMBER_DOWN);
+                if (phase == RFX_PHASE_PREP_CARDS && !phase_changed &&
+                    hud->cursor_slot < hand_count && hud->cursor_slot != ctx->prev_cursor_slot)
+                    play_extra(ctx, SFX_FOCUS_HAND);
+            }
+            if (edges & RFX_SFX_CARD) play_extra(ctx, SFX_CLICK_HAND);
+            if (edges & RFX_SFX_LOSS) {
+                play_extra(ctx, SFX_PLAYER_LIMIT);
+                play_extra(ctx, SFX_PLAYER_VOMIT);
+            }
+            if (!same_scene || ux->active_vfx_kind != ctx->prev_vfx_kind ||
+                (ux->active_vfx_frame == 0 && ctx->prev_vfx_frame != 0)) {
+                if (ux->active_vfx_kind == 6) play_extra(ctx, SFX_TRICK_WATER);
+                if (ux->active_vfx_kind == 7) play_extra(ctx, SFX_TRICK_SPIRYTUS);
+            }
+        }
+        if (ctx->extra_init) {
+            if (hud->active_candles < ctx->prev_candles) play_extra(ctx, SFX_EXTINGUISH_LIFE);
+            if (hud->player_level > ctx->prev_level) play_extra(ctx, SFX_LEVEL_UP);
+        }
+        if (walking && same_scene) {
+            double dist = hypot((double)state->cam_pos[0] - ctx->prev_walk_pos[0],
+                                (double)state->cam_pos[2] - ctx->prev_walk_pos[1]);
+            if (isfinite(dist)) ctx->step_dist += dist;
+            if (ctx->step_dist >= 0.65) {
+                unsigned left = scene == RFX_SCENE_BAR3D ? SFX_FOOTSTEP_BAR_L : SFX_FOOTSTEP_TOILET_L;
+                play_extra(ctx, left + ctx->step_toggle);
+                ctx->step_toggle = !ctx->step_toggle;
+                ctx->step_dist = fmod(ctx->step_dist, 0.65);
+            }
+        }
+    }
+    if (ctx->extra_init && menu->menu_page != RFX_MENU_CLOSED) {
+        if (ctx->prev_menu_page == RFX_MENU_CLOSED) {
+            if (!rule_menu) play_extra(ctx, SFX_OPEN_MENU);
+        } else if (menu->menu_cursor != ctx->prev_menu_cursor) {
+            play_extra(ctx, SFX_SWITCH_TAB);
+        }
+    }
+    ctx->extra_init = true;
+    ctx->prev_coins = state->coins;
+    ctx->prev_player_intox = state->player_intox;
+    ctx->prev_femme_intox = state->femme_intox;
+    ctx->prev_candles = hud->active_candles;
+    ctx->prev_level = hud->player_level;
+    ctx->prev_cursor_slot = hud->cursor_slot;
+    ctx->prev_menu_cursor = menu->menu_cursor;
+    ctx->prev_vfx_kind = ux->active_vfx_kind;
+    ctx->prev_vfx_frame = ux->active_vfx_frame;
+    ctx->prev_walk_pos[0] = state->cam_pos[0];
+    ctx->prev_walk_pos[1] = state->cam_pos[2];
+
+    const bool bar = scene == RFX_SCENE_BAR3D;
+    const bool bar_dialogue = bar && (hud->ui_flags & RFX_UI_BAR_DIALOGUE);
+    const bool painting = scene == RFX_SCENE_PAINTING;
+    const bool keep_banter = keep_scene_banter(ctx, scene, bar_dialogue) ||
+        (paused && ctx->banter_event >= SYS_STARTUP);
+    const bool battle = tabletop && (rule_menu || (!paused && menu->menu_page == RFX_MENU_CLOSED));
+    const unsigned stage = hud->story_level < 1 ? 1 : hud->story_level > 5 ? 5 : hud->story_level;
+    enum banter_event event = 0;
+    uint8_t sub_id = 0;
+
+    if (speech || ctx->banter_voice_id || !battle || paused || phase_changed)
+        ctx->idle_silence_sec = 0.0;
+    if (!ctx->pcm && ctx->dump_fp && dt_sec > 0.0) {
+        ctx->dump_accum_frames += (dt_sec > 0.25 ? 0.25 : dt_sec) * 48000.0;
+        if (ctx->dump_accum_frames > 48000.0) ctx->dump_accum_frames = 48000.0;
+    }
+    if (!ctx->pcm && !ctx->dump_fp && ctx->banter_voice_id && (!paused || keep_banter) && dt_sec > 0.0) {
+        ctx->banter_remain_sec -= dt_sec;
+        if (ctx->banter_remain_sec <= 0.0) clear_banter(ctx);
+    }
+
+    if (!bar || bar_dialogue)
+        ctx->pending_bar_greeting = false;
+    else if (!same_scene)
+        ctx->pending_bar_greeting = true;
+
+    if ((speech && !(paused && keep_banter)) || (!battle && !keep_banter) || bar_dialogue)
         clear_banter(ctx);
-    } else {
-        enum banter_event event = 0;
-        uint8_t sub_id = 0;
+
+    if (!ctx->banter_initialized && scene == RFX_SCENE_TITLE)
+        event = SYS_STARTUP;
+    else if (ctx->banter_initialized && ctx->prev_scene == RFX_SCENE_TITLE &&
+             (scene == RFX_SCENE_PROLOGUE || scene == RFX_SCENE_PROLOGUE_WALK))
+        event = SYS_NEWGAME;
+    else if (ctx->banter_initialized && ctx->prev_scene == RFX_SCENE_TITLE && (bar || tabletop))
+        event = SYS_CONTINUE;
+    else if (menu->menu_page == RFX_MENU_PAUSE && ctx->prev_menu_page == RFX_MENU_CLOSED)
+        event = SYS_PAUSE;
+    else if (menu->menu_page == RFX_MENU_SETTINGS && ctx->prev_menu_page != RFX_MENU_SETTINGS)
+        event = SYS_SETTINGS;
+    else if (painting && hud->ui_cursor && (!same_scene || hud->ui_cursor != ctx->prev_painting_line)) {
+        event = PAINTING_LINE;
+        sub_id = hud->ui_cursor;
+    } else if (ctx->pending_bar_greeting && !ctx->banter_voice_id && !speech && !paused) {
+        event = BAR_GREETING;
+        ctx->pending_bar_greeting = false;
+    } else if (battle && !speech && ctx->banter_event < SYS_STARTUP) {
         if (rule_menu) {
             if (rule_edge) {
                 event = FAM_RULE;
                 sub_id = hud->active_rule_id;
             }
         } else if (entering) {
-            event = phase == RFX_PHASE_LINEUP_AND_CHANGE ? BOTTLE_WAIT : BATTLE_START;
+            event = BATTLE_START;
         } else if (phase == RFX_PHASE_LINEUP_AND_CHANGE) {
             if (phase_changed) event = BOTTLE_WAIT;
             else if (tray_count != ctx->prev_tray_count ||
@@ -746,14 +937,24 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
         if (!event && (edges & RFX_SFX_LOSS)) event = DUEL_LOSE;
         if (!event && phase_changed && phase == RFX_PHASE_MATCH_OVER &&
             !((hud->sfx_event_mask | edges) & (RFX_SFX_WIN | RFX_SFX_LOSS))) event = DUEL_DRAW;
-        if (event) {
-            unsigned stage = hud->story_level;
-            start_banter(ctx, event, sub_id, stage < 1 ? 1 : stage > 5 ? 5 : stage);
+        if (!event && !ctx->banter_voice_id && !paused && menu->menu_page == RFX_MENU_CLOSED &&
+            (phase == RFX_PHASE_LINEUP_AND_CHANGE || phase == RFX_PHASE_PREP_CARDS ||
+             phase == RFX_PHASE_GLASS_PICK) && dt_sec > 0.0) {
+            ctx->idle_silence_sec += dt_sec;
+            if (ctx->idle_silence_sec >= 9.0) {
+                ctx->idle_silence_sec = 0.0;
+                event = phase == RFX_PHASE_LINEUP_AND_CHANGE ? BOTTLE_WAIT :
+                    phase == RFX_PHASE_PREP_CARDS ? TRICK_WAIT : GLASS_WAIT;
+                sub_id = 0;
+            }
         }
     }
+    if (event) start_banter(ctx, event, sub_id, stage);
+    if (event == SYS_CONTINUE && !ctx->banter_voice_id) start_banter(ctx, SYS_NEWGAME, 0, stage);
     ctx->banter_initialized = true;
     ctx->prev_scene = state->scene_mode;
     ctx->prev_phase = phase;
+    ctx->prev_painting_line = painting ? hud->ui_cursor : 0;
     ctx->prev_tray_count = tray_count;
     ctx->prev_hand_count = hand_count;
     memcpy(ctx->prev_lineup, hud->tray_drink_ids, tray_count);
@@ -803,45 +1004,62 @@ void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
                       uint32_t stem_id, uint16_t sfx_event_mask,
                       uint8_t reaction_voice_id, uint8_t bar_dialogue_line, uint8_t turbo_hold)
 {
-    if (!ctx || !state || ctx->paused) return;
+    if (!ctx || !state) return;
     pthread_mutex_lock(&ctx->lock);
-    select_bar_voice(ctx, state->scene_mode == RFX_SCENE_BAR3D ? bar_dialogue_line : 0);
-    const bool prologue = state->scene_mode == RFX_SCENE_PROLOGUE ||
-                          state->scene_mode == RFX_SCENE_PROLOGUE_WALK;
-    const bool victory_speech = state->active_video.reel_id == RFX_VICTORY_REEL ||
-        (state->scene_mode == RFX_SCENE_BAR3D && !bar_dialogue_line && !state->scene_blackout);
-    const bool reaction_speech = state->scene_mode == RFX_SCENE_TABLETOP ||
-        state->scene_mode == RFX_SCENE_FLOWCHART;
-    const bool keep_speech = first_win_voice(ctx->reaction_id) ? victory_speech :
-        prologue || (reaction_speech && ctx->reaction_id <= RFX_REACTION_VOICE_COUNT);
-    if (!keep_speech) {
-        ctx->reaction = (struct pcm_effect){0};
-        ctx->reaction_id = 0;
-    }
-    const bool start_speech = first_win_voice(reaction_voice_id) ? victory_speech : prologue || reaction_speech;
-    if (start_speech && reaction_voice_id > 0 && reaction_voice_id <= RFX_VOICE_TRACK_COUNT) {
-        ctx->reaction = ctx->reaction_tracks[reaction_voice_id - 1];
-        ctx->reaction_cursor = 0;
-        ctx->reaction_id = reaction_voice_id;
-    }
-    if (state->scene_mode != RFX_SCENE_TABLETOP || ctx->reaction.data ||
-        ctx->bar_voice_cursor < ctx->bar_voice_frames ||
-        ctx->ending_voice_cursor < ctx->ending_voice_frames) clear_banter(ctx);
-    const uint8_t *fade_from = NULL;
-    if (!ctx->selected || ctx->stem != stem_id) fade_from = select_stem(ctx, stem_id);
-    const uint8_t *pcm_data = ctx->music;
-    if (sfx_event_mask & RFX_SFX_PLAYER_GLASS) sfx_event_mask &= ~RFX_SFX_GLASS;
-    for (unsigned event = 0; event < RFX_SFX_COUNT; ++event)
-        if (sfx_event_mask & (1u << event)) trigger_sfx(ctx, event);
-    if (state->scene_mode == RFX_SCENE_PROLOGUE && state->prologue_sounds) {
-        for (unsigned event = 0; event < 16; ++event) {
-            struct pcm_effect effect = ctx->prologue_effects[event];
-            if ((state->prologue_sounds & (1u << event)) && effect.data)
-                *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true, .env = 1.f};
+    const bool freeze_narrative = ctx->paused;
+    if (!freeze_narrative) {
+        select_bar_voice(ctx, state->scene_mode == RFX_SCENE_BAR3D ? bar_dialogue_line : 0);
+        const bool prologue = state->scene_mode == RFX_SCENE_PROLOGUE ||
+                              state->scene_mode == RFX_SCENE_PROLOGUE_WALK;
+        const bool victory_speech = state->active_video.reel_id == RFX_VICTORY_REEL ||
+            (state->scene_mode == RFX_SCENE_BAR3D && !bar_dialogue_line && !state->scene_blackout);
+        const bool reaction_speech = state->scene_mode == RFX_SCENE_TABLETOP ||
+            state->scene_mode == RFX_SCENE_FLOWCHART;
+        const bool keep_speech = first_win_voice(ctx->reaction_id) ? victory_speech :
+            prologue || (reaction_speech && ctx->reaction_id <= RFX_REACTION_VOICE_COUNT);
+        if (!keep_speech) {
+            ctx->reaction = (struct pcm_effect){0};
+            ctx->reaction_id = 0;
+        }
+        const bool start_speech = first_win_voice(reaction_voice_id) ? victory_speech : prologue || reaction_speech;
+        if (start_speech && reaction_voice_id > 0 && reaction_voice_id <= RFX_VOICE_TRACK_COUNT) {
+            ctx->reaction = ctx->reaction_tracks[reaction_voice_id - 1];
+            ctx->reaction_cursor = 0;
+            ctx->reaction_id = reaction_voice_id;
+        }
+        if (sfx_event_mask & RFX_SFX_PLAYER_GLASS) sfx_event_mask &= ~RFX_SFX_GLASS;
+        for (unsigned event = 0; event < RFX_SFX_COUNT; ++event)
+            if (sfx_event_mask & (1u << event)) trigger_sfx(ctx, event);
+        if (state->scene_mode == RFX_SCENE_PROLOGUE && state->prologue_sounds) {
+            for (unsigned event = 0; event < 16; ++event) {
+                struct pcm_effect effect = ctx->prologue_effects[event];
+                if ((state->prologue_sounds & (1u << event)) && effect.data)
+                    *select_effect_voice(ctx) = (struct sfx_voice){.pcm = effect, .active = true};
+            }
         }
     }
+    const bool narrative_playing = !freeze_narrative && (
+        ctx->reaction.data ||
+        ctx->bar_voice_cursor < ctx->bar_voice_frames ||
+        ctx->ending_voice_cursor < ctx->ending_voice_frames);
+    if ((state->scene_mode != RFX_SCENE_TABLETOP &&
+         !keep_scene_banter(ctx, state->scene_mode, bar_dialogue_line != 0)) ||
+        narrative_playing) clear_banter(ctx);
+    unsigned chunks = 1u;
+    if (!ctx->pcm && ctx->dump_fp) {
+        chunks = (unsigned)(ctx->dump_accum_frames / AUDIO_FRAMES);
+        if (chunks > 16u) chunks = 16u;
+        ctx->dump_accum_frames -= (double)chunks * AUDIO_FRAMES;
+        if (!chunks) {
+            pthread_mutex_unlock(&ctx->lock);
+            return;
+        }
+    }
+    const uint8_t *fade_from = NULL;
+    if (!freeze_narrative && (!ctx->selected || ctx->stem != stem_id)) fade_from = select_stem(ctx, stem_id);
+    const uint8_t *pcm_data = freeze_narrative ? NULL : ctx->music;
     bool turbo = turbo_hold != 0;
-    if (turbo != ctx->turbo) { ctx->turbo = turbo; ctx->ws_ready = false; ctx->ws_pos = WS_HOP; }
+    if (!freeze_narrative && turbo != ctx->turbo) { ctx->turbo = turbo; ctx->ws_ready = false; ctx->ws_pos = WS_HOP; }
     float muffle = state->audio_muffle_pct;
     if (!isfinite(muffle) || muffle < 0.0f) muffle = 0.0f;
     if (muffle > 1.0f) muffle = 1.0f;
@@ -851,72 +1069,71 @@ void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
     float inv = 1.0f / (1.0f + alpha);
     float b0 = (1.0f - cosine) * 0.5f * inv, b1 = 2.0f * b0;
     float a1 = -2.0f * cosine * inv, a2 = (1.0f - alpha) * inv;
-    for (unsigned i = 0; i < AUDIO_FRAMES; ++i) {
-        if (pcm_data && turbo && ctx->ws_pos == WS_HOP) wsola_next(ctx, pcm_data);
-        float effects[2] = {0.0f, 0.0f};
-        for (unsigned v = 0; v < 4; ++v) {
-            struct sfx_voice *voice = &ctx->voices[v];
-            if (!voice->active) continue;
-            if (voice->pcm.data) {
+    for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+        for (unsigned i = 0; i < AUDIO_FRAMES; ++i) {
+            if (pcm_data && turbo && ctx->ws_pos == WS_HOP) wsola_next(ctx, pcm_data);
+            float effects[2] = {0.0f, 0.0f};
+            for (unsigned v = 0; v < sizeof(ctx->voices) / sizeof(ctx->voices[0]); ++v) {
+                struct sfx_voice *voice = &ctx->voices[v];
+                if (!voice->active) continue;
                 for (unsigned c = 0; c < 2; ++c)
                     effects[c] += sample(voice->pcm.data, voice->pcm.frames, voice->cursor, c) / 32768.0f;
                 if (++voice->cursor == voice->pcm.frames) voice->active = false;
-                continue;
             }
-            float tone = sinf(voice->phase) * voice->env;
-            effects[0] += tone;
-            effects[1] += tone;
-            voice->phase += voice->inc;
-            if (voice->phase >= 2.0f * PI_F) voice->phase -= 2.0f * PI_F;
-            voice->inc += (voice->freq_end - voice->inc) * voice->decay / voice->env;
-            voice->env -= voice->decay;
-            if (voice->env <= voice->decay) voice->active = false;
-        }
-        float speech = 0.0f;
-        bool bar_voice_active = ctx->bar_voice_cursor < ctx->bar_voice_frames;
-        if (bar_voice_active) {
-            size_t frame = ctx->bar_voice_cursor++;
-            uint16_t v = (uint16_t)bar_voice_pcm[frame] | (uint16_t)bar_voice_pcm[ctx->bar_voice_frames + frame] << 8;
-            speech = v < 32768u ? (float)v : (float)((int32_t)v - 65536);
-        }
-        bool ending_voice_active = ctx->ending_voice_pcm && ctx->ending_voice_cursor < ctx->ending_voice_frames;
-        if (ending_voice_active) {
-            size_t frame = ctx->ending_voice_cursor++;
-            const uint8_t *pcm = ctx->ending_voice_pcm + frame * 2u;
-            uint16_t v = (uint16_t)pcm[0] | (uint16_t)pcm[1] << 8;
-            speech += v < 32768u ? (float)v : (float)((int32_t)v - 65536);
-            if (ctx->ending_voice_cursor == ctx->ending_voice_frames) ctx->ending_voice_id = 0;
-        }
-        bool banter_active = ctx->pcm && ctx->banter_voice_pcm;
-        if (banter_active) {
-            uint16_t v = read16(ctx->banter_voice_pcm + 2u * ctx->banter_voice_cursor++);
-            speech += v < 32768u ? (float)v : (float)((int32_t)v - 65536);
-            if (ctx->banter_voice_cursor == ctx->banter_voice_frames) clear_banter(ctx);
-        }
-        float duck = (ctx->reaction.data || bar_voice_active || ending_voice_active || banter_active)
-            ? 0.4f : 0.0f;
-        ctx->reaction_duck += (duck - ctx->reaction_duck) * 0.002f;
-        for (unsigned c = 0; c < 2; ++c) {
-            float x = pcm_data ? (turbo ? wsola_buf[WS_HOP * 2u + ctx->ws_pos * 2u + c] : sample(pcm_data, ctx->frames, ctx->cursor, c)) : 0.0f;
-            if (fade_from && !turbo) {
-                float gain = (float)i / (float)(AUDIO_FRAMES - 1u);
-                x = (1.0f - gain) * sample(fade_from, ctx->frames, ctx->cursor, c) + gain * x;
+            float speech = 0.0f;
+            bool bar_voice_active = !freeze_narrative && ctx->bar_voice_cursor < ctx->bar_voice_frames;
+            if (bar_voice_active) {
+                size_t frame = ctx->bar_voice_cursor++;
+                uint16_t v = (uint16_t)bar_voice_pcm[frame] | (uint16_t)bar_voice_pcm[ctx->bar_voice_frames + frame] << 8;
+                speech = v < 32768u ? (float)v : (float)((int32_t)v - 65536);
             }
-            float y = b0 * x + b1 * ctx->x1[c] + b0 * ctx->x2[c] - a1 * ctx->y1[c] - a2 * ctx->y2[c];
-            ctx->x2[c] = ctx->x1[c]; ctx->x1[c] = x;
-            ctx->y2[c] = ctx->y1[c]; ctx->y1[c] = y;
-            y *= 1.0f - ctx->reaction_duck;
-            y += effects[c] * (0.28f * 32767.0f);
-            y += 0.8f * speech;
-            if (ctx->reaction.data)
-                y += 0.8f * sample(ctx->reaction.data, ctx->reaction.frames, ctx->reaction_cursor, c);
-            if (y > 32767.0f) y = 32767.0f;
-            if (y < -32768.0f) y = -32768.0f;
-            ctx->output[i * 2u + c] = (int16_t)y;
+            bool ending_voice_active = !freeze_narrative && ctx->ending_voice_pcm &&
+                ctx->ending_voice_cursor < ctx->ending_voice_frames;
+            if (ending_voice_active) {
+                size_t frame = ctx->ending_voice_cursor++;
+                const uint8_t *pcm = ctx->ending_voice_pcm + frame * 2u;
+                uint16_t v = (uint16_t)pcm[0] | (uint16_t)pcm[1] << 8;
+                speech += v < 32768u ? (float)v : (float)((int32_t)v - 65536);
+                if (ctx->ending_voice_cursor == ctx->ending_voice_frames) ctx->ending_voice_id = 0;
+            }
+            bool banter_active = (ctx->pcm || ctx->dump_fp) && ctx->banter_voice_pcm;
+            if (banter_active) {
+                uint16_t v = read16(ctx->banter_voice_pcm + 2u * ctx->banter_voice_cursor++);
+                speech += v < 32768u ? (float)v : (float)((int32_t)v - 65536);
+                if (ctx->banter_voice_cursor == ctx->banter_voice_frames) clear_banter(ctx);
+            }
+            bool reaction_active = !freeze_narrative && ctx->reaction.data != NULL;
+            float duck = (reaction_active || bar_voice_active || ending_voice_active || banter_active)
+                ? 0.4f : 0.0f;
+            ctx->reaction_duck += (duck - ctx->reaction_duck) * 0.002f;
+            for (unsigned c = 0; c < 2; ++c) {
+                float y = 0.0f;
+                if (!freeze_narrative) {
+                    float x = pcm_data ? (turbo ? wsola_buf[WS_HOP * 2u + ctx->ws_pos * 2u + c] : sample(pcm_data, ctx->frames, ctx->cursor, c)) : 0.0f;
+                    if (fade_from && !turbo) {
+                        float gain = (float)i / (float)(AUDIO_FRAMES - 1u);
+                        x = (1.0f - gain) * sample(fade_from, ctx->frames, ctx->cursor, c) + gain * x;
+                    }
+                    y = b0 * x + b1 * ctx->x1[c] + b0 * ctx->x2[c] - a1 * ctx->y1[c] - a2 * ctx->y2[c];
+                    ctx->x2[c] = ctx->x1[c]; ctx->x1[c] = x;
+                    ctx->y2[c] = ctx->y1[c]; ctx->y1[c] = y;
+                    y *= 1.0f - ctx->reaction_duck;
+                }
+                y += effects[c] * (0.28f * 32767.0f);
+                y += 0.8f * speech;
+                if (reaction_active)
+                    y += 0.8f * sample(ctx->reaction.data, ctx->reaction.frames, ctx->reaction_cursor, c);
+                if (y > 32767.0f) y = 32767.0f;
+                if (y < -32768.0f) y = -32768.0f;
+                ctx->output[i * 2u + c] = (int16_t)y;
+            }
+            if (reaction_active && ++ctx->reaction_cursor == ctx->reaction.frames)
+                ctx->reaction = (struct pcm_effect){0};
+            if (pcm_data) { if (turbo) ++ctx->ws_pos; else ctx->cursor = advance(ctx->cursor, 1, ctx->frames); }
         }
-        if (ctx->reaction.data && ++ctx->reaction_cursor == ctx->reaction.frames)
-            ctx->reaction = (struct pcm_effect){0};
-        if (pcm_data) { if (turbo) ++ctx->ws_pos; else ctx->cursor = advance(ctx->cursor, 1, ctx->frames); }
+        if (ctx->dump_fp)
+            fwrite(ctx->output, sizeof(int16_t), AUDIO_FRAMES * 2u, ctx->dump_fp);
+        fade_from = NULL;
     }
     if (ctx->pcm) {
         snd_pcm_sframes_t written = snd_pcm_writei(ctx->pcm, ctx->output, AUDIO_FRAMES);
@@ -929,6 +1146,7 @@ void rfx_audio_shutdown(rfx_audio_ctx_t *ctx)
 {
     if (!ctx) return;
     if (ctx->pcm) snd_pcm_close(ctx->pcm);
+    if (ctx->dump_fp) fclose(ctx->dump_fp);
     pthread_mutex_destroy(&ctx->lock);
     memset(ctx, 0, sizeof(*ctx));
 }

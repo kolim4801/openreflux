@@ -7,14 +7,15 @@ namespace RefluxPack;
 
 internal static class BattleBanter
 {
-    internal const int Width = 800, Height = 68;
-    private const string Table = "DA_LocalizeTextData_Battle";
+    internal const int Width = 800, Height = 68, MaxLines = 1024;
+    private static readonly string[] Tables = ["Battle", "System", "Bar_Femme", "Past"];
 
     private enum EventKind : byte
     {
         BattleStart = 1, BottleWait = 2, BottleConfirm = 3, BottleChange = 4,
         TrickWait = 5, TrickCard = 6, GlassWait = 7, GlassSelected = 8, Cheers = 9,
-        FamRule = 10, DuelWin = 11, DuelDraw = 12, DuelLose = 13
+        FamRule = 10, DuelWin = 11, DuelDraw = 12, DuelLose = 13,
+        SysStartup = 14, SysNewGame, SysContinue, SysPause, SysSettings, SysExit, BarGreeting, PaintingLine
     }
 
     // Positions match rfx_card_id and rfx_rule_id in openreflux_bridge.h.
@@ -22,10 +23,27 @@ internal static class BattleBanter
         "DOPING", "RESETSHOT", "DEMONSLIVER", "BADBUZZ", "TWOHAND", "MADNESSBELL", "BREAKTHROUGH", "PUKEYKISS"];
     private static readonly string[] Rules = ["", "DOUBLE", "TRIPLE", "CHASER", "SPIRYTUS", "ASTARQUIL",
         "CHAOS", "SUDDENDEATH", "FOG", "ARMAGEDDON", "LIMIT", "DECREE", "HANGOVER", "TAX", "BLESS", "LAST"];
-    private sealed record Line(string Key, EventKind Kind, byte SubId, byte Min, byte Max, JArray Text, string Fallback);
+    private sealed record Line(string Key, EventKind Kind, byte SubId, byte Min, byte Max,
+                               string[] Languages, JArray Text, string Fallback);
 
-    private static (EventKind Kind, byte SubId) Classify(string key)
+    private static (EventKind Kind, byte SubId) Classify(string table, string key)
     {
+        if (table == "System")
+            return (key.Split('_') is ["SYS", var action, _, ..] ? action switch
+            {
+                "STARTUP" => EventKind.SysStartup,
+                "NEWGAME" => EventKind.SysNewGame,
+                "CONTINUE" => EventKind.SysContinue,
+                "POSE" => EventKind.SysPause,
+                "SETTINGS" => EventKind.SysSettings,
+                "EXIT" => EventKind.SysExit,
+                _ => 0
+            } : 0, 0);
+        if (table == "Bar_Femme")
+            return (key.StartsWith("BAR_F_START", StringComparison.Ordinal) ||
+                    key.StartsWith("BAR_F_NEXTBATTLE", StringComparison.Ordinal) ? EventKind.BarGreeting : 0, 0);
+        if (table != "Battle" || !key.StartsWith("BATTLE_", StringComparison.Ordinal)) return default;
+
         var parts = key.Split('_', 4);
         string name = parts.Length > 2 ? parts[2] : "";
         return parts[1] switch
@@ -45,7 +63,8 @@ internal static class BattleBanter
                           part.StartsWith("START", StringComparison.Ordinal) => (EventKind.BattleStart, 0),
             var part when part.StartsWith("GLASS", StringComparison.Ordinal) =>
                 (key.Contains("SELECT", StringComparison.Ordinal) ? EventKind.GlassSelected : EventKind.GlassWait, 0),
-            _ => default
+            "D-HIGH" or "D-LOW" => default,
+            _ => (EventKind.BattleStart, 0)
         };
     }
 
@@ -53,32 +72,44 @@ internal static class BattleBanter
     {
         try
         {
-            var asset = provider.LoadPackage($"PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Text/{Table}.uasset")
-                .GetExports().Single(e => e.Name == Table);
-            JArray Read(string name) => BarLayout.Property(asset, name) as JArray
-                ?? throw new InvalidDataException($"Missing battle dialogue property {name}.");
-            var languages = Read("Languages").Values<string>().ToArray();
-            int english = Array.IndexOf(languages, "en");
             string? TextAt(JArray text, int i) => i >= 0 && i < text.Count ? (string?)text[i] : null;
 
             var candidates = new List<Line>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var row in Read("LocalizeTexts").OfType<JObject>())
+            foreach (string source in Tables)
             {
-                if ((string?)row["Key"] is not string key || !key.StartsWith("BATTLE_", StringComparison.Ordinal) ||
-                    row["Texts"] is not JArray text) continue;
-                var (kind, subId) = Classify(key);
-                if (kind == 0) continue;
-                string? fallback = TextAt(text, english);
-                if (string.IsNullOrWhiteSpace(fallback))
-                    fallback = text.Values<string>().FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
-                if (fallback == null || !seen.Add(key)) continue;
-                (byte Min, byte Max) stages = Regex.Match(key, "_PHASE([0-9]{3})_").Groups[1].Value switch
+                try
                 {
-                    "010" => (1, 1), "020" => (2, 2), "030" => (3, 3), "040" => (4, 5), "999" => (5, 5),
-                    _ => (1, 5)
-                };
-                candidates.Add(new Line(key, kind, subId, stages.Min, stages.Max, text, fallback));
+                    string table = $"DA_LocalizeTextData_{source}";
+                    var asset = provider.LoadPackage($"PUKEY_GODDESS_SHOT_TRICK/Content/Bacchus/Text/{table}.uasset")
+                        .GetExports().Single(e => e.Name == table);
+                    JArray Read(string name) => BarLayout.Property(asset, name) as JArray
+                        ?? throw new InvalidDataException($"Missing {table} property {name}.");
+                    var tableLanguages = Read("Languages").Values<string>().ToArray();
+                    int english = Array.IndexOf(tableLanguages, "en");
+                    var entries = Read("LocalizeTexts").OfType<JObject>()
+                        .Where(row => row["Key"]?.Type == JTokenType.String && row["Texts"] is JArray)
+                        .ToLookup(row => (string)row["Key"]!, row => (JArray)row["Texts"]!, StringComparer.Ordinal);
+                    var keys = source == "Past" ? PaintingScenes.DialogueKeys(provider) : entries.Select(group => group.Key).ToArray();
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        string key = keys[i];
+                        var (kind, subId) = source == "Past" && key.StartsWith("PAST_", StringComparison.Ordinal)
+                            ? (EventKind.PaintingLine, checked((byte)(i + 1))) : Classify(source, key);
+                        if (kind == 0 || entries[key].FirstOrDefault() is not JArray text) continue;
+                        string? fallback = TextAt(text, english);
+                        if (string.IsNullOrWhiteSpace(fallback))
+                            fallback = text.Values<string>().FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+                        if (fallback == null) continue;
+                        (byte Min, byte Max) stages = Regex.Match(key, "_PHASE([0-9]{3})_").Groups[1].Value switch
+                        {
+                            "010" => (1, 1), "020" => (2, 2), "030" => (3, 3), "040" => (4, 5), "999" => (5, 5),
+                            _ => (1, 5)
+                        };
+                        candidates.Add(new Line(key, kind, subId, stages.Min, stages.Max, tableLanguages, text, fallback));
+                    }
+                }
+                catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException || OriginalAudio.ReadFailure(ex))
+                { Warn(source, ex); }
             }
 
             work = Directory.CreateDirectory(Path.Combine(work, "battle-banter")).FullName;
@@ -89,7 +120,9 @@ internal static class BattleBanter
             {
                 try
                 {
-                    string pcm = OriginalAudio.DecodePcm(provider, "Voice", row.Key, work, 1);
+                    string voiceKey = row.Key.StartsWith("SYS_SETTINGS_", StringComparison.Ordinal) &&
+                        row.Key.EndsWith("_TEXT", StringComparison.Ordinal) ? row.Key[..^5] : row.Key;
+                    string pcm = OriginalAudio.DecodePcm(provider, "Voice", voiceKey, work, 1);
                     if (!HasSignal(pcm)) continue;
                     voices.Add(pcm);
                     rows.Add(row);
@@ -98,16 +131,17 @@ internal static class BattleBanter
                 { Warn(row.Key, ex); }
             }
             if (rows.Count == 0) return [];
+            if (rows.Count > MaxLines) throw new InvalidDataException("Too many battle banter lines.");
 
             var locales = new List<PackAsset>();
-            var rendered = new HashSet<string>(StringComparer.Ordinal);
+            var languages = rows.SelectMany(row => row.Languages).Distinct(StringComparer.Ordinal).ToArray();
             for (int i = 0; i < languages.Length; i++)
             {
-                if (languages[i] is not { Length: <= 8 } lang || !ReactionSubtitles.IsLanguage(lang) || !rendered.Add(lang))
+                if (languages[i] is not { Length: <= 8 } lang || !ReactionSubtitles.IsLanguage(lang))
                     continue;
                 try
                 {
-                    string[] captions = rows.Select(row => TextAt(row.Text, i) is { } caption &&
+                    string[] captions = rows.Select(row => TextAt(row.Text, Array.IndexOf(row.Languages, lang)) is { } caption &&
                         !string.IsNullOrWhiteSpace(caption) ? caption : row.Fallback).ToArray();
                     locales.Add(BarDialogue.Render(work, lang, (uint)i, captions, AssetKind.BattleBanterText));
                 }
@@ -193,7 +227,7 @@ internal static class BattleBanter
         Header(voices, "BVA2"u8, 8, 48000, 1);
         int voiceCount = reader.ReadUInt16();
         ulong next = 8UL + 12UL * (uint)voiceCount;
-        if (reader.ReadUInt16() != 0 || voiceCount == 0 || next > voices.Size)
+        if (reader.ReadUInt16() != 0 || voiceCount is < 1 or > MaxLines || next > voices.Size)
             throw new InvalidDataException("Invalid battle banter voice count.");
         for (int i = 0; i < voiceCount; i++)
         {
@@ -206,14 +240,15 @@ internal static class BattleBanter
 
         Header(table, "BBT1"u8, 8, 0, 0);
         int rowCount = reader.ReadUInt16();
-        if (reader.ReadUInt16() != 0 || rowCount == 0 || table.Size != 8UL + 8UL * (uint)rowCount)
+        if (reader.ReadUInt16() != 0 || rowCount is < 1 or > MaxLines || table.Size != 8UL + 8UL * (uint)rowCount)
             throw new InvalidDataException("Invalid battle banter trigger count.");
         for (int i = 0; i < rowCount; i++)
         {
             byte kind = reader.ReadByte(); reader.ReadByte();
             byte min = reader.ReadByte(), max = reader.ReadByte();
             ushort voice = reader.ReadUInt16(), flags = reader.ReadUInt16();
-            if (kind is < 1 or > 13 || min < 1 || min > max || max > 5 || voice < 1 || voice > voiceCount || flags != 0)
+            if (kind < (byte)EventKind.BattleStart || kind > (byte)EventKind.PaintingLine ||
+                min < 1 || min > max || max > 5 || voice < 1 || voice > voiceCount || flags != 0)
                 throw new InvalidDataException("Invalid battle banter trigger.");
         }
 

@@ -197,6 +197,7 @@ struct rfx_render_ctx {
     bool menu_captures_pointer;
     rfx_display_ctx_t *display;
     bool gl_ready;
+    double music_time_sec;
     uint32_t video_w, video_h;
     bool has_sw_video;
     GLuint ui, bar, free_mobile_bar, free_mobile_opaque, video, external, quad, vao, instances, font, video_tex, oes_tex, screen_vao, screen_vbo, white;
@@ -448,6 +449,7 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
 {
     if (!c || !display) return false;
     memset(c, 0, sizeof(*c)); c->display = display;
+    c->music_time_sec = -1.0;
     void *dpy = NULL, *surface = NULL, *context = NULL;
     rfx_display_get_egl(display, &dpy, &surface, &context); (void)surface;
     if (!context || context == EGL_NO_CONTEXT) return true;
@@ -2244,6 +2246,9 @@ static void rect(float x,float y,float w,float h,float r,float g,float b,float a
     p[0]=x; p[1]=y; p[2]=w; p[3]=h; p[4]=r; p[5]=g; p[6]=b; p[7]=a;
     p[8]=2; p[9]=0; p[10]=0; p[11]=0;
 }
+static void ui_shape(float x,float y,float w,float h,float r,float g,float b,float a,
+                     float radius,float border,float glow);
+
 static void flush_ui(rfx_render_ctx_t *c, float w, float h, GLuint texture)
 {
     glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
@@ -2268,6 +2273,11 @@ static void upload_coverage(GLuint *texture, GLsizei width, GLsizei height, cons
 void rfx_render_set_banter_line(rfx_render_ctx_t *c, uint16_t line_id)
 {
     if (c) c->banter_line = line_id;
+}
+
+void rfx_render_set_music_time(rfx_render_ctx_t *c, double sec)
+{
+    if (c) c->music_time_sec = sec;
 }
 
 static bool decode_dialogue_text(const uint8_t *text, uint16_t count, uint16_t row,
@@ -2447,9 +2457,11 @@ static void draw_first_win_text(rfx_render_ctx_t *c, uint8_t line, bool at_table
     flush_ui(c,1280,720,c->first_win_texture);
 }
 
-static void draw_duel_subtitle(rfx_render_ctx_t *c, GLuint texture, float w, float h)
+static void draw_duel_subtitle(rfx_render_ctx_t *c, GLuint texture, float w, float h, float y)
 {
-    const float x = (1280.f - w) / 2.f, y = 26.f;
+    const float x = (1280.f - w) / 2.f;
+    ui_shape(x - 12.f, y - 2.f, w + 24.f, h + 4.f, .025f, .015f, .025f, .62f,
+             (h + 4.f) / 2.f, 0, 0);
     const float offsets[][2] = {{-1.6f, -1.6f}, {1.6f, -1.6f}, {-1.6f, 1.6f}, {1.6f, 1.6f}, {0, 0}};
     for (unsigned i = 0; i < 5; ++i) {
         const float tone = i == 4 ? 1.f : 0.f;
@@ -2472,10 +2484,10 @@ static void reaction_subtitle(rfx_render_ctx_t *c, uint8_t track)
         upload_coverage(&c->subtitle_texture, c->subtitle_width, c->subtitle_height, coverage);
         c->uploaded_subtitle = row;
     }
-    draw_duel_subtitle(c, c->subtitle_texture, c->subtitle_width, c->subtitle_height);
+    draw_duel_subtitle(c, c->subtitle_texture, c->subtitle_width, c->subtitle_height, 16.f);
 }
 
-static void banter_subtitle(rfx_render_ctx_t *c)
+static void banter_subtitle(rfx_render_ctx_t *c, float y)
 {
     static uint8_t banter_cov[800u * 68u];
     if (!c->banter_text_size || !c->banter_line || c->banter_line > c->banter_text_lines) return;
@@ -2485,7 +2497,7 @@ static void banter_subtitle(rfx_render_ctx_t *c)
         upload_coverage(&c->banter_texture, 800, 68, banter_cov);
         c->uploaded_banter_line = c->banter_line;
     }
-    draw_duel_subtitle(c, c->banter_texture, 800, 68);
+    draw_duel_subtitle(c, c->banter_texture, 800, 68, y);
 }
 
 static void matrix_mul(float *out,const float *a,const float *b)
@@ -2946,8 +2958,8 @@ static uint8_t channel(int value)
 
 static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                        const rfx_video_frame_t *f, float time_sec, bool use_drunk_profiles,
-                       const float *placement, float foreground_scale, bool plain, bool keyed_overlay,
-                       int story_stage)
+                       const float *placement, float foreground_scale, float off_x, float off_y,
+                       bool plain, bool keyed_overlay, int story_stage)
 {
     if (f && f->valid && (!f->width || !f->height ||
         f->width>INT_MAX || f->height>INT_MAX || f->stride_y<f->width ||
@@ -3008,6 +3020,8 @@ static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     glUniform1f(glGetUniformLocation(p, "u_sprite_alpha_clip"), -1.0f);
     glUniform1i(glGetUniformLocation(p, "u_has_room_fog"),0);
     glUniform1f(glGetUniformLocation(p, "u_foreground_scale"), foreground_scale);
+    glUniform2f(glGetUniformLocation(p, "u_foreground_offset"),
+                keyed_overlay ? off_x : 0.0f, keyed_overlay ? off_y : 0.0f);
     glUniform4f(glGetUniformLocation(p, "u_video_uv_rect"), 1, 1, 0, 0);
     glUniform1i(glGetUniformLocation(p, "u_plain_video"), plain);
     glUniform1i(glGetUniformLocation(p, "u_keyed_overlay"), keyed_overlay);
@@ -3068,7 +3082,7 @@ static void bar_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s,
     float room[16], placement[16];
     room_projection(c, room, s, aspect);
     matrix_mul(placement, room, world);
-    video_pass(c, s, frame, time_sec, false, placement, 1.0f, false, false, 0);
+    video_pass(c, s, frame, time_sec, false, placement, 1.0f, 0, 0, false, false, 0);
 }
 
 static void draw_prologue_spotlight(rfx_render_ctx_t *c, const rfx_render_state_t *view)
@@ -3109,7 +3123,9 @@ static void begin_room_sprites(rfx_render_ctx_t *c, const rfx_render_state_t *s,
     const float white[3] = {1,1,1};
     glUniform3fv(glGetUniformLocation(program, "u_sprite_tint"), 1, tint ? tint : white);
     glUniform1f(glGetUniformLocation(program, "u_foreground_scale"), 1.0f);
+    glUniform2f(glGetUniformLocation(program, "u_foreground_offset"), 0.0f, 0.0f);
     glUniform1i(glGetUniformLocation(program, "u_plain_video"), false);
+    glUniform1i(glGetUniformLocation(program, "u_keyed_overlay"), false);
     glUniform1i(glGetUniformLocation(program, "u_video"), 0);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -3246,7 +3262,7 @@ static void draw_restroom_flames(rfx_render_ctx_t *c, const rfx_render_state_t *
     glDisable(GL_BLEND);
 }
 
-static void draw_standing_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect)
+static void draw_standing_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect, float beat_t)
 {
     const struct standing_actor *actor = &c->standing;
     if (!actor->texture) return;
@@ -3256,9 +3272,10 @@ static void draw_standing_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s
     float distance = hypotf(dx, dz);
     float ratio = distance > 0.0001f ? actor->half_width / distance : 0.0f;
     float right_x = ratio != 0.0f ? dz * ratio : actor->half_width;
+    float bob = 0.022f * powf(fabsf(sinf(3.14159265f * beat_t * 2.0f)), 1.6f);
     const float world[16] = {
         right_x, 0, -dx * ratio, 0, 0, actor->half_height, 0, 0, 0, 0, 1, 0,
-        actor->center[0], actor->center[1], actor->center[2], 1,
+        actor->center[0], actor->center[1] + bob, actor->center[2], 1,
     };
     const float uv[] = {1, 1, 0, 0};
     draw_sprite_actor(c, s, aspect, world, actor->texture, actor->alpha_clip, uv, NULL);
@@ -3479,8 +3496,6 @@ static void draw_text(rfx_render_ctx_t *c,float x,float y,float scale,
 }
 
 static float ui_text_width(const rfx_render_ctx_t *c, float px, const char *label);
-static void ui_shape(float x,float y,float w,float h,float r,float g,float b,float a,
-                     float radius,float border,float glow);
 
 static void draw_centered_text(rfx_render_ctx_t *c, unsigned font, float cx, float cy, float px,
                                float r, float g, float b, const char *label)
@@ -4091,8 +4106,8 @@ static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsig
     bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
     bool focus = cursor == i && glass_pick;
     unsigned ferment = h->coaster_fermentation_turns[i];
-    float cy = lineup ? 200.f : glass_pick ? 342.f : prep ? 198.f : 348.f;
-    float height = lineup ? 66.f : glass_pick ? 78.f : prep ? 72.f : 40.f;
+    float cy = lineup ? 200.f : glass_pick ? 342.f : prep ? 274.f : 348.f;
+    float height = lineup ? 66.f : glass_pick ? 78.f : prep ? 64.f : 40.f;
     if (seen && c->ui_chrome[21]) {
         draw_stylized_int(c,h->tray_intox_delta[i],cx,cy,height,focus);
     } else if (!seen && (lineup || glass_pick || prep) && c->ui_chrome[98]) {
@@ -6073,10 +6088,13 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     if (s->scene_mode != RFX_SCENE_TABLETOP || !h) c->tray_motion.active = false;
     bool ending=h && (h->ui_flags & RFX_UI_ENDING_OVERLAY) && h->selected_ending_id!=0;
     const bool rule_modal = !ending && h && menu && menu->menu_page == RFX_MENU_RULE_SUGGEST;
+    const bool femme_idle = h && h->active_reel_id == 0 &&
+        (h->active_clip_id <= 3 || h->active_clip_id == 15 || h->active_clip_id == 16 ||
+         (h->active_clip_id == 14 && h->active_bluff_emote != RFX_BLUFF_FLUSTERED));
     const bool duel_video_active = h && (
         h->active_reel_id == RFX_VICTORY_REEL ||
         h->active_reel_id == 7 ||
-        (h->active_reel_id == 0 && h->active_clip_id >= 4));
+        (h->active_reel_id == 0 && !femme_idle));
     const bool duel_static_bg = !ending && s->scene_mode == RFX_SCENE_TABLETOP && !player_hand &&
         !duel_video_active && !rule_modal && h &&
         (h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE || h->match_phase == RFX_PHASE_PREP_CARDS ||
@@ -6094,6 +6112,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     else glClearColor(.06f,.01f,.025f,1);
     glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
     ui_count=0;
+    const float beat_t = c->music_time_sec >= 0.0 ? (float)c->music_time_sec : time_sec;
     if (video) {
         const bool tabletop = !ending && s->scene_mode == RFX_SCENE_TABLETOP;
         float scale = 1.0f;
@@ -6111,9 +6130,9 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         if (tabletop) cache_duel_backdrop(c);
         if (duel_static_bg) {
             bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
+            bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
             GLuint backdrop = lineup ? c->duel_lineup_backdrop : c->duel_table_backdrop;
             if (backdrop) {
-                bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
                 glDisable(GL_CULL_FACE);
                 if (prep) {
                     rect(0,540,1280,180,.04f,.01f,.02f,1);
@@ -6144,12 +6163,29 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                     float warn = fminf(1.0f, s->rim_glow_warn) * (.75f + .25f * sinf(time_sec * 5.0f));
                     ui_shape(0, 0, 1280, 720, .58f, .03f, .09f, .34f * warn, 0, 2, 42);
                 }
+                if (lineup)
+                    draw_tex_mode(c, c->white, 430, 0, 420, 452, .92f, .68f, .72f, .28f,
+                                  .16f, .33f, 1.3f, 14.0f);
+                if (ui_count) flush_ui(c, 1280, 720, c->font);
+
+                float fg_scale = scale, off_x = 0.0f, off_y = 0.0f;
+                if (femme_idle) {
+                    const float bp = beat_t * 2.0f;
+                    const float wave = sinf(3.14159265f * bp);
+                    const float bounce = powf(fabsf(wave), 1.6f);
+                    fg_scale = (lineup ? 0.90f : prep ? 0.80f : 0.88f) * (1.0f + 0.008f * bounce);
+                    off_y = (lineup ? -0.06f : prep ? -0.03f : -0.10f) - 0.014f * bounce;
+                    off_x = 0.008f * wave;
+                    if (h->active_clip_id == 3)
+                        off_x += 0.06f * sinf(2.0f * 3.14159265f * beat_t / 20.0f);
+                }
+                video_pass(c, s, frame, time_sec, tabletop, NULL, fg_scale, off_x, off_y,
+                           false, true, (int)h->story_level);
             } else {
-                video_pass(c, s, frame, time_sec, tabletop, NULL, scale, prologue_video || painting, false,
-                           tabletop && h ? (int)h->story_level : 0);
+                video_pass(c, s, frame, time_sec, tabletop, NULL, scale, 0, 0,
+                           false, false, (int)h->story_level);
             }
-            if (lineup) draw_tex_mode(c, c->white, 430, 0, 420, 452, .92f, .68f, .72f, .44f, .16f, .33f, 1.3f, 14.0f);
-        } else video_pass(c, s, frame, time_sec, tabletop, NULL, scale, prologue_video || painting, false,
+        } else video_pass(c, s, frame, time_sec, tabletop, NULL, scale, 0, 0, prologue_video || painting, false,
                           tabletop && h ? (int)h->story_level : 0);
     }
     if (ending) {
@@ -6200,7 +6236,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                 frame && frame->valid)
                 bar_actor(c, s, frame, aspect, time_sec);
             else
-                draw_standing_actor(c, s, aspect);
+                draw_standing_actor(c, s, aspect, beat_t);
             draw_bar_rabbits(c,s,h,aspect);
             draw_bar_flames(c,s,aspect,time_sec);
         } else if (s->scene_mode == RFX_SCENE_RESTROOM3D) {
@@ -6224,7 +6260,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
             GLint previous[2], scene[4];
             bool scaled = begin_scene_resolution(c, viewport, menu, walking, false, previous, scene);
             scene3d(c, &view, aspect, time_sec, false, 0);
-            draw_standing_actor(c, &view, aspect);
+            draw_standing_actor(c, &view, aspect, 0.0f);
             draw_wave(c, &view, aspect);
             draw_prologue_spotlight(c, &view);
             draw_bar_flames(c,&view,aspect,time_sec);
@@ -6269,7 +6305,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     if (ui_count) flush_ui(c,1280,720,c->font);
     if (s->active_video.reel_id == RFX_SOUL_REEL && frame && frame->valid &&
         frame->pts >= s->active_video.start_idr_pts && frame->pts < s->active_video.end_pts)
-        video_pass(c,s,frame,time_sec,false,NULL,1.0f,false,true,0);
+        video_pass(c,s,frame,time_sec,false,NULL,1.0f,0,0,false,true,0);
     player_hand_layer(c,player_hand);
     if (c->search_offer.acquisition == RFX_SOUL_KEY_REVEAL && c->search_offer.key >= 1 &&
         c->search_offer.key <= 2 && c->search_offer.price) {
@@ -6288,11 +6324,12 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     if (!ending && h && menu && menu->menu_page != RFX_MENU_CLOSED) {
         pause_overlay(c,s,h,menu);
         flush_ui(c,1280,720,c->font);
+        if (c->banter_line) banter_subtitle(c, 642.f);
     } else if (!ending && h && h->first_win_line) {
         draw_first_win_text(c,h->first_win_line,s->scene_mode == RFX_SCENE_TABLETOP);
     } else if (!ending && s->scene_mode == RFX_SCENE_TABLETOP) {
         if (subtitle) reaction_subtitle(c, subtitle);
-        else if (c->banter_line) banter_subtitle(c);
+        else if (c->banter_line) banter_subtitle(c, 16.f);
     } else if (!ending && h && s->scene_mode == RFX_SCENE_BAR3D && !s->scene_blackout &&
                (h->ui_flags & RFX_UI_BAR_DIALOGUE)) {
         draw_dialogue_line(c, h, DIALOGUE_BAR, h->ui_cursor, -1.0f);
@@ -6318,6 +6355,11 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         draw_dialogue_line(c, h, DIALOGUE_PROLOGUE, h->ui_cursor, -1.0f);
     } else if (painting && h) {
         draw_dialogue_line(c, h, DIALOGUE_PAINTING, h->ui_cursor, -1.0f);
+    } else if (!ending && c->banter_line &&
+               ((s->scene_mode == RFX_SCENE_TITLE && (!menu || menu->menu_page == RFX_MENU_CLOSED)) ||
+                (s->scene_mode == RFX_SCENE_BAR3D && !s->scene_blackout &&
+                 !(h && (h->ui_flags & RFX_UI_BAR_DIALOGUE))))) {
+        banter_subtitle(c, 16.f);
     }
 }
 

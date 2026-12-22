@@ -15,6 +15,7 @@ uniform float u_drunk_pct;
 uniform float u_time;
 uniform float u_rim_glow;
 uniform float u_foreground_scale;
+uniform vec2 u_foreground_offset;
 uniform vec4 u_video_uv_rect;
 uniform bool u_place_in_room;
 uniform bool u_plain_video;
@@ -63,7 +64,10 @@ vec3 backdrop_sample(vec2 uv, float t) {
 
 void main() {
     // Frame the performer independently of the backdrop effects.
-    vec2 foreground_uv = (v_uv - 0.5) / u_foreground_scale + 0.5;
+    vec2 foreground_uv = (v_uv - 0.5 - u_foreground_offset) / u_foreground_scale + 0.5;
+    if (u_keyed_overlay &&
+        (foreground_uv.x < 0.0 || foreground_uv.x > 1.0 || foreground_uv.y < 0.0 || foreground_uv.y > 1.0))
+        discard;
     vec4 texel = texture(u_video, foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw);
     if (u_plain_video) {
         frag_color = vec4(texel.rgb, 1.0);

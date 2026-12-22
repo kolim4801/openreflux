@@ -16,13 +16,38 @@ internal static class OriginalAudio
     private static readonly (string Group, string Name, uint Id)[] Sources =
     [
         ("BGM", "bgm010", 33), ("BGM", "bgm080", 34),
-        ("SE", "Drinking", 45), ("SE", "CheersReaction", 50), ("SE", "SelectGlass", 51),
+        ("SE", "FocusButton", 40), ("SE", "ClickButton", 41), ("SE", "CancelSelected", 42),
+        ("SE", "TakeTrickCard", 43), ("SE", "SelectGlass", 44), ("SE", "Drinking", 45),
+        ("SE", "DrinkingReaction", 46), ("SE", "FemmeTrick_Rule", 47),
+        ("ME", "me002", 48), ("ME", "me004", 49),
+        ("SE", "CheersReaction", 50), ("SE", "SelectGlass", 51),
         ("SE", "FocusGlass", 52), ("SE", "PutGlass", 53),
         ("SE", "Trick_Lighter", 0x7_0001), ("SE", "Trick_IcePick", 0x7_0002),
         ("SE", "Trick_DemonBlessing", 0x7_0003), ("SE", "Cointoss", 0x7_0004),
         ("SE", "Trick_Doping", 0x7_0005), ("SE", "Trick_ResetShot", 0x7_0006),
         ("SE", "Trick_TwoHand", 0x7_0009), ("SE", "Trick_Bell", 0x7_000A),
-        ("SE", "Trick_Hammer", 0x7_000B), ("SE", "T_PLAYER_PUKEYKISS_A_SE", 0x7_000C)
+        ("SE", "Trick_Hammer", 0x7_000B), ("SE", "T_PLAYER_PUKEYKISS_A_SE", 0x7_000C),
+        ("SE", "BottleChange", 0x8_0001), ("SE", "RackDown", 0x8_0002),
+        ("SE", "RoundStart", 0x8_0003), ("SE", "ChallengeBonus", 0x8_0004),
+        ("SE", "SwitchPhase", 0x8_0005), ("SE", "Framein", 0x8_0006),
+        ("SE", "FocusHand", 0x8_0007), ("SE", "ClickHand", 0x8_0008),
+        ("SE", "RotateBoard", 0x8_0009), ("SE", "JudgeBottleSlotin", 0x8_000A),
+        ("SE", "GainTP", 0x8_000B), ("SE", "Baccuhs_NumberUp_1", 0x8_000C),
+        ("SE", "Baccuhs_NumberDown_1", 0x8_000D), ("SE", "GainCoins", 0x8_000E),
+        ("SE", "LoseCoins", 0x8_000F), ("SE", "LevelUp", 0x8_0010),
+        ("SE", "StatUp", 0x8_0011), ("SE", "OpenMenu", 0x8_0012),
+        ("SE", "SwitchTab", 0x8_0013), ("SE", "Opendialog", 0x8_0014),
+        ("SE", "Error", 0x8_0015), ("SE", "DoorBell", 0x8_0016),
+        ("SE", "ClickButton_Important", 0x8_0017), ("SE", "SitDown", 0x8_0018),
+        ("SE", "SearchFocus", 0x8_0019), ("SE", "Memo_Open", 0x8_001A),
+        ("SE/Footstep", "Footstep_Bar_L", 0x8_001B), ("SE/Footstep", "Footstep_Bar_R", 0x8_001C),
+        ("SE/Footstep", "Footstep_Toilet_L", 0x8_001D), ("SE/Footstep", "Footstep_Toilet_R", 0x8_001E),
+        ("SE", "Playerlimit", 0x8_001F), ("SE", "PlayerVomit", 0x8_0020),
+        ("SE", "ExtinguishLife", 0x8_0021), ("SE", "Trick_Check_Ignite", 0x8_0022),
+        ("SE", "Trick_Breakthrough_Shatter", 0x8_0023), ("SE", "Trick_DemonBlessing_Effect", 0x8_0024),
+        ("SE", "Trick_HeavenHell_Spirytus", 0x8_0025), ("SE", "Trick_HeavenHell_Water", 0x8_0026),
+        ("SE", "Trick_MadnessBell_Fail", 0x8_0027), ("SE", "Cointoss_Decided", 0x8_0028),
+        ("SE", "TrickCardServe", 0x8_0029), ("SE", "TrickCardError", 0x8_002A)
     ];
 
     public static List<PackAsset> Import(DefaultFileProvider provider, string work)
@@ -34,7 +59,9 @@ internal static class OriginalAudio
         {
             string assetName = group == "Voice"
                 ? FormattableString.Invariant($"reaction_{id - ReactionDialogue.AudioBase:000}.pcm")
-                : $"{name}.pcm";
+                : id >= 0x8_0001u && id <= 0x8_002Au
+                    ? FormattableString.Invariant($"sfx_{id - 0x8_0000u:00}.pcm")
+                    : $"{name}.pcm";
             if (decoded.TryGetValue(name, out string? previous))
             {
                 if (previous != null)
@@ -48,11 +75,11 @@ internal static class OriginalAudio
                 decoded.Add(name, output);
                 assets.Add(new PackAsset(AssetKind.AudioPcm, id, assetName, 48000, 2, output));
             }
-            catch (Exception ex) when (ReadFailure(ex))
+            catch (Exception ex) when (ex is KeyNotFoundException || ReadFailure(ex))
             {
                 decoded.Add(name, null);
                 string reason = ex.GetBaseException().Message.Split('\n', 2)[0].TrimEnd();
-                Console.Error.WriteLine($"Warning: Original audio {name}: {reason} Use {DecoderVariable} for an FFmpeg build with Unreal Bink Audio (UEBA) support.");
+                Console.Error.WriteLine($"Warning: Original audio {group}/{name}: {reason} Use {DecoderVariable} for an FFmpeg build with Unreal Bink Audio (UEBA) support.");
             }
         }
         reactions.AddCueTable(assets, work);

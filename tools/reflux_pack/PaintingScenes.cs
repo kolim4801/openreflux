@@ -56,7 +56,10 @@ internal static class PaintingScenes
         }
     }
 
-    private static (SourceClip, List<Line>) ReadScene(DefaultFileProvider provider, string work, string place, uint clip)
+    internal static string[] DialogueKeys(DefaultFileProvider provider) =>
+        Places.SelectMany(place => ReadScript(provider, place).Lines.Select(line => line.Key)).ToArray();
+
+    private static (string Movie, List<Line> Lines) ReadScript(DefaultFileProvider provider, string place)
     {
         string script = $"/Game/Bacchus/EventScript/Search/Painting/CS_Search_Painting_{place}";
         var objects = provider.LoadPackage(Content + "/" + script[6..] + ".uasset").GetExports()
@@ -96,6 +99,12 @@ internal static class PaintingScenes
             }
         }
         if (movie is null || lines.Count == 0) throw new InvalidDataException("Incomplete painting scene.");
+        return (movie, lines);
+    }
+
+    private static (SourceClip, List<Line>) ReadScene(DefaultFileProvider provider, string work, string place, uint clip)
+    {
+        var (movie, lines) = ReadScript(provider, place);
         var animated = provider.LoadPackage(GameAsset(movie)).GetExports()
             .Single(a => a.ExportType == "BCS_FamAnimationDataAsset");
         var data = BarLayout.Property(animated, "FamAnimationData") as JObject;

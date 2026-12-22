@@ -488,6 +488,7 @@ int main(int argc, char **argv)
             }
             rfx_audio_battle_banter(audio, &state, &hud, &menu, &ui_extra, paused, dt);
             rfx_render_set_banter_line(renderer, rfx_audio_banter_active(audio));
+            rfx_render_set_music_time(renderer, rfx_audio_music_time_sec(audio));
             rfx_render_frame(renderer, &state, &hud, &menu, player_hand, subtitle,
                              have_held ? &held_vf : NULL, (float)render_time);
             bool presented = rfx_display_present(display,
@@ -496,11 +497,16 @@ int main(int argc, char **argv)
                 !(ending.active && (ending.panel_id != 0 || (ending.flags & 0x1Cu) != 0))
                     ? &held_vf : NULL);
             if (!presented) { failed = true; break; }
-            if (!paused || first_win_summary) {
-                uint8_t bar_dialogue = state.scene_mode == RFX_SCENE_BAR3D &&
-                    (hud.ui_flags & RFX_UI_BAR_DIALOGUE) ? hud.ui_cursor : 0;
-                rfx_audio_update(audio, &state, hud.audio_stem_id, hud.sfx_event_mask,
-                                 hud.reaction_voice_id, bar_dialogue, input.turbo_hold);
+            const bool suppress_audio = paused && !first_win_summary;
+            uint8_t bar_dialogue = !suppress_audio && state.scene_mode == RFX_SCENE_BAR3D &&
+                (hud.ui_flags & RFX_UI_BAR_DIALOGUE) ? hud.ui_cursor : 0;
+            rfx_render_state_t audio_state = state;
+            if (suppress_audio) audio_state.prologue_sounds = 0;
+            rfx_audio_update(audio, &audio_state, hud.audio_stem_id,
+                             suppress_audio ? 0 : hud.sfx_event_mask,
+                             suppress_audio ? 0 : hud.reaction_voice_id,
+                             bar_dialogue, input.turbo_hold);
+            if (!suppress_audio) {
                 rfx_audio_ending_scene(audio, &ending);
                 rfx_audio_ui_extra(audio, &ui_extra);
             }
