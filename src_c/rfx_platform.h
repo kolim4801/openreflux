@@ -62,6 +62,10 @@ void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
                       uint8_t reaction_voice_id, uint8_t bar_dialogue_line, uint8_t turbo_hold);
 void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scene);
 void rfx_audio_ui_extra(rfx_audio_ctx_t *ctx, const rfx_ui_extra_state_t *extra);
+void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
+                             const rfx_hud_state_t *hud, const rfx_game_menu_state_t *menu,
+                             const rfx_ui_extra_state_t *ux, bool paused, double dt_sec);
+uint16_t rfx_audio_banter_active(const rfx_audio_ctx_t *ctx);
 uint8_t rfx_audio_reaction_active(const rfx_audio_ctx_t *ctx, uint8_t pending);
 void rfx_audio_shutdown(rfx_audio_ctx_t *ctx);
 
@@ -104,6 +108,7 @@ void rfx_render_set_search_offer(rfx_render_ctx_t *ctx, rfx_search_offer_ui_t of
 void rfx_render_set_ending_scene(rfx_render_ctx_t *ctx, rfx_ending_scene_t scene);
 void rfx_render_set_ui_extra(rfx_render_ctx_t *ctx, rfx_ui_extra_state_t extra);
 void rfx_render_set_language(rfx_render_ctx_t *ctx, const rfx_mapped_file_t *pak, uint8_t lang_index);
+void rfx_render_set_banter_line(rfx_render_ctx_t *ctx, uint16_t line_id);
 void rfx_render_set_boot_notice(rfx_render_ctx_t *ctx, uint8_t alpha);
 bool rfx_render_has_ui_extras(const rfx_render_ctx_t *ctx);
 void rfx_render_frame(rfx_render_ctx_t *ctx, const rfx_render_state_t *state,

@@ -201,7 +201,7 @@ package body OpenReflux.Pak is
            Id => Read_32 (Base_Addr, Pos + 4), Offset => Read_64 (Base_Addr, Pos + 8),
            Size => Read_64 (Base_Addr, Pos + 16), P0 => Read_32 (Base_Addr, Pos + 24),
            P1 => Read_32 (Base_Addr, Pos + 28), CRC => Read_32 (Base_Addr, Pos + 32));
-         if State.Entries (I).Kind not in 1 .. 64 or else State.Entries (I).Size = 0
+         if State.Entries (I).Kind not in 1 .. 66 or else State.Entries (I).Size = 0
            or else not Valid_Range (State.Entries (I).Offset, State.Entries (I).Size, Byte_Len)
            or else Overlap (State.Entries (I).Offset, State.Entries (I).Size, T_Off, T_Size)
            or else Overlap (State.Entries (I).Offset, State.Entries (I).Size, C_Off, C_Size)

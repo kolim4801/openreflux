@@ -136,6 +136,7 @@ internal static class ReelBuilder
         KeyPrayers.Verify(pak, index);
         PaintingScenes.Verify(pak, index);
         EndingScenes.Verify(pak, index);
+        BattleBanter.Verify(pak, index);
         UiExtras.Verify(pak, index);
         DuelEffects.Verify(pak, index);
         SoulAcquisition.Verify(pak, index);

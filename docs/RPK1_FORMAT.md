@@ -262,3 +262,13 @@ build/x86_64_rel/test_gate4_restroom_persistence --painting-scenes /path/to/refl
 
 Press Esc or controller B during exploration or a solo match to open the game menu. It shows the current stage, coins, limit and candles. It can resume, open settings, return to the title, or quit. Returning to the title and quitting ask for confirmation. Look speed, walking speed and vertical inversion apply for the current session. Open Settings from the title or pause screen to select a 3D render resolution. Tap a preset or use Left/Right. The host saves the choice across launches. VIM1S defaults to 384 × 216 and MSI Claw defaults to Native.
 
+
+## Battle Banter
+
+These optional banks use asset ID 0 and little-endian fields.
+
+- Kind 64 (`battle-banter.bin`) starts with `BBT1`, a `u16` row count, and a reserved zero `u16`. Each eight-byte row has four `u8` fields for event kind, sub-ID, minimum stage, and maximum stage, followed by a one-based `u16` voice and a zero `u16` flags field. Stages run from 1 through 5. Card and rule events use their card or rule ID as the sub-ID and fall back to 0.
+- Kind 65 (`battle-banter-text.bin`) starts with `BTL1`, a `u32` locale count, and a reserved zero `u32`. Each descriptor has an eight-byte zero-padded ASCII language tag, a bank-relative `u32` offset, and a `u32` length. Each `BDT1` locale block contains a `u16` line count, a zero `u16`, and `count + 1` payload-relative `u32` offsets. Lines match the one-based voice indices. RLE expands each line to 800 × 68 coverage bytes. The low seven bits of each code give the run length minus one. The high bit selects zeros when set and literal bytes when clear.
+- Kind 66 (`battle-banter-voices.bin`) sets Param0 to 48000 and Param1 to 1. Its `BVA2` header has a `u16` count and a zero `u16`, followed by rows of three `u32` fields for bank-relative offset, byte length, and frame count. Voice data is signed 16-bit mono PCM at 48 kHz.
+
+Event kinds 1–13 are battle start, bottle wait, bottle confirm, bottle change, trick wait, trick card, glass wait, glass selected, cheers, Femme rule, duel win, duel draw, and duel loss, respectively.

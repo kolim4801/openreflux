@@ -256,6 +256,7 @@ internal static class UeExtractor
         if (usmapPath != null)
         {
             outputAssets.AddRange(OriginalAudio.Import(provider, work));
+            outputAssets.AddRange(BattleBanter.Import(provider, work));
             outputAssets.AddRange(BarDialogue.Import(provider, work, out var barClips));
             outputClips.AddRange(barClips);
             outputAssets.AddRange(SoulAcquisition.Import(provider, work, out var soulPrayer));

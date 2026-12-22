@@ -20,6 +20,8 @@ internal static class LocalAssetUpdate
         assets.AddRange(hands);
         var audio = OriginalAudio.Import(provider, work);
         assets.AddRange(audio);
+        var battleBanter = BattleBanter.Import(provider, work);
+        assets.AddRange(battleBanter);
         assets.AddRange(BarDialogue.Import(provider, work, out var barClips));
         assets.AddRange(SoulAcquisition.Import(provider, work, out var soulPrayer));
         if (ReactionFraming.Import(provider, work) is { } framing)
@@ -155,7 +157,8 @@ internal static class LocalAssetUpdate
             foreach (var entry in index.Entries)
             {
                 if (keys.Contains((entry.Kind, entry.Id)) || (dialogueUpdated &&
-                    entry.Kind is AssetKind.BarDialogueText or AssetKind.BarDialogueVoice or AssetKind.BarMotion or AssetKind.KeyDialogue))
+                    entry.Kind is AssetKind.BarDialogueText or AssetKind.BarDialogueVoice or AssetKind.BarMotion or AssetKind.KeyDialogue) ||
+                    battleBanter.Any(asset => asset.Kind == entry.Kind))
                     continue;
                 string path = Path.Combine(work, $"payload_{entry.Kind}_{entry.Id}");
                 source.Position = checked((long)entry.Offset);

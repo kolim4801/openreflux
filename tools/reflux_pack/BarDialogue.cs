@@ -221,17 +221,21 @@ internal static class BarDialogue
             AssetKind.PaintingText => "painting",
             AssetKind.FirstVictoryText => "first-win",
             AssetKind.EndingText => "ending-text",
+            AssetKind.BattleBanterText => "battle-banter-text",
             AssetKind.UiStrings => "ui-strings",
             _ => "bar-dialogue"
         };
         string name = $"{prefix}-{language}";
         string raw = Path.Combine(work, name + ".gray");
         string path = Path.Combine(work, name + ".bin");
+        bool battle = kind == AssetKind.BattleBanterText;
+        int width = battle ? BattleBanter.Width : Width;
+        int height = battle ? BattleBanter.Height : Height;
         try
         {
             bool localFont = comic?.FontName is not null && language is not ("ja" or "zh-hans" or "zh-hant" or "ko" or "th");
-            SubtitleRaster.Write(work, name, language, Width, Height, kind == AssetKind.PrologueText ? (comic is null ? 21 : localFont ? 36 : 28) : kind == AssetKind.TrickText ? 18 : kind == AssetKind.UiStrings ? 16 : 24,
-                comic is null && kind != AssetKind.TrickText ? 5 : 7, text, localFont ? comic!.FontName : null, localFont ? comic!.FontDirectory : null,
+            SubtitleRaster.Write(work, name, language, width, height, battle ? 30 : kind == AssetKind.PrologueText ? (comic is null ? 21 : localFont ? 36 : 28) : kind == AssetKind.TrickText ? 18 : kind == AssetKind.UiStrings ? 16 : 24,
+                battle ? 2 : comic is null && kind != AssetKind.TrickText ? 5 : 7, text, localFont ? comic!.FontName : null, localFont ? comic!.FontDirectory : null,
                 italic: comic is not null);
             using var raster = File.OpenRead(raw);
             using var output = new BinaryWriter(File.Create(path));
@@ -242,13 +246,13 @@ internal static class BarDialogue
             var offsets = new uint[text.Length + 1];
             output.BaseStream.Position += offsets.Length * 4;
             long payload = output.BaseStream.Position;
-            byte[] frame = new byte[Width * Height];
+            byte[] frame = new byte[width * height];
             for (int i = 0; i < text.Length; i++)
             {
                 raster.ReadExactly(frame);
-                if (frame.Max() < 128 || frame.AsSpan(0, Width).ContainsAnyExcept((byte)0) ||
-                    frame.AsSpan(Width * (Height - 1), Width).ContainsAnyExcept((byte)0))
-                    throw new InvalidDataException($"A bar caption is blank or exceeds its raster (line {i + 1}).");
+                if (frame.Max() < 128 || frame.AsSpan(0, width).ContainsAnyExcept((byte)0) ||
+                    frame.AsSpan(width * (height - 1), width).ContainsAnyExcept((byte)0))
+                    throw new InvalidDataException($"A caption is blank or exceeds its raster (line {i + 1}).");
                 offsets[i] = checked((uint)(output.BaseStream.Position - payload));
                 for (int pos = 0; pos < frame.Length;)
                 {
@@ -264,7 +268,7 @@ internal static class BarDialogue
             offsets[^1] = checked((uint)(output.BaseStream.Position - payload));
             output.BaseStream.Position = index;
             foreach (uint offset in offsets) output.Write(offset);
-            return new PackAsset(kind, id, language, Width, Height, path);
+            return new PackAsset(kind, id, language, (uint)width, (uint)height, path);
         }
         finally
         {
@@ -305,16 +309,17 @@ internal static class BarDialogue
         foreach (var entry in captions) VerifyCaptionAsset(pak, entry, lines);
     }
 
-    internal static void VerifyCaptionAsset(Stream pak, TocEntry entry, int lines)
+    internal static void VerifyCaptionAsset(Stream pak, TocEntry entry, int lines, int width = Width, int height = Height)
     {
         using var reader = new BinaryReader(pak, System.Text.Encoding.UTF8, leaveOpen: true);
         int header = 8 + (lines + 1) * 4;
-        if (!ReactionSubtitles.IsLanguage(entry.Name) || entry.Param0 != Width || entry.Param1 != Height ||
-            entry.Size <= (ulong)header || entry.Size > 32_000_000)
-            throw new InvalidDataException("Invalid bar dialogue text entry.");
+        if (!ReactionSubtitles.IsLanguage(entry.Name) || entry.Param0 != width || entry.Param1 != height ||
+            entry.Size <= (ulong)header || entry.Size > (ulong)header + (ulong)lines * (uint)(2 * width * height))
+            throw new InvalidDataException("Invalid dialogue text entry.");
         pak.Position = checked((long)entry.Offset);
         byte[] data = reader.ReadBytes(checked((int)entry.Size));
-        if (!data.AsSpan(0, 4).SequenceEqual("BDT1"u8) || data[4] != lines || data[5] != 0 ||
+        if (data.Length != (long)entry.Size || !data.AsSpan(0, 4).SequenceEqual("BDT1"u8) ||
+            BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(4)) != lines ||
             data[6] != 0 || data[7] != 0 || BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8)) != 0)
             throw new InvalidDataException("Invalid bar dialogue text signature or index.");
         int pos = header;
@@ -331,7 +336,7 @@ internal static class BarDialogue
                 pixels += count;
                 if ((code & 128) == 0) pos += count;
             }
-            if (pos != endRow || pixels != Width * Height)
+            if (pos != endRow || pixels != width * height)
                 throw new InvalidDataException("Invalid bar dialogue text raster.");
         }
         if (pos != data.Length) throw new InvalidDataException("Unexpected data after bar text rows.");

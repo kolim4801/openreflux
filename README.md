@@ -1,6 +1,6 @@
-# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.1.0)
+# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.1.1)
 
-> **Status — Still in Active Development (`v0.1.0` Early Preview)**  
+> **Status — Still in Active Development (`v0.1.1` Early Preview)**  
 > The release includes native Linux `x86_64` and Linux `ARM64` (`aarch64`) engine installers and archives, plus RefluxPack for Linux `x64`, Windows `x64`, and macOS `arm64`. Native Windows and macOS game engine builds are not yet shipped. Scene work, polish, and platform support are ongoing.
 >
 > **Clean-Room Release (Zero Game Data)**  
@@ -24,25 +24,26 @@
 - **Original game loop and visual parity.** The prologue and 3D entrance walk lead into 3D bar exploration and spotlight lighting. Stage 1–5 duels feature crimson vortex, violet smoke, and abyss backdrops, plus the bottle lineup, the 40-rank Drunken Deception trick card guide, high-alcohol Femme poses, and One_Shot reactions. The campaign includes Wall Mirror Silver and Gold keys, 3D Restroom revives, triptych painting stories, Bad Endings, and 99 Showdowns in Hell.
 - **Reflux Extended Mode (`--ruleset extended`).** Enables the extended duel and campaign rules. The installer defaults to classic.
 - **Built-in LAN WebSocket PvP (`--pvp-port`).** The engine serves the embedded `femme_ctrl.html` controller for a second player on the local network.
-- **Story routes flowchart and 15-language subtitles.** Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
+- **Story routes flowchart.**
+- **Full in-duel Femme voice and 15-language subtitle parity.** Subtitles cover duels, the bar, the prologue, Wall Mirror keys, the first victory, and all 11 endings. Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
 - **Selectable 3D render resolution scaling.** Choose Native, 720p, 540p, 360p, or 216p under Settings. The interface and video stay at output resolution.
 
-## Downloads (`v0.1.0`)
+## Downloads (`v0.1.1`)
 
 | Target | Packages |
 | --- | --- |
-| Linux x86_64 engine | `openreflux-0.1.0-linux-x86_64.run`, `openreflux-0.1.0-linux-x86_64.tar.gz` |
-| Linux ARM64 engine | `openreflux-0.1.0-linux-aarch64.run`, `openreflux-0.1.0-linux-aarch64.tar.gz` |
-| RefluxPack for Linux x64 | `reflux-pack-0.1.0-linux-x64.tar.gz` |
-| RefluxPack for Windows x64 | `reflux-pack-0.1.0-win-x64.zip` |
-| RefluxPack for macOS arm64 | `reflux-pack-0.1.0-osx-arm64.tar.gz` |
-| Source archive | `openreflux-0.1.0-src.tar.gz` |
+| Linux x86_64 engine | `openreflux-0.1.1-linux-x86_64.run`, `openreflux-0.1.1-linux-x86_64.tar.gz` |
+| Linux ARM64 engine | `openreflux-0.1.1-linux-aarch64.run`, `openreflux-0.1.1-linux-aarch64.tar.gz` |
+| RefluxPack for Linux x64 | `reflux-pack-0.1.1-linux-x64.tar.gz` |
+| RefluxPack for Windows x64 | `reflux-pack-0.1.1-win-x64.zip` |
+| RefluxPack for macOS arm64 | `reflux-pack-0.1.1-osx-arm64.tar.gz` |
+| Source archive | `openreflux-0.1.1-src.tar.gz` |
 
-Find the packages and the combined `openreflux-0.1.0-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.1.0-SHA256SUMS-x86_64.txt`, `openreflux-0.1.0-SHA256SUMS-aarch64.txt`, or `openreflux-0.1.0-SHA256SUMS-src.txt`.
+Find the packages and the combined `openreflux-0.1.1-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.1.1-SHA256SUMS-x86_64.txt`, `openreflux-0.1.1-SHA256SUMS-aarch64.txt`, or `openreflux-0.1.1-SHA256SUMS-src.txt`.
 
 ## Quickstart (Installer & Packing Your Steam Copy)
 
-1. Download your Linux engine installer and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.1.0-SHA256SUMS.txt`.
+1. Download your Linux engine installer and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.1.1-SHA256SUMS.txt`.
 2. Unpack RefluxPack and generate a local pack from your Steam installation. Set `STEAM_GAME_DIR` to the installed game directory and `GAME_USMAP` to the mapping file for that build. On Windows, use `RefluxPack.exe`. Use `--profile vim1s --video-codec av1` for hardware AV1 playback on Khadas VIM1S.
 
    ```sh
@@ -53,7 +54,7 @@ Find the packages and the combined `openreflux-0.1.0-SHA256SUMS.txt` covering al
 3. Run the installer for the target architecture with your pack. For the extracted engine archive, run `sh ./install` with the same options.
 
    ```sh
-   sh ./openreflux-0.1.0-linux-x86_64.run --pak reflux_assets.pak
+   sh ./openreflux-0.1.1-linux-x86_64.run --pak reflux_assets.pak
    "$HOME/.local/bin/openreflux"
    ```
 

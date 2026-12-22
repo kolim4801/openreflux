@@ -145,7 +145,7 @@ internal static class EndingAssets
 
     internal static PackAsset WriteAudioBank(string work, string magic, AssetKind kind, string name, uint channels, List<string> pcmPaths)
     {
-        if (!((magic == "BVA2" && kind == AssetKind.EndingVoices && channels == 1) ||
+        if (!((magic == "BVA2" && kind is AssetKind.EndingVoices or AssetKind.BattleBanterVoices && channels == 1) ||
               (magic == "ESX1" && kind == AssetKind.EndingSfx && channels == 2)))
             throw new ArgumentException("Invalid ending audio bank format.");
         Directory.CreateDirectory(work);

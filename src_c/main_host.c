@@ -470,7 +470,8 @@ int main(int argc, char **argv)
                 held_vf = vf; have_held = true;
             }
             const double render_tick = seconds();
-            if (!paused) render_time += render_tick - last_render_tick;
+            const double dt = render_tick - last_render_tick;
+            if (!paused) render_time += dt;
             last_render_tick = render_tick;
             uint8_t subtitle = rfx_audio_reaction_active(audio, hud.reaction_voice_id);
             rfx_render_set_search_offer(renderer, offer);
@@ -485,6 +486,8 @@ int main(int argc, char **argv)
                 rfx_render_set_language(renderer, &g_pak, ui_extra.language_index);
                 active_lang = ui_extra.language_index;
             }
+            rfx_audio_battle_banter(audio, &state, &hud, &menu, &ui_extra, paused, dt);
+            rfx_render_set_banter_line(renderer, rfx_audio_banter_active(audio));
             rfx_render_frame(renderer, &state, &hud, &menu, player_hand, subtitle,
                              have_held ? &held_vf : NULL, (float)render_time);
             bool presented = rfx_display_present(display,

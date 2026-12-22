@@ -234,6 +234,10 @@ struct rfx_render_ctx {
     GLuint subtitle_texture;
     GLsizei subtitle_width, subtitle_height;
     uint8_t uploaded_subtitle;
+    const uint8_t *banter_text;
+    uint64_t banter_text_size;
+    uint16_t banter_text_lines, banter_line, uploaded_banter_line;
+    GLuint banter_texture;
     const uint8_t *bar_text, *prologue_text, *painting_text, *trick_text, *trick_catalog;
     const uint8_t *painting_positions;
     GLuint trick_captions[TRICK_RANK_COUNT];
@@ -1606,6 +1610,39 @@ static bool mount_ending_text(rfx_render_ctx_t *c, const uint8_t *data, uint64_t
     return true;
 }
 
+static bool mount_banter_text(rfx_render_ctx_t *c, const uint8_t *data, uint64_t size,
+                              const char *language)
+{
+    if (!language) return true;
+    if (size < 12 || memcmp(data, "BTL1", 4) || read_le(data + 8, 4)) return false;
+    uint64_t count = read_le(data + 4, 4), header = 12 + count * 16;
+    if (!count || header > size) return false;
+    const uint8_t *selected = NULL;
+    int best = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint8_t *row = data + 12 + i * 16;
+        uint64_t offset = read_le(row + 8, 4), length = read_le(row + 12, 4);
+        if (offset < header || !range(offset, length, size)) return false;
+        char lang[9] = {0};
+        memcpy(lang, row, 8);
+        int rank = !strcmp(lang, language) ? 2 : !strcmp(lang, "en") ? 1 : 0;
+        if (rank > best) {
+            best = rank;
+            selected = row;
+        }
+    }
+    if (!selected) return true;
+    const uint8_t *block = data + read_le(selected + 8, 4);
+    uint64_t length = read_le(selected + 12, 4);
+    uint16_t lines = dialogue_line_count(block, length);
+    if (!lines) return false;
+    c->banter_text = block;
+    c->banter_text_size = length;
+    c->banter_text_lines = lines;
+    fprintf(stderr, "render: battle_banter=%s lines=%u\n", best == 2 ? language : "en", (unsigned)lines);
+    return true;
+}
+
 static bool mount_ui_strings(rfx_render_ctx_t *c, const uint8_t *data, uint64_t size,
                              const char *language)
 {
@@ -1761,6 +1798,9 @@ bool rfx_render_mount_pak(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak)
     int caption_rank = 0, bar_rank = 0, prologue_rank = 0, trick_rank = 0, painting_rank = 0;
     c->subtitle_rows = NULL;
     c->uploaded_subtitle = 0;
+    c->banter_text = NULL;
+    c->banter_text_size = 0;
+    c->banter_text_lines = c->banter_line = c->uploaded_banter_line = 0;
     c->bar_text = c->prologue_text = c->trick_text = c->trick_catalog = c->first_win_text = NULL;
     c->uploaded_first_win = 0;
     c->trick_german = false;
@@ -1823,6 +1863,11 @@ bool rfx_render_mount_pak(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak)
         if (kind == 56) {
             if (!range(pos, size, pak->size) || !mount_ending_text(c, pak->data + pos, size, bar_language))
                 return false;
+            continue;
+        }
+        if (kind == 65) {
+            if (language && (id || c->banter_text || !range(pos, size, pak->size) ||
+                !mount_banter_text(c, pak->data + pos, size, language))) return false;
             continue;
         }
         if (kind == 59) {
@@ -2121,12 +2166,13 @@ void rfx_render_set_language(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak, 
     if (bytes != count * 64 || !range(off, bytes, pak->size)) return;
 
     char tag[32], text_tag[32];
-    const char *language = lang_index ? langs[lang_index] : subtitle_language(tag, false);
+    const char *language = subtitle_language(tag, false);
+    if (language && lang_index) language = langs[lang_index];
     const char *text_language = lang_index ? langs[lang_index] : subtitle_language(text_tag, true);
     struct {
         const uint8_t *entry;
         int rank;
-    } best[62] = {0};
+    } best[66] = {0};
     for (uint64_t i = 0; i < count; ++i) {
         const uint8_t *e = pak->data + off + i * 64;
         unsigned kind = (unsigned)read_le(e, 4);
@@ -2141,6 +2187,9 @@ void rfx_render_set_language(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak, 
         case 32: case 56: case 59:
             // These banks select the locale internally.
             rank = 1 + language_rank(e, text_language);
+            break;
+        case 65:
+            rank = language && !read_le(e + 4, 4);
             break;
         default:
             continue;
@@ -2157,7 +2206,10 @@ void rfx_render_set_language(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak, 
     c->uploaded_ending_line = c->uploaded_ui_str = 0;
     c->subtitle_rows = NULL;
     c->subtitle_width = c->subtitle_height = 0;
-    for (unsigned kind = 8; kind <= 59; ++kind) {
+    c->banter_text = NULL;
+    c->banter_text_size = 0;
+    c->banter_text_lines = c->uploaded_banter_line = 0;
+    for (unsigned kind = 8; kind <= 65; ++kind) {
         const uint8_t *e = best[kind].entry;
         if (!e) continue;
         const uint8_t *data = pak->data + read_le(e + 8, 8);
@@ -2177,6 +2229,9 @@ void rfx_render_set_language(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak, 
             break;
         case 59:
             mount_ui_strings(c, data, size, text_language);
+            break;
+        case 65:
+            mount_banter_text(c, data, size, language);
             break;
         }
     }
@@ -2210,7 +2265,13 @@ static void upload_coverage(GLuint *texture, GLsizei width, GLsizei height, cons
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
-static bool decode_bar_text(const uint8_t *text, uint16_t count, uint16_t row)
+void rfx_render_set_banter_line(rfx_render_ctx_t *c, uint16_t line_id)
+{
+    if (c) c->banter_line = line_id;
+}
+
+static bool decode_dialogue_text(const uint8_t *text, uint16_t count, uint16_t row,
+                                 uint8_t *coverage, size_t coverage_size)
 {
     const uint8_t *table = text + 8;
     const uint8_t *data = table + 4 * ((unsigned)count + 1);
@@ -2220,17 +2281,22 @@ static bool decode_bar_text(const uint8_t *text, uint16_t count, uint16_t row)
     while (pos < end) {
         uint8_t code = *pos++;
         size_t count = (code & 127u) + 1u;
-        if (count > sizeof bar_text_pixels - written) return false;
+        if (count > coverage_size - written) return false;
         if (code & 128u) {
-            memset(bar_text_pixels + written, 0, count);
+            memset(coverage + written, 0, count);
         } else {
             if ((size_t)(end - pos) < count) return false;
-            memcpy(bar_text_pixels + written, pos, count);
+            memcpy(coverage + written, pos, count);
             pos += count;
         }
         written += count;
     }
-    return written == sizeof bar_text_pixels;
+    return written == coverage_size;
+}
+
+static bool decode_bar_text(const uint8_t *text, uint16_t count, uint16_t row)
+{
+    return decode_dialogue_text(text, count, row, bar_text_pixels, sizeof bar_text_pixels);
 }
 
 static bool upload_ending_panel(rfx_render_ctx_t *c, uint16_t panel_id)
@@ -2381,6 +2447,19 @@ static void draw_first_win_text(rfx_render_ctx_t *c, uint8_t line, bool at_table
     flush_ui(c,1280,720,c->first_win_texture);
 }
 
+static void draw_duel_subtitle(rfx_render_ctx_t *c, GLuint texture, float w, float h)
+{
+    const float x = (1280.f - w) / 2.f, y = 26.f;
+    const float offsets[][2] = {{-1.6f, -1.6f}, {1.6f, -1.6f}, {-1.6f, 1.6f}, {1.6f, 1.6f}, {0, 0}};
+    for (unsigned i = 0; i < 5; ++i) {
+        const float tone = i == 4 ? 1.f : 0.f;
+        const float instance[] = {x + offsets[i][0], y + offsets[i][1], w, h,
+                                  tone, tone, tone, 1.f, 0, 0, 0, 5};
+        memcpy(ui_verts + ui_count++ * 12, instance, sizeof instance);
+    }
+    flush_ui(c, 1280, 720, texture);
+}
+
 static void reaction_subtitle(rfx_render_ctx_t *c, uint8_t track)
 {
     if (!c->subtitle_rows || !track || track > RFX_REACTION_VOICE_COUNT) return;
@@ -2393,16 +2472,20 @@ static void reaction_subtitle(rfx_render_ctx_t *c, uint8_t track)
         upload_coverage(&c->subtitle_texture, c->subtitle_width, c->subtitle_height, coverage);
         c->uploaded_subtitle = row;
     }
-    const float w = (float)c->subtitle_width, h = (float)c->subtitle_height;
-    const float x = (1280.f - w) / 2.f, y = 26.f;
-    const float offsets[][2] = {{-1.6f, -1.6f}, {1.6f, -1.6f}, {-1.6f, 1.6f}, {1.6f, 1.6f}, {0, 0}};
-    for (unsigned i = 0; i < 5; ++i) {
-        const float tone = i == 4 ? 1.f : 0.f;
-        const float instance[] = {x + offsets[i][0], y + offsets[i][1], w, h,
-                                  tone, tone, tone, 1.f, 0, 0, 0, 5};
-        memcpy(ui_verts + ui_count++ * 12, instance, sizeof instance);
+    draw_duel_subtitle(c, c->subtitle_texture, c->subtitle_width, c->subtitle_height);
+}
+
+static void banter_subtitle(rfx_render_ctx_t *c)
+{
+    static uint8_t banter_cov[800u * 68u];
+    if (!c->banter_text_size || !c->banter_line || c->banter_line > c->banter_text_lines) return;
+    if (c->banter_line != c->uploaded_banter_line) {
+        if (!decode_dialogue_text(c->banter_text, c->banter_text_lines, c->banter_line,
+                                  banter_cov, sizeof banter_cov)) return;
+        upload_coverage(&c->banter_texture, 800, 68, banter_cov);
+        c->uploaded_banter_line = c->banter_line;
     }
-    flush_ui(c, 1280, 720, c->subtitle_texture);
+    draw_duel_subtitle(c, c->banter_texture, 800, 68);
 }
 
 static void matrix_mul(float *out,const float *a,const float *b)
@@ -6208,7 +6291,8 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     } else if (!ending && h && h->first_win_line) {
         draw_first_win_text(c,h->first_win_line,s->scene_mode == RFX_SCENE_TABLETOP);
     } else if (!ending && s->scene_mode == RFX_SCENE_TABLETOP) {
-        reaction_subtitle(c, subtitle);
+        if (subtitle) reaction_subtitle(c, subtitle);
+        else if (c->banter_line) banter_subtitle(c);
     } else if (!ending && h && s->scene_mode == RFX_SCENE_BAR3D && !s->scene_blackout &&
                (h->ui_flags & RFX_UI_BAR_DIALOGUE)) {
         draw_dialogue_line(c, h, DIALOGUE_BAR, h->ui_cursor, -1.0f);
@@ -6246,6 +6330,7 @@ void rfx_render_shutdown(rfx_render_ctx_t *c)
     glDeleteTextures(1,&c->oes_tex);
     glDeleteTextures(1,&c->white);
     glDeleteTextures(1,&c->subtitle_texture);
+    glDeleteTextures(1,&c->banter_texture);
     glDeleteTextures(1,&c->bar_text_texture);
     glDeleteTextures(1,&c->first_win_texture);
     glDeleteTextures(1,&c->tray_texture);
