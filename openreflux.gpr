@@ -1,0 +1,48 @@
+library project OpenReflux is
+   type Mode_Kind is ("debug", "release");
+   type Arch_Kind is ("x86_64", "aarch64");
+
+   Mode : Mode_Kind := external ("MODE", "debug");
+   Arch : Arch_Kind := external ("ARCH", "x86_64");
+
+   case Arch is
+      when "x86_64" =>
+         null;
+      when "aarch64" =>
+         for Target use "aarch64-linux-gnu";
+   end case;
+
+   for Languages use ("Ada", "C");
+   for Source_Dirs use ("src_ada");
+   for Object_Dir use "build/" & Arch & "/" & Mode & "/obj";
+   for Library_Dir use "build/" & Arch & "/" & Mode & "/lib";
+   for Library_Name use "openreflux_core";
+   for Library_Kind use "static";
+   for Library_Interface use
+     ("OpenReflux", "OpenReflux.FFI", "OpenReflux.Pak", "OpenReflux.RNG",
+      "OpenReflux.Match", "OpenReflux.Bar3D", "OpenReflux.Seals",
+      "OpenReflux.PvP", "OpenReflux.Save", "OpenReflux.Search_Reference");
+   for Library_Auto_Init use "false";
+
+   package Compiler is
+      Common_Switches := ("-gnat2022", "-gnatwa", "-gnatwe", "-gnatec=gnat.adc");
+
+      for Default_Switches ("C") use ("-std=c17", "-Wall", "-Wextra", "-Werror", "-O2");
+
+      case Mode is
+         when "debug" =>
+            for Default_Switches ("Ada") use
+              Common_Switches & ("-O0", "-g", "-gnata", "-gnatw.X");
+         when "release" =>
+            for Default_Switches ("Ada") use
+              Common_Switches &
+              ("-Os", "-gnatp", "-fno-unwind-tables",
+               "-fno-asynchronous-unwind-tables", "-ffunction-sections",
+               "-fdata-sections");
+      end case;
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-n", "-Lopenreflux_");
+   end Binder;
+end OpenReflux;

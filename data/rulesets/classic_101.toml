@@ -1,0 +1,654 @@
+# Retail data supplied for v1.0.1. Omitted fields are unspecified, not zero.
+format_version = 1
+id = "classic_101"
+
+[[drinks]]
+id = 1
+name = "Hellmouth"
+abv = 1
+source = "starter"
+[[drinks]]
+id = 2
+name = "Hellquila"
+abv = 5
+source = "starter"
+[[drinks]]
+id = 3
+name = "Water"
+abv = -3
+source = "rule_or_heaven_or_hell"
+multiplier_immune = [2, 3]
+[[drinks]]
+id = 4
+name = "Hellspirytus"
+abv = 9
+source = "rule_or_heaven_or_hell"
+[[drinks]]
+id = 5
+name = "Lucifabsinthe"
+abv = 1
+unlock_soul = "Prideful Soul I"
+cost_coins = 50
+card = "Heaven or Hell"
+[[drinks]]
+id = 6
+name = "Belphemead"
+abv = 1
+unlock_soul = "Slothful Soul I"
+cost_coins = 50
+card = "Bell of Confusion"
+[[drinks]]
+id = 7
+name = "Asmoretto"
+abv = 1
+unlock_soul = "Lustful Soul I"
+cost_coins = 50
+prerequisite = "after_first_room_visit"
+card = "Pukey Kiss"
+[[drinks]]
+id = 8
+name = "Satavodka"
+abv = 5
+unlock_soul = "Wrathful Soul I"
+cost_coins = 50
+card = "Breakthrough"
+[[drinks]]
+id = 9
+name = "Mammotreau"
+abv = 5
+unlock_soul = "Greedy Soul I"
+cost_coins = 50
+card = "Demon's Blessing"
+[[drinks]]
+id = 10
+name = "Leviavit"
+abv = 5
+unlock_soul = "Envious Soul I"
+cost_coins = 50
+prerequisite = "after_four_specials"
+card = "Resetting Shot"
+[[drinks]]
+id = 11
+name = "Beelzebourbon"
+abv = 5
+unlock_soul = "Gluttonous Soul I"
+cost_coins = 50
+card = "Doping"
+[[drinks]]
+id = 12
+name = "Astaquila"
+abv_formula = "femme_intox / 2"
+source = "astaquila_rule"
+card = "Basic Pool"
+
+[[cards]]
+id = 1
+name = "Check"
+class = "non_terminal_prep"
+basic_weight_percent = 70
+minimum = 1
+[[cards]]
+id = 2
+name = "Cool Off"
+class = "non_terminal_prep"
+basic_weight_percent = 10
+thresholds = [2, 14, 26, 38]
+intox_delta = [-8, -8, -8, -10]
+max_delta = [-3, -2, -1, -1]
+[[cards]]
+id = 3
+name = "Demon's Blessing"
+class = "non_terminal_prep"
+multiplier_min = 2
+multiplier_max = 5
+clamp = 99
+[[cards]]
+id = 4
+name = "Heaven or Hell"
+class = "non_terminal_prep"
+minimum = 2
+outcomes = ["Water", "Hellspirytus"]
+coin_speed_percent_min = 10
+coin_speed_percent_max = 25
+[[cards]]
+id = 5
+name = "Doping"
+class = "non_terminal_prep"
+threshold_min = 1
+threshold_max = 38
+spawn_card = "Demon's Liver"
+spawn_per_glass_drunk = 1
+hand_overflow = "coins"
+[[cards]]
+id = 6
+name = "Resetting Shot"
+class = "non_terminal_prep"
+thresholds = [2, 14, 26, 38]
+randomize_hand = true
+clear_bad_buzz = true
+check_percent = [0, 25, 50, 100]
+[[cards]]
+id = 7
+name = "Demon's Liver"
+class = "passive"
+duration_turns = 2
+incoming_abv_delta_min = -4
+incoming_abv_delta_max = -1
+[[cards]]
+id = 8
+name = "Bad Buzz"
+class = "passive"
+duration_turns = 2
+incoming_abv_delta_min = 1
+incoming_abv_delta_max = 4
+[[cards]]
+id = 9
+name = "Double-Fist"
+class = "terminal_instant_pick"
+basic_weight_percent = 20
+minimum = 2
+player_glasses = 2
+femme_glasses = 1
+[[cards]]
+id = 10
+name = "Bell of Confusion"
+class = "terminal_instant_pick"
+player_glasses = 1
+femme_glasses = 2
+[[cards]]
+id = 11
+name = "Breakthrough"
+class = "terminal_instant_pick"
+skip_player_drink_obligation = true
+[[cards]]
+id = 12
+name = "Pukey Kiss"
+class = "terminal_instant_pick"
+max_offset_min = -4
+max_offset_max = -1
+reflect_player_gain_to_femme = true
+story_win_unlock = "Goddess Fragment"
+
+[spread]
+# S = strong, W = weak; weights are percentages.
+strong_counts = [1, 2, 0, 3]
+weak_counts = [2, 1, 3, 0]
+weights_percent = [45, 45, 5, 5]
+
+[change]
+first_free = true
+free_per_soul = ["Cursed Soul I", "Cursed Soul II", "Cursed Soul III", "Intolerant Soul"]
+base_cost_by_level = [10, 20, 30, 40, 50]
+level_5_extra_click_increment = 50
+coin_cap = 999
+
+[stages]
+straight_multiplier = 1.0
+strong_multiplier = 1.5
+[[stages.levels]]
+level = 1
+straight_caps = [6, 12, 18]
+strong_caps = [9, 18, 27]
+double_rule_percent = 0
+[[stages.levels]]
+level = 2
+straight_caps = [36, 42, 48]
+strong_caps = [54, 63, 72]
+double_rule_percent = 40
+[[stages.levels]]
+level = 3
+straight_caps = [66, 72, 78]
+strong_caps = [99, 108, 117]
+double_rule_percent = 70
+[[stages.levels]]
+level = 4
+straight_caps = [108, 138, 168]
+strong_caps = [162, 207, 252]
+double_rule_percent = 100
+[[stages.levels]]
+level = 5
+rounds = 99
+starting_coins = 300
+cap_step_rounds = 9
+straight_cap_initial = 6
+strong_cap_initial = 9
+# Endpoints are retained separately because intermediate progression was not specified.
+straight_cap_final = 258
+strong_cap_final = 387
+silver_soul_max_hand_bonus = 1
+golden_soul_max_hand_bonus = 1
+overkill_offset = 10
+skip_bribes = [400, 800]
+double_rule_percent = 100
+
+[[deceptions]]
+id = 1
+name = "Double"
+cost_coins = 100
+[[deceptions]]
+id = 2
+name = "Triple"
+cost_coins = 100
+levels = [3, 4, 5]
+[[deceptions]]
+id = 3
+name = "Water Chaser"
+cost_coins = 50
+levels = [1, 2]
+[[deceptions]]
+id = 4
+name = "Hellspirytus"
+cost_coins = 100
+levels = [1]
+[[deceptions]]
+id = 5
+name = "Astaquila"
+cost_coins = 200
+levels = [3, 4, 5]
+requires_fragment = true
+max_percent = 50
+[[deceptions]]
+id = 6
+name = "Chaos Trick"
+cost_coins = 100
+minimum_specials = 2
+[[deceptions]]
+id = 7
+name = "Sudden Death"
+cost_coins = 100
+levels = [2, 3, 4, 5]
+minimum_abv = 5
+[[deceptions]]
+id = 8
+name = "Brain Fog"
+cost_coins = 200
+mask = "bitfield"
+[[deceptions]]
+id = 9
+name = "Armageddon"
+cost_coins = 200
+levels = [3, 4, 5]
+drinks = ["Water", "Hellspirytus"]
+[[deceptions]]
+id = 10
+name = "Limit"
+cost_coins = 200
+[[deceptions]]
+id = 11
+name = "Demon's Decree"
+cost_coins = 200
+[[deceptions]]
+id = 12
+name = "Hangover"
+cost_coins = 200
+levels = [4, 5]
+card = "Bad Buzz"
+[[deceptions]]
+id = 13
+name = "Trick Tax"
+cost_coins = 200
+[[deceptions]]
+id = 14
+name = "Femme's Blessing"
+cost_coins = 300
+max_delta_on_weaker_glass = -10
+[[deceptions]]
+id = 15
+name = "Last Call"
+cost_coins = 300
+required_overkill_max_offset = 10
+failure_reset_max_offset = -6
+
+[[souls]]
+name = "Prideful Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Prideful Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Prideful Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Prideful Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Prideful Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Slothful Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Slothful Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Slothful Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Slothful Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Slothful Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Lustful Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Lustful Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Lustful Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Lustful Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Lustful Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Wrathful Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Wrathful Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Wrathful Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Wrathful Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Wrathful Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Greedy Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Greedy Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Greedy Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Greedy Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Greedy Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Envious Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Envious Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Envious Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Envious Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Envious Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Gluttonous Soul I"
+category = "sin"
+tier = "I"
+
+[[souls]]
+name = "Gluttonous Soul II"
+category = "sin"
+tier = "II"
+
+[[souls]]
+name = "Gluttonous Soul III"
+category = "sin"
+tier = "III"
+
+[[souls]]
+name = "Gluttonous Soul IV"
+category = "sin"
+tier = "IV"
+
+[[souls]]
+name = "Gluttonous Soul V"
+category = "sin"
+tier = "V"
+
+[[souls]]
+name = "Lost Soul I"
+category = "Lost"
+tier = "I"
+
+[[souls]]
+name = "Lost Soul II"
+category = "Lost"
+tier = "II"
+
+[[souls]]
+name = "Lost Soul III"
+category = "Lost"
+tier = "III"
+
+[[souls]]
+name = "Cursed Soul I"
+category = "Cursed"
+tier = "I"
+
+[[souls]]
+name = "Cursed Soul II"
+category = "Cursed"
+tier = "II"
+
+[[souls]]
+name = "Cursed Soul III"
+category = "Cursed"
+tier = "III"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Pride"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Sloth"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Lust"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Wrath"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Greed"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Envy"
+name_status = "unspecified"
+
+[[souls]]
+category = "virtue"
+associated_sin = "Gluttony"
+name_status = "unspecified"
+
+[[souls]]
+name = "Intolerant Soul"
+category = "special"
+
+[[souls]]
+name = "Silver Soul"
+category = "special"
+
+[[souls]]
+name = "Golden Soul"
+category = "special"
+
+[[souls]]
+name = "One-Drink-One-Chat"
+category = "special"
+
+[[souls]]
+category = "one_round"
+variant = 1
+name_status = "unspecified"
+
+[[souls]]
+category = "one_round"
+variant = 2
+name_status = "unspecified"
+
+[[endings]]
+id = 1
+name = "Perdition"
+bucket = "bad_1_of_7"
+canonical_title = "PERDITION"
+predicate = "player_intox >= player_max_intox and active_candles == 0"
+snapshot_slot = 0
+
+[[endings]]
+id = 2
+name = "Self Pollution"
+bucket = "bad_2_of_7"
+canonical_title = "SELF-POLLUTION"
+predicate = "enter Phase_Glass_Pick with player_max_intox <= 0"
+snapshot_slot = 0
+
+[[endings]]
+id = 3
+name = "Darling Died"
+bucket = "bad_3_of_7"
+canonical_title = "DARLING DIED"
+predicate = "overkill_loss (player_intox >= player_max_intox + 10) with active_candles >= 1 -> Restroom -> stairs (50% pre-unlock, 5% post-unlock)"
+snapshot_slot = 7
+
+[[endings]]
+id = 4
+name = "Pandora's Box"
+bucket = "bad_4_of_7"
+canonical_title = "PANDORA'S BOX"
+predicate = "inspect Triptych paintings in strict order 1->2->3 (1: Femme Room, 2: Restroom after loss, 3: Main Bar beside armor)"
+snapshot_slot = 3
+
+[[endings]]
+id = 5
+name = "Lussuria"
+bucket = "bad_5_of_7"
+canonical_title = "LUSSURIA"
+predicate = "Story Lv.3/4 Overkill Win -> enter Femme private room 3 separate times in one run"
+snapshot_slot = 3
+
+[[endings]]
+id = 6
+name = "Cocytus"
+bucket = "bad_6_of_7"
+canonical_title = "COCYTUS"
+predicate = "Lv.3 Silver_Key + Golden_Key + active_cursed_count == 3 -> Stool: open the door"
+snapshot_slot = 4
+
+[[endings]]
+id = 7
+name = "Behold Hell Within"
+bucket = "bad_7_of_7"
+canonical_title = "BEHOLD, HELL IS WITHIN YOU"
+predicate = "Lv.3 both keys -> close Hell without Fragment (after RIVEDER seen) OR with Fragment -> fear pain of reality"
+snapshot_slot = 4
+
+[[endings]]
+id = 8
+name = "Riveder le Stelle"
+bucket = "true_question"
+canonical_title = "RIVEDER LE STELLE"
+predicate = "Lv.3 both keys + active_cursed_count < 3 -> open the door (sets seen_riveder=true)"
+snapshot_slot = 4
+
+[[endings]]
+id = 9
+name = "Goddess Regained"
+bucket = "true"
+canonical_title = "GODDESS REGAINED"
+predicate = "Lv.3 both keys + Goddess_Fragment -> close Hell -> swallow pain -> Win 3 Lv.4 matches -> pick Close Hell glass"
+snapshot_slot = 6
+
+[[endings]]
+id = 10
+name = "Paradise Lost"
+bucket = "happy_1_of_2"
+canonical_title = "PARADISE LOST"
+predicate = "Lv.4 3 wins with Fragment -> pick Keep Toasting glass (unlocks Lv.5)"
+snapshot_slot = 6
+
+[[endings]]
+id = 11
+name = "Toast to Hell"
+bucket = "secret_happy_2_of_2"
+canonical_title = "A TOAST TO HELL"
+predicate = "Clear Round 99 of Level 5 (99 Showdowns in Hell)"
+snapshot_slot = 2

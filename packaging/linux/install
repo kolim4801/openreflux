@@ -1,0 +1,269 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+
+usage() {
+    cat <<'HELP'
+Usage: install --engine-only | --pak FILE | --steam-dir DIR [options]
+  --engine-only              Install the engine, documentation and launchers
+  --pak FILE                 Install an existing local RPK1 pack
+  --steam-dir DIR            Build a pack from your Steam installation
+  --usmap FILE               Mapping for the installed game build
+  --packer BIN               RefluxPack executable (default: package bin or PATH)
+  --profile vim1s|1080p      Video profile for a new pack
+  --video-codec h264|av1     Video codec for a new pack
+  --ruleset classic|extended Default game rules (default: classic)
+  --game-dir DIR             Also write a console launch.sh in DIR
+  --no-launcher              Skip the desktop entry
+  --force                    Replace an existing pack or console launch.sh
+  --yes                      Accepted for noninteractive installs
+  -h, --help                 Show this help
+HELP
+}
+
+die() { printf 'openreflux install: %s\n' "$*" >&2; exit 1; }
+
+absolute_path() {
+    case $1 in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+
+make_directory() {
+    [ ! -L "$1" ] || die "symlink directory: $1"
+    mkdir -p -- "$1"
+}
+
+check_target() {
+    [ ! -L "$1" ] || die "symlink target: $1"
+    if [ -e "$1" ]; then
+        [ -f "$1" ] || die "target is not a regular file: $1"
+    fi
+}
+
+check_new_target() {
+    check_target "$1"
+    [ "$force" = 1 ] || [ ! -e "$1" ] || die "target already exists (use --force): $1"
+}
+
+cleanup() {
+    [ -z "$pending" ] || rm -f -- "$pending"
+    [ -z "$pak_stage" ] || rm -rf -- "$pak_stage"
+    rmdir -- "$lock"
+}
+
+publish_copy() {
+    pending=$(mktemp "$2.XXXXXX")
+    cat -- "$1" > "$pending"
+    chmod "$3" "$pending"
+    check_target "$2"
+    mv -fT -- "$pending" "$2"
+    pending=
+}
+
+shell_value() {
+    printf "%s='" "$1"
+    printf '%s' "$2" | sed "s/'/'\\\\''/g"
+    printf "'\n"
+}
+
+write_launcher() {
+    printf '#!/bin/sh\nset -eu\n'
+    shell_value OPENREFLUX_BIN "$engine"
+    shell_value PAK_PATH "$pak_path"
+    shell_value RULESET "$ruleset"
+    cat <<'LAUNCHER'
+if [ -f "$PAK_PATH" ]; then
+    exec "$OPENREFLUX_BIN" --pak "$PAK_PATH" --ruleset "$RULESET" "$@"
+fi
+exec "$OPENREFLUX_BIN" --ruleset "$RULESET" "$@"
+LAUNCHER
+}
+
+write_desktop() {
+    cat <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=OpenReflux
+Terminal=false
+Categories=Game;
+DESKTOP
+    printf '%s\n' "$wrapper" | awk '{
+        bs = sprintf("%c", 92)
+        printf "Exec=\""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == bs) printf "%s%s%s", bs, bs, bs
+            else if (c == "\"" || c == "$" || c == sprintf("%c", 96)) printf "%s%s", bs, bs
+            else if (c == "%") printf "%%"
+            printf "%s", c
+        }
+        print "\""
+    }'
+}
+
+publish_generated() {
+    pending=$(mktemp "$2.XXXXXX")
+    "$1" > "$pending"
+    chmod "$3" "$pending"
+    check_target "$2"
+    mv -fT -- "$pending" "$2"
+    pending=
+}
+
+if [ "$#" -eq 0 ]; then
+    usage
+    exit 0
+fi
+
+mode=
+pak=
+steam_dir=
+usmap=
+packer=
+profile=
+codec=
+ruleset=classic
+game_dir=
+launcher=1
+force=0
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --pak|--steam-dir|--engine-only)
+            [ -z "$mode" ] || die 'supply exactly one of --engine-only, --pak, or --steam-dir'
+            mode=$1
+            if [ "$mode" = --engine-only ]; then
+                shift
+                continue
+            fi
+            ;;
+    esac
+    case $1 in
+        --pak|--steam-dir|--usmap|--packer|--profile|--video-codec|--ruleset|--game-dir)
+            [ "$#" -ge 2 ] || die "missing value for $1"
+            case $2 in ''|-*) die "invalid value for $1" ;; esac
+            case $1 in
+                --pak) pak=$(absolute_path "$2") ;;
+                --steam-dir) steam_dir=$(absolute_path "$2") ;;
+                --usmap) usmap=$(absolute_path "$2") ;;
+                --packer) packer=$(absolute_path "$2") ;;
+                --profile) profile=$2 ;;
+                --video-codec) codec=$2 ;;
+                --ruleset) ruleset=$2 ;;
+                --game-dir) game_dir=$(absolute_path "$2") ;;
+            esac
+            shift 2 ;;
+        --no-launcher) launcher=0; shift ;;
+        --force) force=1; shift ;;
+        --yes) shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+done
+
+[ -n "$mode" ] || die 'supply exactly one of --engine-only, --pak, or --steam-dir'
+case $ruleset in classic|extended) ;; *) die 'invalid --ruleset' ;; esac
+case $profile in ''|vim1s|1080p) ;; *) die 'invalid --profile' ;; esac
+case $codec in ''|h264|av1) ;; *) die 'invalid --video-codec' ;; esac
+if [ "$mode" != --steam-dir ] && [ -n "$usmap$packer$profile$codec" ]; then
+    die '--usmap, --packer, --profile and --video-codec require --steam-dir'
+fi
+
+PKG_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+[ -f "$PKG_DIR/bin/openreflux" ] || die 'package engine is missing'
+docs='LICENSE README.md LEGAL.md THIRD_PARTY.md CHANGELOG.md CREDITS.md VERSION'
+for doc in $docs; do
+    [ -f "$PKG_DIR/$doc" ] || die "package file is missing: $doc"
+done
+case $mode in
+    --pak)
+        [ -f "$pak" ] && [ -r "$pak" ] || die '--pak requires a readable file'
+        ;;
+    --steam-dir)
+        [ -d "$steam_dir" ] || die '--steam-dir requires a directory'
+        if [ -n "$usmap" ]; then
+            [ -f "$usmap" ] && [ -r "$usmap" ] || die '--usmap requires a readable file'
+        fi
+        if [ -z "$packer" ]; then
+            if [ -x "$PKG_DIR/bin/RefluxPack" ]; then
+                packer=$PKG_DIR/bin/RefluxPack
+            else
+                packer=$(command -v RefluxPack) || die 'RefluxPack not found (use --packer)'
+            fi
+        fi
+        [ -f "$packer" ] && [ -x "$packer" ] || die 'RefluxPack must be an executable file'
+        ;;
+esac
+
+case ${HOME:-} in /*) ;; *) die 'HOME must be an absolute path' ;; esac
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+case $data_home in /*) ;; *) die 'XDG_DATA_HOME must be an absolute path' ;; esac
+install_dir=$data_home/openreflux
+engine=$install_dir/bin/openreflux
+pak_path=$install_dir/reflux_assets.pak
+wrapper=$HOME/.local/bin/openreflux
+desktop=$data_home/applications/openreflux.desktop
+
+make_directory "$install_dir"
+lock=$install_dir/.install.lock
+mkdir -- "$lock" || die 'could not acquire the install lock'
+pending=
+pak_stage=
+trap cleanup 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+make_directory "$install_dir/bin"
+make_directory "$HOME/.local/bin"
+check_target "$engine"
+check_target "$wrapper"
+for doc in $docs; do
+    check_target "$install_dir/$doc"
+done
+if [ "$launcher" = 1 ]; then
+    case $wrapper in
+        *[[:cntrl:]]*) die 'launcher path contains a control character' ;;
+    esac
+    make_directory "$data_home/applications"
+    check_target "$desktop"
+fi
+if [ -n "$game_dir" ]; then
+    make_directory "$game_dir"
+    check_new_target "$game_dir/launch.sh"
+fi
+
+if [ "$mode" != --engine-only ]; then
+    check_new_target "$pak_path"
+    pak_stage=$(mktemp -d "$install_dir/.pack.XXXXXX")
+    PAK_TMP=$(mktemp "$pak_stage/reflux_assets.XXXXXX")
+    if [ "$mode" = --pak ]; then
+        cat -- "$pak" > "$PAK_TMP"
+    else
+        set -- --steam-dir "$steam_dir" --output "$PAK_TMP"
+        if [ -n "$usmap" ]; then set -- "$@" --usmap "$usmap"; fi
+        if [ -n "$profile" ]; then set -- "$@" --profile "$profile"; fi
+        if [ -n "$codec" ]; then set -- "$@" --video-codec "$codec"; fi
+        "$packer" "$@" || die 'RefluxPack failed'
+        "$packer" --verify "$PAK_TMP" || die 'pack verification failed'
+    fi
+    chmod 600 "$PAK_TMP"
+fi
+
+publish_copy "$PKG_DIR/bin/openreflux" "$engine" 755
+for doc in $docs; do
+    publish_copy "$PKG_DIR/$doc" "$install_dir/$doc" 644
+done
+if [ "$mode" != --engine-only ]; then
+    check_new_target "$pak_path"
+    mv -fT -- "$PAK_TMP" "$pak_path"
+fi
+publish_generated write_launcher "$wrapper" 755
+if [ "$launcher" = 1 ]; then
+    publish_generated write_desktop "$desktop" 644
+fi
+if [ -n "$game_dir" ]; then
+    check_new_target "$game_dir/launch.sh"
+    publish_generated write_launcher "$game_dir/launch.sh" 755
+fi
+printf 'Installed OpenReflux in %s\n' "$install_dir"

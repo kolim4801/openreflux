@@ -1,0 +1,10 @@
+name = "openreflux"
+description = "OpenReflux Ada core library"
+version = "0.1.0-dev"
+project-files = ["openreflux.gpr"]
+
+[[depends-on]]
+gnat = ">=14"
+
+[configuration]
+disabled = true

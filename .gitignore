@@ -1,0 +1,15 @@
+*.pak
+*.h264
+*.mp4
+*.sav
+*.sav.tmp
+build/
+obj/
+bin/
+generated/
+.dotnet/
+tools/reflux_pack/bin/
+tools/reflux_pack/obj/
+*.o
+*.a
+*.ali

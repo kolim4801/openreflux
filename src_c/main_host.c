@@ -1,0 +1,555 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "rfx_platform.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <signal.h>
+#include <stdalign.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(RFX_BACKEND_KMSDRM)
+#include <spawn.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+
+extern char **environ;
+static const char vim_video_dir[] = "/mnt/games/saves/config";
+static const char vim_video_path[] = "/mnt/games/saves/config/OpenReflux.video";
+#endif
+
+alignas(max_align_t) static uint8_t g_ada_arena[RFX_ARENA_BYTES];
+static uint8_t g_save_blob[RFX_SAVE_BYTES];
+static uint8_t g_snapshots[RFX_SNAPSHOT_SLOTS * 256];
+static uint8_t g_trick_ranks[RFX_CARD_PUKEY_KISS];
+static rfx_input_ctx_t g_input_ctx;
+static rfx_mapped_file_t g_pak = { .fd = -1 };
+static volatile sig_atomic_t g_stop;
+
+extern void openreflux_init(void);
+extern void openreflux_final(void);
+
+static void stop_handler(int sig) { (void)sig; g_stop = 1; }
+static double seconds(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static bool number(const char *s, uint64_t *v)
+{
+    char *end;
+    if (!*s || *s == '-' || *s == '+') return false;
+    errno = 0;
+    unsigned long long n = strtoull(s, &end, 0);
+    if (errno || *end) return false;
+    *v = (uint64_t)n;
+    return true;
+}
+static uint64_t le(const uint8_t *p, unsigned n)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; ++i) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+/* The pack mount validates the table; repeat bounds checks before reading it. */
+static bool soak_cue(unsigned round, rfx_video_cue_t *cue)
+{
+    if (g_pak.size < 64) return false;
+    uint64_t off = le(g_pak.data + 32, 8), count = le(g_pak.data + 40, 4);
+    if (off > g_pak.size || count > (g_pak.size - off) / 64) return false;
+    bool bar_reel = false, victory_reel = false, soul_reel = false;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t reel = le(g_pak.data + off + i * 64, 4);
+        bar_reel |= reel == RFX_BAR_MOTION_REEL;
+        victory_reel |= reel == RFX_VICTORY_REEL;
+        soul_reel |= reel == RFX_SOUL_REEL;
+    }
+    unsigned reels[] = {0, 2, 1, 0, 0, 0};
+    unsigned span = 3;
+    if (bar_reel) reels[span++] = RFX_BAR_MOTION_REEL;
+    if (victory_reel) reels[span++] = RFX_VICTORY_REEL;
+    if (soul_reel) reels[span++] = RFX_SOUL_REEL;
+    unsigned reel = reels[round % span];
+    uint64_t matches = 0;
+    for (uint64_t i = 0; i < count; ++i)
+        if (le(g_pak.data + off + i * 64, 4) == reel) ++matches;
+    if (!matches) return false;
+    uint64_t selected = (round / span) % matches;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint8_t *p = g_pak.data + off + i * 64;
+        if (le(p, 4) != reel) continue;
+        if (selected-- != 0) continue;
+        *cue = (rfx_video_cue_t){ .reel_id = reel, .start_idr_pts = le(p + 8, 8),
+            .outcome_idr_pts = le(p + 16, 8), .end_pts = le(p + 24, 8),
+            .loop_clip = (uint8_t)le(p + 56, 4), .playback_rate_q4 = 16 };
+        return true;
+    }
+    return false;
+}
+static long memory_field(const char *path, const char *key)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[8192]; ssize_t used = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (used <= 0) return -1;
+    buf[used] = '\0';
+    size_t n = strlen(key);
+    for (char *p = buf; *p;) {
+        if (!strncmp(p, key, n) && p[n] == ':') {
+            char *end; errno = 0;
+            long value = strtol(p + n + 1, &end, 10);
+            return errno || end == p + n + 1 ? -1 : value;
+        }
+        char *end = strchr(p, '\n');
+        if (!end) break;
+        p = end + 1;
+    }
+    return -1;
+}
+static bool save_game(const char *path)
+{
+    return openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) == RFX_OK &&
+           rfx_atomic_write_save(path, g_save_blob, sizeof g_save_blob);
+}
+static bool read_render_resolution(const char *path, enum rfx_render_resolution *resolution)
+{
+    uint8_t bytes[2];
+    size_t size;
+    if (!path[0] || !rfx_load_save_blob(path, bytes, sizeof bytes, &size) || size != sizeof bytes ||
+        bytes[0] < '0' || bytes[0] > '0' + RFX_RES_216P || bytes[1] != '\n') return false;
+    *resolution = (enum rfx_render_resolution)(bytes[0] - '0');
+    return true;
+}
+
+#if defined(RFX_BACKEND_KMSDRM)
+static bool vim_video_mount(bool write_access)
+{
+    char *open_args[] = {"/usr/sbin/storage-mount", "saves_open_rw", "--no-format", NULL};
+    char *close_args[] = {"/usr/sbin/storage-mount", "saves_close_rw", NULL};
+    char **args = write_access ? open_args : close_args;
+    pid_t pid, result;
+    int status;
+    if (posix_spawn(&pid, args[0], NULL, NULL, args, environ)) return false;
+    do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+    return result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
+static bool store_render_resolution(const char *path, enum rfx_render_resolution resolution)
+{
+    const uint8_t bytes[] = {'0' + (uint8_t)resolution, '\n'};
+#if defined(RFX_BACKEND_KMSDRM)
+    struct statvfs fs;
+    if (!strcmp(path, vim_video_path) && statvfs(vim_video_dir, &fs) == 0 && (fs.f_flag & ST_RDONLY)) {
+        if (!vim_video_mount(true)) return false;
+        const bool saved = rfx_atomic_write_file(path, bytes, sizeof bytes);
+        const bool closed = vim_video_mount(false);
+        return saved && closed;
+    }
+#endif
+    return rfx_atomic_write_file(path, bytes, sizeof bytes);
+}
+
+static bool same_cue(const rfx_video_cue_t *a, const rfx_video_cue_t *b)
+{
+    return a->reel_id == b->reel_id && a->start_idr_pts == b->start_idr_pts &&
+           a->outcome_idr_pts == b->outcome_idr_pts && a->end_pts == b->end_pts &&
+           a->loop_clip == b->loop_clip;
+}
+int main(int argc, char **argv)
+{
+    const char *pak_path = NULL, *save_path = NULL, *search_path = NULL, *import_path = NULL;
+    bool imported = false;
+    uint64_t seed = UINT64_C(0x4F524658), frames = 0, port = 8666;
+    uint8_t ruleset = RFX_RULESET_EXTENDED;
+    bool headless = false, soak = false, explicit_seed = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--headless")) headless = true;
+        else if (!strcmp(argv[i], "--soak-99")) soak = true;
+        else if ((!strcmp(argv[i], "--pak") || !strcmp(argv[i], "--save") ||
+                  !strcmp(argv[i], "--search-reference") || !strcmp(argv[i], "--import-search") || !strcmp(argv[i], "--ruleset") || !strcmp(argv[i], "--seed") ||
+                  !strcmp(argv[i], "--pvp-port") || !strcmp(argv[i], "--frames")) && i + 1 < argc) {
+            const char *opt = argv[i++], *arg = argv[i];
+            if (!strcmp(opt, "--pak")) pak_path = arg;
+            else if (!strcmp(opt, "--save")) save_path = arg;
+            else if (!strcmp(opt, "--search-reference")) search_path = arg;
+            else if (!strcmp(opt, "--import-search")) import_path = arg;
+            else if (!strcmp(opt, "--ruleset")) {
+                if (!strcmp(arg, "classic")) ruleset = RFX_RULESET_CLASSIC_101;
+                else if (!strcmp(arg, "extended")) ruleset = RFX_RULESET_EXTENDED;
+                else goto usage;
+            } else if (!strcmp(opt, "--seed")) { if (!number(arg, &seed)) goto usage; explicit_seed = true; }
+            else if (!strcmp(opt, "--frames")) { if (!number(arg, &frames) || !frames) goto usage; }
+            else { if (!number(arg, &port) || !port || port > 65535) goto usage; }
+        } else goto usage;
+    }
+    if (search_path && (!pak_path || save_path || soak || ruleset != RFX_RULESET_EXTENDED)) {
+        fprintf(stderr, "--search-reference requires --pak and an isolated extended session\n"); return 1;
+    }
+    if (import_path && (!pak_path || !save_path || search_path || soak || ruleset != RFX_RULESET_EXTENDED)) {
+        fprintf(stderr, "--import-search requires --pak and a new --save in extended mode\n"); return 1;
+    }
+    if (import_path) {
+        struct stat st;
+        if (lstat(save_path, &st) == 0 || errno != ENOENT) {
+            fprintf(stderr, "Search import requires an unused save path: %s\n", save_path); return 1;
+        }
+    }
+    if (soak && (!pak_path || (frames && frames < 99))) {
+        fprintf(stderr, "--soak-99 requires --pak and at least 99 frames\n"); return 1;
+    }
+    if (!explicit_seed || !seed) {
+        uint64_t random_seed = 0;
+        int fd = open("/dev/urandom", O_RDONLY);
+        ssize_t n = fd >= 0 ? read(fd, &random_seed, sizeof random_seed) : -1;
+        if (fd >= 0) close(fd);
+        if (n != (ssize_t)sizeof random_seed || !random_seed) {
+            struct timespec t = {0};
+            (void)clock_gettime(CLOCK_REALTIME, &t);
+            random_seed = (uint64_t)t.tv_sec ^ ((uint64_t)t.tv_nsec << 32) ^ (uint64_t)getpid();
+        }
+        seed = random_seed ? random_seed : 1;
+    }
+    struct sigaction sa = {0}; sa.sa_handler = stop_handler; sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL)) return 1;
+    int result = 1;
+    bool ada = false, initialized = false, mapped = false, input_ok = false, audio_ok = false;
+    bool display_ok = false, render_ok = false, video_ok = false;
+#if defined(RFX_HAVE_PVP_NET)
+    bool net_ok = false;
+    rfx_pvp_net_ctx_t *net = rfx_pvp_net_static_ctx();
+#else
+    (void)port;
+#endif
+    rfx_audio_ctx_t *audio = rfx_audio_static_ctx();
+    rfx_display_ctx_t *display = rfx_display_static_ctx();
+    rfx_render_ctx_t *renderer = rfx_render_static_ctx();
+    rfx_video_ctx_t *video = rfx_video_static_ctx();
+    char video_settings[PATH_MAX] = {0};
+    if (save_path) {
+        int n = snprintf(video_settings, sizeof video_settings, "%s.video", save_path);
+        if (n < 0 || (size_t)n >= sizeof video_settings) video_settings[0] = 0;
+    }
+    const char *video_settings_path = video_settings;
+#if defined(RFX_BACKEND_KMSDRM)
+    enum rfx_render_resolution resolution = RFX_RES_216P;
+    if (save_path && !strcmp(save_path, "/run/saves/OpenReflux/openreflux.sav") &&
+        access(vim_video_dir, F_OK) == 0)
+        video_settings_path = vim_video_path;
+#else
+    enum rfx_render_resolution resolution = RFX_RES_NATIVE;
+#endif
+    if (!read_render_resolution(video_settings_path, &resolution) && video_settings_path != video_settings &&
+        read_render_resolution(video_settings, &resolution) && !store_render_resolution(video_settings_path, resolution))
+        fprintf(stderr, "Cannot migrate render resolution: %s\n", video_settings_path);
+    size_t save_len = 0;
+    if (save_path && !import_path) {
+        if (rfx_load_save_blob(save_path, g_save_blob, sizeof g_save_blob, &save_len)) {
+            if (save_len != RFX_SAVE_BYTES) { fprintf(stderr, "Invalid save size\n"); goto done; }
+        } else if (access(save_path, F_OK) == 0 || errno != ENOENT) {
+            fprintf(stderr, "Cannot load save: %s\n", save_path); goto done;
+        }
+    }
+    openreflux_init(); ada = true;
+    if (openreflux_ada_init(g_ada_arena, sizeof g_ada_arena, ruleset, seed,
+                            save_len ? g_save_blob : NULL, save_len) != RFX_OK) {
+        fprintf(stderr, "Core initialization failed\n"); goto done;
+    }
+    initialized = true;
+    if (openreflux_ada_set_render_resolution(resolution) != RFX_OK) goto done;
+    if (pak_path) {
+        if (!rfx_mmap_open_ro(pak_path, &g_pak)) { fprintf(stderr, "Cannot map pak\n"); goto done; }
+        mapped = true;
+        rfx_mmap_view_t view = {g_pak.data, g_pak.size};
+        if (openreflux_ada_mount_pak(&view) != RFX_OK) { fprintf(stderr, "Cannot mount pak\n"); goto done; }
+    }
+    if (search_path || import_path) {
+        uint8_t reference[176]; /* SRO1 header and up to three recorded offers. */
+        size_t length;
+        if (!rfx_load_save_blob(import_path ? import_path : search_path, reference, sizeof reference, &length)) {
+            fprintf(stderr, "Cannot read search reference\n");
+            goto done;
+        }
+        const rfx_mmap_view_t view = {reference, length};
+        const enum rfx_status status = import_path ? openreflux_ada_import_search_reference(&view) :
+                                                     openreflux_ada_mount_search_reference(&view);
+        if (status != RFX_OK) {
+            fprintf(stderr, "Cannot load search reference with this pack\n");
+            goto done;
+        }
+        if (import_path) {
+            if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK ||
+                !rfx_atomic_create_save(save_path, g_save_blob, sizeof g_save_blob)) {
+                fprintf(stderr, "Cannot create imported save: %s\n", save_path);
+                goto done;
+            }
+            imported = true;
+        }
+    }
+    const char *failure = NULL;
+    if (!(input_ok = rfx_input_init(&g_input_ctx, headless))) failure = "input init failed";
+    else if (!(audio_ok = rfx_audio_init(audio, headless))) failure = "audio init failed";
+    else if (!(display_ok = rfx_display_init(display, 1280, 720, headless))) failure = "display init failed";
+    else if (!rfx_display_make_current(display)) failure = "display make_current failed";
+    else if (!(render_ok = rfx_render_init(renderer, display))) failure = "render init failed";
+    else if (mapped && !(video_ok = rfx_video_init(video, &g_pak, headless))) failure = "video init failed";
+    else if (mapped && !rfx_audio_mount_pak(audio, &g_pak)) failure = "audio mount failed";
+    else if (mapped && !rfx_render_mount_pak(renderer, &g_pak)) failure = "render mount failed";
+#if defined(RFX_HAVE_PVP_NET)
+    else if (!search_path && !import_path && !(net_ok = rfx_pvp_net_init(net, (uint16_t)port, headless))) failure = "pvp net init failed";
+#endif
+    if (failure) {
+        fprintf(stderr, "%s\n", failure);
+        goto done;
+    }
+    /* Keep the legacy label referenced for -Wunused-label. */
+    if (false) goto fail;
+    {
+        uint64_t count = 0, switches = 0; double sum = 0, min = 0, max = 0;
+        double start = seconds(), next = start;
+        double render_time = 0.0, last_render_tick = start, last_input_time = start;
+        long cma_total = memory_field("/proc/meminfo", "CmaTotal");
+        long cma_start = memory_field("/proc/meminfo", "CmaFree");
+        rfx_video_cue_t previous = {0}; uint8_t prev_turbo = 0;
+        rfx_video_frame_t held_vf = { .dmabuf_fd = -1 };
+        bool have_held = false;
+        bool have_cue = false, have_snapshots = false, failed = false, was_paused = false;
+        rfx_hud_state_t initial_hud = {0};
+        if (openreflux_ada_query_hud(&initial_hud, sizeof initial_hud) != RFX_OK) failed = true;
+        uint8_t prev_phase = initial_hud.match_phase;
+        uint8_t prev_scene = RFX_SCENE_TITLE, prev_search_offers = 0;
+        uint8_t saved_room_tip = g_save_blob[RFX_SAVE_LUST_TIP_OFFSET];
+        uint8_t saved_keys = g_save_blob[RFX_SAVE_ACTIVE_KEYS_OFFSET];
+        if (save_path) {
+            if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK) failed = true;
+            else {
+                memcpy(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots);
+                memcpy(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks);
+                have_snapshots = true;
+            }
+        }
+        uint8_t active_lang = 0;
+        unsigned boot_ticks = (!headless && !soak && mapped && rfx_render_has_ui_extras(renderer)) ? 180u : 0u;
+        while (!failed && !g_stop && (!frames || count < frames) && (!soak || count < 99)) {
+            rfx_input_frame_t input = {0}; rfx_render_state_t state = {0}; rfx_hud_state_t hud = {0};
+            rfx_game_menu_state_t menu = {0};
+            uint8_t player_hand = 0;
+            rfx_pointer_event_t pointer = {0};
+            bool quit = false; rfx_input_poll(&g_input_ctx, &input, &pointer, &quit);
+            if (quit) break;
+            if (boot_ticks > 0) {
+                --boot_ticks;
+                uint8_t alpha = boot_ticks ? (uint8_t)(boot_ticks < 24u ? boot_ticks * 255u / 24u : 255u) : 0u;
+                bool skip = (input.buttons_pressed & (RFX_BTN_CONFIRM | RFX_BTN_CANCEL | RFX_BTN_INTERACT)) || pointer.activate;
+                if (skip) { boot_ticks = 0; alpha = 0; }
+                input = (rfx_input_frame_t){0};
+                pointer = (rfx_pointer_event_t){0};
+                rfx_render_set_boot_notice(renderer, alpha);
+                if (alpha > 0) {
+                    const rfx_render_state_t boot_state = {0};
+                    rfx_render_frame(renderer, &boot_state, NULL, NULL, 0, 0, NULL, 0.0f);
+                    if (!rfx_display_present(display, NULL)) { failed = true; break; }
+                    double now = seconds();
+                    last_input_time = now; last_render_tick = now;
+                    ++count; next += 1.0 / 60.0;
+                    if (next < now - 1.0 / 60.0) next = now;
+                    double remaining = next - now;
+                    if (remaining > 0) { struct timespec delay = {(time_t)remaining, (long)((remaining - (time_t)remaining) * 1e9)};
+                        while (nanosleep(&delay, &delay) && errno == EINTR && !g_stop) {} }
+                    continue;
+                }
+                last_input_time = last_render_tick = seconds();
+            }
+            if (pointer.present && !soak) {
+                rfx_menu_hit_t hit = {RFX_POINTER_NO_ROW, RFX_POINTER_FOCUS};
+                bool captured = rfx_render_menu_pointer(renderer, pointer.x, pointer.y, &hit);
+                if (hit.action != RFX_POINTER_FOCUS)
+                    (void)openreflux_ada_menu_pointer(hit.row, pointer.activate ? hit.action : RFX_POINTER_FOCUS);
+                else if (pointer.activate && !captured)
+                    input.buttons_pressed |= RFX_BTN_CONFIRM;
+            }
+            if (soak) {
+                input.buttons_pressed = (count & 1) ? RFX_BTN_CONFIRM : 0U;
+                input.cursor_slot = (uint8_t)(count % RFX_MAX_TRAY_SLOTS);
+            }
+#if defined(RFX_HAVE_PVP_NET)
+            rfx_pvp_cmd_t cmd;
+            while (net_ok && rfx_pvp_net_poll(net, &cmd))
+                if (openreflux_ada_apply_pvp_cmd(&cmd) != RFX_OK) fprintf(stderr, "PvP command rejected\n");
+#endif
+            double input_time = seconds();
+            float bar_walk_seconds = !soak && !was_paused &&
+                (prev_scene == RFX_SCENE_BAR3D || prev_scene == RFX_SCENE_PROLOGUE_WALK)
+                ? (float)fmin(fmax(input_time - last_input_time, 0.0), 0.1)
+                : 1.0f / 60.0f;
+            last_input_time = input_time;
+            if (openreflux_ada_tick_frame(&input, &state, bar_walk_seconds) != RFX_OK ||
+                openreflux_ada_query_hud(&hud, sizeof hud) != RFX_OK ||
+                openreflux_ada_query_menu(&menu) != RFX_OK ||
+                openreflux_ada_query_player_hand(&player_hand) != RFX_OK) { failed = true; break; }
+            if (hud.ui_flags & RFX_UI_QUIT_REQUESTED) break;
+            if (menu.render_resolution != resolution) {
+                resolution = menu.render_resolution;
+                if (video_settings_path[0] && !store_render_resolution(video_settings_path, resolution))
+                    fprintf(stderr, "Cannot save render resolution: %s\n", video_settings_path);
+            }
+            if ((hud.ui_flags & RFX_UI_OPENING_PLAYING) || state.active_video.reel_id == RFX_BAR_MOTION_REEL ||
+                state.active_video.reel_id == RFX_VICTORY_REEL || state.active_video.reel_id == RFX_SOUL_REEL ||
+                state.scene_mode == RFX_SCENE_PROLOGUE || state.scene_mode == RFX_SCENE_PAINTING) {
+                input.turbo_hold = 0;
+                state.active_video.playback_rate_q4 = 16;
+            }
+            if (soak && !soak_cue((unsigned)count, &state.active_video)) { failed = true; break; }
+            rfx_search_offer_ui_t offer;
+            if (openreflux_ada_query_search_offer(&offer) != RFX_OK) { failed = true; break; }
+            if (save_path && have_snapshots) {
+                if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK) { failed = true; break; }
+                bool left_result = prev_phase == RFX_PHASE_MATCH_OVER && prev_scene == RFX_SCENE_TABLETOP &&
+                    (state.scene_mode == RFX_SCENE_BAR3D || state.scene_mode == RFX_SCENE_RESTROOM3D ||
+                     state.scene_mode == RFX_SCENE_ROOM3D);
+                const bool bought_offer = offer.enabled && prev_scene == RFX_SCENE_BAR3D &&
+                    state.scene_mode == RFX_SCENE_BAR3D && (prev_search_offers & ~offer.available);
+                const bool left_painting = prev_scene == RFX_SCENE_PAINTING && state.scene_mode != RFX_SCENE_PAINTING;
+                const uint8_t room_tip = g_save_blob[RFX_SAVE_LUST_TIP_OFFSET];
+                const uint8_t keys = g_save_blob[RFX_SAVE_ACTIVE_KEYS_OFFSET];
+                if (left_result || bought_offer || left_painting || room_tip != saved_room_tip || keys != saved_keys ||
+                    (prev_phase != RFX_PHASE_MATCH_OVER && hud.match_phase == RFX_PHASE_MATCH_OVER) ||
+                    memcmp(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots) ||
+                    memcmp(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks)) {
+                    if (!rfx_atomic_write_save(save_path, g_save_blob, sizeof g_save_blob)) { failed = true; break; }
+                    saved_room_tip = room_tip;
+                    saved_keys = keys;
+                    memcpy(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots);
+                    memcpy(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks);
+                }
+            }
+            const bool paused = menu.menu_page != RFX_MENU_CLOSED;
+            rfx_video_set_paused(video, paused);
+            const bool first_win_summary = menu.menu_page == RFX_MENU_PROGRESS &&
+                state.scene_mode == RFX_SCENE_BAR3D && state.scene_blackout == 255;
+            rfx_audio_set_paused(audio, paused && !first_win_summary, hud.audio_stem_id);
+            if (was_paused && !paused) {
+                rfx_video_set_rate(video, input.turbo_hold != 0);
+                prev_turbo = input.turbo_hold;
+            }
+            was_paused = paused;
+            if (!paused && video_ok && state.active_video.end_pts > state.active_video.start_idr_pts &&
+                (!have_cue || !same_cue(&previous, &state.active_video) || prev_turbo != input.turbo_hold || soak)) {
+                if (have_held) { rfx_video_release_frame(video, &held_vf); have_held = false; }
+                double ms = 0;
+                if (!rfx_video_apply_cue(video, &state.active_video, input.turbo_hold, &ms)) {
+                    fprintf(stderr, "Video cue failed: reel=%" PRIu32 " pts=%" PRIu64 "\n", state.active_video.reel_id, state.active_video.start_idr_pts);
+                    failed = true; break;
+                }
+                previous = state.active_video; prev_turbo = input.turbo_hold; have_cue = true;
+                if (!switches || ms < min) min = ms;
+                if (ms > max) max = ms;
+                sum += ms; ++switches;
+            }
+            rfx_video_frame_t vf = { .dmabuf_fd = -1 };
+            const bool prologue_room = !soak && (state.scene_mode == RFX_SCENE_PROLOGUE_WALK ||
+                (state.scene_mode == RFX_SCENE_PROLOGUE &&
+                 state.active_video.end_pts <= state.active_video.start_idr_pts));
+            if (prologue_room && have_held) {
+                rfx_video_release_frame(video, &held_vf);
+                have_held = false;
+                have_cue = false;
+            }
+            if (!paused && video_ok && !prologue_room && rfx_video_acquire_frame(video, &vf)) {
+                if (have_held) rfx_video_release_frame(video, &held_vf);
+                held_vf = vf; have_held = true;
+            }
+            const double render_tick = seconds();
+            if (!paused) render_time += render_tick - last_render_tick;
+            last_render_tick = render_tick;
+            uint8_t subtitle = rfx_audio_reaction_active(audio, hud.reaction_voice_id);
+            rfx_render_set_search_offer(renderer, offer);
+            if (offer.sound_events) rfx_audio_soul_events(audio, offer.sound_events);
+            rfx_ending_scene_t ending = {0};
+            (void)openreflux_ada_query_ending_scene(&ending);
+            rfx_render_set_ending_scene(renderer, ending);
+            rfx_ui_extra_state_t ui_extra = {0};
+            (void)openreflux_ada_query_ui_extra(&ui_extra);
+            rfx_render_set_ui_extra(renderer, ui_extra);
+            if (mapped && ui_extra.language_index != active_lang) {
+                rfx_render_set_language(renderer, &g_pak, ui_extra.language_index);
+                active_lang = ui_extra.language_index;
+            }
+            rfx_render_frame(renderer, &state, &hud, &menu, player_hand, subtitle,
+                             have_held ? &held_vf : NULL, (float)render_time);
+            bool presented = rfx_display_present(display,
+                !boot_ticks && have_held && state.active_video.reel_id != RFX_BAR_MOTION_REEL &&
+                state.active_video.reel_id != RFX_SOUL_REEL &&
+                !(ending.active && (ending.panel_id != 0 || (ending.flags & 0x1Cu) != 0))
+                    ? &held_vf : NULL);
+            if (!presented) { failed = true; break; }
+            if (!paused || first_win_summary) {
+                uint8_t bar_dialogue = state.scene_mode == RFX_SCENE_BAR3D &&
+                    (hud.ui_flags & RFX_UI_BAR_DIALOGUE) ? hud.ui_cursor : 0;
+                rfx_audio_update(audio, &state, hud.audio_stem_id, hud.sfx_event_mask,
+                                 hud.reaction_voice_id, bar_dialogue, input.turbo_hold);
+                rfx_audio_ending_scene(audio, &ending);
+                rfx_audio_ui_extra(audio, &ui_extra);
+            }
+#if defined(RFX_HAVE_PVP_NET)
+            if (net_ok) rfx_pvp_net_broadcast_state(net, hud.pvp_connected_mask);
+#endif
+            prev_phase = hud.match_phase;
+            prev_scene = state.scene_mode;
+            prev_search_offers = offer.available;
+            ++count; next += 1.0 / 60.0;
+            double now = seconds();
+            if (next < now - 1.0 / 60.0) next = now;
+            double remaining = next - now;
+            if (remaining > 0) { struct timespec delay = {(time_t)remaining, (long)((remaining - (time_t)remaining) * 1e9)};
+                while (nanosleep(&delay, &delay) && errno == EINTR && !g_stop) {} }
+        }
+        if (soak) {
+            double elapsed = seconds() - start;
+            long rss = memory_field("/proc/self/status", "VmRSS"), cma_end = memory_field("/proc/meminfo", "CmaFree");
+            long delta = cma_start >= 0 && cma_end >= 0 ? cma_start - cma_end : -1;
+            long cma_used = delta > 0 ? delta : 0;
+            double total = rss >= 0 ? (double)(rss + cma_used) / 1024.0 : -1;
+            uint64_t frames_decoded = 0;
+            rfx_video_get_stats(video, &frames_decoded, NULL, NULL);
+            printf("GATE3_METRICS fps=%.2f min_switch_ms=%.3f max_switch_ms=%.3f avg_switch_ms=%.3f vmrss_kb=%ld cma_used_kb=%ld cma_total_kb=%ld total_mb=%.2f switches=%" PRIu64
+                   " hw_active=%d frames_decoded=%" PRIu64 "\n",
+                   elapsed > 0 ? count / elapsed : 0, min, max, switches ? sum / switches : 0,
+                   rss, cma_used, cma_total, total, switches, rfx_video_is_hw_active(video) ? 1 : 0, frames_decoded);
+            if (count != 99 || switches != 99) failed = true;
+        }
+        result = failed ? 1 : 0;
+    }
+    goto done;
+fail:
+    fprintf(stderr, "Subsystem initialization failed\n");
+done:
+    if (initialized && save_path && (!import_path || imported) && !save_game(save_path)) {
+        fprintf(stderr, "Cannot write save\n"); result = 1;
+    }
+#if defined(RFX_HAVE_PVP_NET)
+    if (net_ok) rfx_pvp_net_shutdown(net);
+#endif
+    /* Keep the last decoder buffer alive until GLES and scanout are done with it. */
+    if (render_ok) rfx_render_shutdown(renderer);
+    if (display_ok) rfx_display_shutdown(display);
+    if (video_ok) rfx_video_shutdown(video);
+    if (audio_ok) rfx_audio_shutdown(audio);
+    if (input_ok) rfx_input_shutdown(&g_input_ctx);
+    if (ada) openreflux_final();
+    if (mapped) rfx_mmap_close(&g_pak);
+    return result;
+usage:
+    fprintf(stderr, "Usage: %s [--pak path] [--save path | --search-reference path] [--import-search path] [--ruleset classic|extended] [--seed n] [--pvp-port port] [--headless] [--frames n] [--soak-99]\n", argv[0]);
+    return 1;
+}

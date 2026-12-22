@@ -1,0 +1,88 @@
+# Extension values beyond the specified constants are design metadata.
+format_version = 1
+id = "reflux_extended"
+base_ruleset = "classic_101"
+
+[gauntlet]
+name = "Seven Seals Gauntlet"
+chapters = 4
+rounds_per_chapter = 3
+total_rounds = 12
+
+[[seals]]
+id = 1
+name = "Superbia"
+effect = "volatile_tray_chemistry_all_rounds"
+[[seals]]
+id = 2
+name = "Acedia"
+effect = "center_slot_ferment_plus_1_odd_turns"
+[[seals]]
+id = 3
+name = "Luxuria"
+effect = "danger_zone_max_minus_6_and_femme_gauge_plus_15pct_on_1abv"
+[[seals]]
+id = 4
+name = "Ira"
+effect = "every_3rd_round_compound_boss_1_permanent_1_swappable"
+[[seals]]
+id = 5
+name = "Avaritia"
+effect = "change_escalates_15c_faster_and_double_overkill_coins"
+[[seals]]
+id = 6
+name = "Invidia"
+effect = "femme_mirrors_lv1_check_once_above_60pct"
+[[seals]]
+id = 7
+name = "Gula"
+effect = "strong_1_5x_caps_and_last_call_round_12_finale"
+
+[shuffle_bag_pity]
+miss_weight_numerator_step = 1
+miss_weight_denom = 4
+paid_change_dedupe = true
+refill_threshold = 4
+basic_bag = { Check = 14, Double_Fist = 4, Cool_Off = 2 }
+
+[tray_chemistry]
+volatile_abv_diff = 4
+siphon_coins = 10
+siphon_abv_delta = -1
+splashback_intox = 2
+ferment_max_stacks = 3
+ferment_abv_per_stack = 2
+
+[[relics]]
+name = "Alchemist's Coaster"
+icon_soul = "Prideful Soul I"
+effect = "Converts Bad Buzz hazard into +3 outgoing ABV when reflecting via Pukey Kiss"
+[[relics]]
+name = "Stygian Ice Pick"
+icon_soul = "Wrathful Soul I"
+effect = "Cool Off refunds 20c per -1 Max lost"
+[[relics]]
+name = "Broken Hourglass"
+icon_soul = "Slothful Soul I"
+effect = "Demon's Liver lasts 3 turns instead of 2"
+
+# Optional clean-room relics.
+[[relics]]
+name = "Gilded Measure"
+icon_soul = "Greedy Soul I"
+pool = "optional_extended_draft"
+[[relics]]
+name = "Echoing Chalice"
+icon_soul = "Envious Soul I"
+pool = "optional_extended_draft"
+[[relics]]
+name = "Ember Stopper"
+icon_soul = "Gluttonous Soul I"
+pool = "optional_extended_draft"
+
+[mirror_down_tuning]
+axes = ["cursed_souls", "lost_souls", "player_candles", "virtue_souls"]
+cursed_souls = { min = 0, max = 3, capped_by = "earned_cursed_count" }
+lost_souls = { min = 0, max = 3, capped_by = "earned_lost_tier" }
+player_candles = { min = 0, max = 3, capped_by = "earned_candles" }
+virtue_souls = { min = 0, max = 7, capped_by = "earned_virtue_count", max_bonus_each = 5 }
