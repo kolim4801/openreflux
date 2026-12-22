@@ -11,18 +11,18 @@
 
 ## Watch OpenReflux in Action
 
-The live v3 video features real in-game audio: the BGM beat, SFX, and Femme's voice.
+The live v4 video features real in-game audio: the BGM beat, original SFX, and Femme's voice.
 
-- [Deep-Dive](https://youtu.be/wd-fgKj-29g) · 2:23 · 1080p
+- [Deep-Dive](https://youtu.be/dO3E7_IM-Z4) · 1:54 · 1080p
 
 ## Why OpenReflux? — Performance vs. Original UE5
 
 | Measure | Original UE5 | OpenReflux |
 | --- | --- | --- |
-| Engine binary | 144.4 MiB (`PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe`, Unreal Engine 5.8) | ~564 KiB on Linux `x86_64` and ~583 KiB on Linux `aarch64`. Over 250× smaller. |
+| Engine binary | 144.4 MiB (`PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe`, Unreal Engine 5.8) | ~571 KiB (`584,960 B`) on Linux `x86_64` and ~583 KiB (`596,888 B`) on Linux `aarch64`. Over 250× smaller. |
 | Runtime stack | Windows x64 UE5 requires Proton/Wine on Linux and cannot run on ARM64 SBCs. | Native C23 + Ada 2022, GLES 3.0+, ALSA, zero garbage collection, a fixed 64 KiB static Ada core arena, and zero-copy `mmap` RPK1 packs. |
-| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw (`x86_64`, `h264_v10.pak`) passed `--soak-99` at 35.45 FPS, with 0.022–0.222 ms switch time (avg 0.097 ms), 654.11 MiB total RSS, 99 switches, `extra_sfx=42/42`, and `battle_banter=en lines=297`. |
-| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S (`aarch64`, `av1_v10.pak`) passed `--soak-99` at 12.58 FPS, with 0.001–0.007 ms switch time (avg 0.005 ms), 552.52 MiB total RAM, `hw_active=1 codec=av1`, 99 switches, `extra_sfx=42/42`, and `battle_banter=en lines=297`. The microSD was locked read-only (`RO_CHECK: p1=1 disk=1`, `ext4 ro,noatime`). |
+| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw (`x86_64`) passed the v0.1.3 `--soak-99` at 43.54 fps, with `99/99` switches and `extra_sfx=42/42`. |
+| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S (`aarch64`, `Mali-G31 Panfrost`) passed the v0.1.3 `--soak-99` at 12.70 fps, with `hw_active=1`, hardware `AV1`, `99/99` switches, and `extra_sfx=42/42`. |
 | Saves and determinism | Unreal Engine save format. | Deterministic 2,560-byte atomic saves (`v1`–`v4`) with reproducible PRNG duel seeds. |
 
 ## What Makes OpenReflux Unique (Beyond 1:1 Parity)
