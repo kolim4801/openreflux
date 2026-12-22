@@ -9,23 +9,32 @@
 > **Official Website & Direct Downloads** · [goodoldgames.dev/en/page/drunken-goddess-reflux](https://goodoldgames.dev/en/page/drunken-goddess-reflux)  
 > **Public Source & Releases** · [github.com/kolim4801/openreflux](https://github.com/kolim4801/openreflux)
 
+## Watch OpenReflux in Action
+
+Both live v3 videos feature real live in-game audio: the BGM beat, SFX, and Femme's voice.
+
+- [Deep-Dive](https://youtu.be/wd-fgKj-29g) · 2:23 · 1080p
+- [Companion Short](https://youtube.com/shorts/uEqqb6QtLLA) · 0:47 · 9:16
+
 ## Why OpenReflux? — Performance vs. Original UE5
 
 | Measure | Original UE5 | OpenReflux |
 | --- | --- | --- |
 | Engine binary | 144.4 MiB (`PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe`, Unreal Engine 5.8) | ~564 KiB on Linux `x86_64` and ~583 KiB on Linux `aarch64`. Over 250× smaller. |
 | Runtime stack | Windows x64 UE5 requires Proton/Wine on Linux and cannot run on ARM64 SBCs. | Native C23 + Ada 2022, GLES 3.0+, ALSA, zero garbage collection, a fixed 64 KiB static Ada core arena, and zero-copy `mmap` RPK1 packs. |
-| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw with Intel LNL and Mesa GLES 3.2 passed `--soak-99` at 43.83 FPS across 99 consecutive reel switches, with 505.65 MiB total RSS, native SDL3 + ALSA, and zero Proton overhead. |
-| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S with 2 GB RAM and Mali-G31 Panfrost GLES 3.1 passed `--soak-99` at 22.81 FPS across 99 consecutive hardware V4L2 AV1 cue switches, with zero FFmpeg, 624.22 MiB total RAM, and 31.08 MiB / 128 MiB CMA. Supports read-only microSD operation. |
+| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw (`x86_64`, `h264_v10.pak`) passed `--soak-99` at 35.45 FPS, with 0.022–0.222 ms switch time (avg 0.097 ms), 654.11 MiB total RSS, 99 switches, `extra_sfx=42/42`, and `battle_banter=en lines=297`. |
+| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S (`aarch64`, `av1_v10.pak`) passed `--soak-99` at 12.58 FPS, with 0.001–0.007 ms switch time (avg 0.005 ms), 552.52 MiB total RAM, `hw_active=1 codec=av1`, 99 switches, `extra_sfx=42/42`, and `battle_banter=en lines=297`. The microSD was locked read-only (`RO_CHECK: p1=1 disk=1`, `ext4 ro,noatime`). |
 | Saves and determinism | Unreal Engine save format. | Deterministic 2,560-byte atomic saves (`v1`–`v4`) with reproducible PRNG duel seeds. |
 
 ## What Makes OpenReflux Unique (Beyond 1:1 Parity)
 
 - **Original game loop and visual parity.** The prologue and 3D entrance walk lead into 3D bar exploration and spotlight lighting. Stage 1–5 duels feature crimson vortex, violet smoke, and abyss backdrops, plus the bottle lineup, the 40-rank Drunken Deception trick card guide, high-alcohol Femme poses, and One_Shot reactions. The campaign includes Wall Mirror Silver and Gold keys, 3D Restroom revives, triptych painting stories, Bad Endings, and 99 Showdowns in Hell.
+- **Bar visuals.** Lady is always visible behind the hanging bottle shelf and glowing pink shot glasses, with beat-synced idle loops.
+- **Full original UE5 SFX bank.** All 42/42 extended cues play through 8 mixer voices, with zero synthetic beeps.
 - **Reflux Extended Mode (`--ruleset extended`).** Enables the extended duel and campaign rules. The installer defaults to classic.
 - **Built-in LAN WebSocket PvP (`--pvp-port`).** The engine serves the embedded `femme_ctrl.html` controller for a second player on the local network.
 - **Story routes flowchart.**
-- **Full in-duel Femme voice and 15-language subtitle parity.** Subtitles cover duels, the bar, the prologue, Wall Mirror keys, the first victory, and all 11 endings. Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
+- **616 original voiced Femme lines and 15-language subtitle parity.** The voice bank includes 297 banter lines/triggers in 11 languages, 211 bar, 67 endings, 19 reactions, 14 prologue, and 8 first-victory lines. Subtitles cover duels, the bar, the prologue, Wall Mirror keys, the first victory, and all 11 endings. Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
 - **Selectable 3D render resolution scaling.** Choose Native, 720p, 540p, 360p, or 216p under Settings. The interface and video stay at output resolution.
 
 ## Downloads (`v0.1.2`)
