@@ -367,6 +367,7 @@ enum rfx_status openreflux_ada_set_mirror_loadout(uint8_t cursed_count, uint8_t 
                                                   uint8_t candles, uint8_t virtue_count);
 /* Export writes exactly RFX_SAVE_BYTES bytes on success. */
 enum rfx_status openreflux_ada_export_save(uint8_t *buffer, size_t capacity);
+enum rfx_status openreflux_ada_save_revision(uint32_t *out_revision);
 /*
  * Pass sizeof(*hud). Copy only complete fields that fit within hud_bytes.
  * Mask bits use zero-based slots, or ID minus one for endings/seals/relics.

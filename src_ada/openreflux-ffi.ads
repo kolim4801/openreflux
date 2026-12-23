@@ -152,6 +152,8 @@ package OpenReflux.FFI is
      with Export, Convention => C, External_Name => "openreflux_ada_build_pvp_json";
    function Set_Mirror_Loadout (Cursed, Lost, Candles, Virtue : Unsigned_8) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_set_mirror_loadout";
+   function Query_Save_Revision (Out_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_save_revision";
    function Export_Save (Buffer : System.Address; Capacity : Size_T) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_export_save";
    function Query_Hud (Hud_Ptr : System.Address; Hud_Bytes : Size_T) return Unsigned_8

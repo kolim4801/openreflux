@@ -21,6 +21,9 @@
 #include <io.h>
 #include <direct.h>
 #include <process.h>
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -46,8 +49,6 @@ static const char vim_settings_path[] = "/mnt/games/saves/config/OpenReflux.cfg"
 
 alignas(max_align_t) static uint8_t g_ada_arena[RFX_ARENA_BYTES];
 static uint8_t g_save_blob[RFX_SAVE_BYTES];
-static uint8_t g_snapshots[RFX_SNAPSHOT_SLOTS * 256];
-static uint8_t g_trick_ranks[RFX_CARD_PUKEY_KISS];
 static rfx_input_ctx_t g_input_ctx;
 static rfx_mapped_file_t g_pak = { .fd = -1 };
 static volatile sig_atomic_t g_stop;
@@ -231,6 +232,13 @@ static bool save_writer_finish(void)
     memset(&g_save_writer, 0, sizeof g_save_writer);
     return ok;
 }
+#if defined(_WIN32)
+static HANDLE g_pace_timer;
+static void close_pace_timer(void)
+{
+    if (g_pace_timer) CloseHandle(g_pace_timer);
+}
+#endif
 static void pace_frame(bool vsync, bool interactive, double *next, struct timespec *abs_next)
 {
     if (vsync) return;
@@ -240,9 +248,24 @@ static void pace_frame(bool vsync, bool interactive, double *next, struct timesp
     *next += 1.0 / 60.0;
     double now = seconds();
     if (*next < now - 1.0 / 60.0) *next = now;
-    double remaining;
-    while ((remaining = *next - seconds()) > 0 && !g_stop)
-        Sleep(remaining > 0.001 ? (DWORD)(remaining * 1000.0) : 0);
+    static bool timer_initialized;
+    if (!timer_initialized) {
+        timer_initialized = true;
+        g_pace_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!g_pace_timer) g_pace_timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+        if (g_pace_timer) (void)atexit(close_pace_timer);
+    }
+    double remaining = *next - seconds();
+    if (remaining > 0.0005 && g_pace_timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)((remaining - 0.0005) * 10000000.0);
+        if (SetWaitableTimer(g_pace_timer, &due, 0, NULL, NULL, FALSE))
+            (void)WaitForSingleObject(g_pace_timer, INFINITE);
+    }
+    while (*next - seconds() > 0 && !g_stop) {
+        YieldProcessor();
+        SwitchToThread();
+    }
 #else
     if (interactive) {
         abs_next->tv_nsec += 16666667L;
@@ -483,6 +506,40 @@ static bool scene_blocks_turbo(const rfx_render_state_t *state, const rfx_hud_st
            state->scene_mode == RFX_SCENE_PROLOGUE || state->scene_mode == RFX_SCENE_PAINTING;
 }
 
+static void drain_deferred_videos(rfx_video_ctx_t *video, const rfx_display_ctx_t *display,
+                                  rfx_video_frame_t deferred[4], bool used[4], bool force)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        if (used[i] && (force || !rfx_display_is_video_fd_busy(display, deferred[i].dmabuf_fd))) {
+            rfx_video_release_frame(video, &deferred[i]);
+            used[i] = false;
+        }
+    }
+}
+
+static void release_or_defer_video(rfx_render_ctx_t *renderer, rfx_video_ctx_t *video,
+                                   const rfx_display_ctx_t *display, rfx_video_frame_t *held,
+                                   bool *have_held, rfx_video_frame_t deferred[4], bool used[4])
+{
+    if (!*have_held) return;
+    rfx_render_release_video(renderer);
+    if (held->is_dmabuf && rfx_display_is_video_fd_busy(display, held->dmabuf_fd)) {
+        drain_deferred_videos(video, display, deferred, used, false);
+        unsigned slot = 4;
+        bool duplicate = false;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (used[i] && deferred[i].dmabuf_fd == held->dmabuf_fd) duplicate = true;
+            if (!used[i] && slot == 4) slot = i;
+        }
+        if (!duplicate && slot < 4) { deferred[slot] = *held; used[slot] = true; }
+        else if (!duplicate) fprintf(stderr, "Video deferred frame slots exhausted; retaining frame\n");
+    } else {
+        rfx_video_release_frame(video, held);
+    }
+    *held = (rfx_video_frame_t){ .dmabuf_fd = -1 };
+    *have_held = false;
+}
+
 int main(int argc, char **argv)
 {
     const char *pak_path = NULL, *save_path = NULL, *search_path = NULL, *import_path = NULL;
@@ -559,6 +616,11 @@ int main(int argc, char **argv)
     bool ada = false, mapped = false, input_ok = false, audio_ok = false;
     bool can_save = false;
     bool display_ok = false, render_ok = false, video_ok = false;
+    rfx_video_frame_t deferred_vfs[4] = { { .dmabuf_fd = -1 }, { .dmabuf_fd = -1 },
+                                          { .dmabuf_fd = -1 }, { .dmabuf_fd = -1 } };
+    bool deferred_used[4] = {0};
+    rfx_video_frame_t held_vf = { .dmabuf_fd = -1 };
+    bool have_held = false;
 #if defined(RFX_HAVE_PVP_NET)
     bool net_ok = false;
     rfx_pvp_net_ctx_t *net = rfx_pvp_net_static_ctx();
@@ -679,16 +741,16 @@ int main(int argc, char **argv)
 #else
         (void)clock_gettime(CLOCK_MONOTONIC, &abs_next);
 #endif
-        rfx_render_state_t state = {0}; rfx_hud_state_t hud = {0};
+        rfx_render_state_t state = {0}, prev_state = {0};
+        bool have_prev_state = false; rfx_hud_state_t hud = {0};
         rfx_game_menu_state_t menu = {0}; rfx_search_offer_ui_t offer = {0};
         uint8_t player_hand = 0; bool have_sim = false;
         uint32_t pending_buttons = 0;
+        float pending_yaw = 0.0f, pending_pitch = 0.0f;
         double render_time = 0.0, last_render_tick = start, last_input_time = start;
         long cma_total = memory_field("/proc/meminfo", "CmaTotal");
         long cma_start = memory_field("/proc/meminfo", "CmaFree");
         rfx_video_cue_t previous = {0}; uint8_t prev_turbo = 0;
-        rfx_video_frame_t held_vf = { .dmabuf_fd = -1 };
-        bool have_held = false;
         bool have_cue = false, have_snapshots = false, failed = false, was_paused = false;
         bool save_retry_pending = false;
         double save_retry_at = 0.0;
@@ -696,15 +758,10 @@ int main(int argc, char **argv)
         if (openreflux_ada_query_hud(&initial_hud, sizeof initial_hud) != RFX_OK) failed = true;
         uint8_t prev_phase = initial_hud.match_phase;
         uint8_t prev_scene = RFX_SCENE_TITLE, prev_search_offers = 0;
-        uint8_t saved_room_tip = g_save_blob[RFX_SAVE_LUST_TIP_OFFSET];
-        uint8_t saved_keys = g_save_blob[RFX_SAVE_ACTIVE_KEYS_OFFSET];
+        uint32_t saved_revision = 0;
         if (save_path) {
-            if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK) failed = true;
-            else {
-                memcpy(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots);
-                memcpy(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks);
-                have_snapshots = true;
-            }
+            if (openreflux_ada_save_revision(&saved_revision) != RFX_OK) failed = true;
+            else have_snapshots = true;
         }
         float fps_ema = 60.0f, frame_ms_ema = 16.67f;
         uint8_t prev_cutin_pulse = 0, mute_restore_vol = 100;
@@ -743,6 +800,7 @@ int main(int argc, char **argv)
                 if (skip || rem <= 0.0) { boot_active = false; alpha = 0; }
                 else alpha = rem < 0.4 ? (uint8_t)(rem * 255.0 / 0.4) : 255u;
                 input = (rfx_input_frame_t){0};
+                pending_yaw = pending_pitch = 0.0f;
                 pointer = (rfx_pointer_event_t){0};
                 rfx_render_set_boot_notice(renderer, alpha);
                 if (alpha > 0) {
@@ -757,6 +815,8 @@ int main(int argc, char **argv)
                 }
                 last_input_time = last_render_tick = seconds();
             }
+            pending_yaw += input.look_yaw_delta;
+            pending_pitch += input.look_pitch_delta;
             if (pointer.present && !soak) {
                 rfx_menu_hit_t hit = {RFX_POINTER_NO_ROW, RFX_POINTER_FOCUS};
                 bool captured = rfx_render_menu_pointer(renderer, pointer.x, pointer.y, &hit);
@@ -791,12 +851,16 @@ int main(int argc, char **argv)
                 if (accum_sim) sim_accum = fmax(0.0, sim_accum - 1.0 / 60.0);
                 input.buttons_pressed = pending_buttons;
                 pending_buttons = 0;
+                input.look_yaw_delta = pending_yaw;
+                input.look_pitch_delta = pending_pitch;
+                pending_yaw = pending_pitch = 0.0f;
                 double input_time = seconds();
                 float bar_walk_seconds = !accum_sim && !soak && !was_paused &&
                     (prev_scene == RFX_SCENE_BAR3D || prev_scene == RFX_SCENE_PROLOGUE_WALK)
                     ? (float)fmin(fmax(input_time - last_input_time, 0.0), 0.1)
                     : 1.0f / 60.0f;
                 last_input_time = input_time;
+                if (have_sim) { prev_state = state; have_prev_state = true; }
                 if (openreflux_ada_tick_frame(&input, &state, bar_walk_seconds) != RFX_OK ||
                     openreflux_ada_query_hud(&hud, sizeof hud) != RFX_OK ||
                     openreflux_ada_query_menu(&menu) != RFX_OK ||
@@ -822,30 +886,25 @@ int main(int argc, char **argv)
     
                 if (openreflux_ada_query_search_offer(&offer) != RFX_OK) { failed = true; break; }
                 if (save_path && have_snapshots) {
-                    if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK) { failed = true; break; }
+                    uint32_t cur_rev;
+                    if (openreflux_ada_save_revision(&cur_rev) != RFX_OK) { failed = true; break; }
                     bool left_result = prev_phase == RFX_PHASE_MATCH_OVER && prev_scene == RFX_SCENE_TABLETOP &&
                         (state.scene_mode == RFX_SCENE_BAR3D || state.scene_mode == RFX_SCENE_RESTROOM3D ||
                          state.scene_mode == RFX_SCENE_ROOM3D);
                     const bool bought_offer = offer.enabled && prev_scene == RFX_SCENE_BAR3D &&
                         state.scene_mode == RFX_SCENE_BAR3D && (prev_search_offers & ~offer.available);
                     const bool left_painting = prev_scene == RFX_SCENE_PAINTING && state.scene_mode != RFX_SCENE_PAINTING;
-                    const uint8_t room_tip = g_save_blob[RFX_SAVE_LUST_TIP_OFFSET];
-                    const uint8_t keys = g_save_blob[RFX_SAVE_ACTIVE_KEYS_OFFSET];
                     if (save_writer_failed()) {
                         save_retry_pending = true;
                         save_retry_at = loop_now + 1.0;
                     }
                     bool retry_due = save_retry_pending && loop_now >= save_retry_at;
-                    if (left_result || bought_offer || left_painting || room_tip != saved_room_tip || keys != saved_keys ||
-                        (prev_phase != RFX_PHASE_MATCH_OVER && hud.match_phase == RFX_PHASE_MATCH_OVER) ||
-                        memcmp(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots) ||
-                        memcmp(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks) || retry_due) {
+                    if (cur_rev != saved_revision || left_result || bought_offer || left_painting ||
+                        (prev_phase != RFX_PHASE_MATCH_OVER && hud.match_phase == RFX_PHASE_MATCH_OVER) || retry_due) {
+                        if (openreflux_ada_export_save(g_save_blob, sizeof g_save_blob) != RFX_OK) { failed = true; break; }
                         if (!save_writer_submit(g_save_blob, save_path)) { failed = true; break; }
                         save_retry_pending = false;
-                        saved_room_tip = room_tip;
-                        saved_keys = keys;
-                        memcpy(g_snapshots, g_save_blob + 0x200, sizeof g_snapshots);
-                        memcpy(g_trick_ranks, g_save_blob + RFX_SAVE_TRICK_RANKS_OFFSET, sizeof g_trick_ranks);
+                        saved_revision = cur_rev;
                     }
                 }
                 const bool paused = menu.menu_page != RFX_MENU_CLOSED;
@@ -861,7 +920,9 @@ int main(int argc, char **argv)
                 was_paused = paused;
                 if (!paused && video_ok && state.active_video.end_pts > state.active_video.start_idr_pts &&
                     (!have_cue || !same_cue(&previous, &state.active_video) || prev_turbo != input.turbo_hold || soak)) {
-                    if (have_held) { rfx_video_release_frame(video, &held_vf); have_held = false; }
+                    if (have_held && !(interactive && !soak && state.active_video.reel_id != RFX_BAR_MOTION_REEL && state.active_video.reel_id != RFX_SOUL_REEL)) {
+                        release_or_defer_video(renderer, video, display, &held_vf, &have_held, deferred_vfs, deferred_used);
+                    }
                     double ms = 0;
                     if (!rfx_video_apply_cue(video, &state.active_video, input.turbo_hold, &ms)) {
                         fprintf(stderr, "Video cue failed: reel=%" PRIu32 " pts=%" PRIu64 "\n", state.active_video.reel_id, state.active_video.start_idr_pts);
@@ -895,12 +956,13 @@ int main(int argc, char **argv)
                 (state.scene_mode == RFX_SCENE_PROLOGUE &&
                  state.active_video.end_pts <= state.active_video.start_idr_pts));
             if (prologue_room && have_held) {
-                rfx_video_release_frame(video, &held_vf);
-                have_held = false;
+                release_or_defer_video(renderer, video, display, &held_vf, &have_held, deferred_vfs, deferred_used);
                 have_cue = false;
             }
-            if (!paused && video_ok && !prologue_room && rfx_video_acquire_frame(video, &vf)) {
-                if (have_held) rfx_video_release_frame(video, &held_vf);
+            if (!paused && video_ok && !prologue_room && rfx_video_acquire_frame_ex(video, &vf, !(interactive && have_held && !soak))) {
+                if (have_held) {
+                    release_or_defer_video(renderer, video, display, &held_vf, &have_held, deferred_vfs, deferred_used);
+                }
                 held_vf = vf; have_held = true;
             }
             const double render_tick = seconds();
@@ -948,7 +1010,28 @@ int main(int argc, char **argv)
             rfx_render_set_music_time(renderer, rfx_audio_music_time_sec(audio));
             rfx_render_set_host_options(renderer, host_settings.bloom_enabled != 0, host_settings.show_fps != 0,
                                         fps_ema, frame_ms_ema, video_ok ? rfx_video_backend_name(video) : "NONE");
-            rfx_render_frame(renderer, &state, &hud, &menu, player_hand, subtitle,
+            rfx_render_state_t render_state = state;
+            if (accum_sim && rfx_display_refresh_hz(display) > 65.0f && have_prev_state && !paused &&
+                prev_state.scene_mode == state.scene_mode &&
+                (state.scene_mode == RFX_SCENE_BAR3D || state.scene_mode == RFX_SCENE_RESTROOM3D ||
+                 state.scene_mode == RFX_SCENE_ROOM3D || state.scene_mode == RFX_SCENE_PROLOGUE_WALK)) {
+                float dx = state.cam_pos[0] - prev_state.cam_pos[0];
+                float dy = state.cam_pos[1] - prev_state.cam_pos[1];
+                float dz = state.cam_pos[2] - prev_state.cam_pos[2];
+                if (dx * dx + dy * dy + dz * dz < 4.0f) {
+                    const float pi = 3.14159265358979323846f;
+                    float alpha = (float)fmin(fmax(sim_accum * 60.0, 0.0), 1.0);
+                    float yaw_delta = fmodf(state.cam_yaw_rad - prev_state.cam_yaw_rad, 2.0f * pi);
+                    if (yaw_delta > pi) yaw_delta -= 2.0f * pi;
+                    if (yaw_delta < -pi) yaw_delta += 2.0f * pi;
+                    for (int i = 0; i < 3; ++i)
+                        render_state.cam_pos[i] = prev_state.cam_pos[i] + alpha * (state.cam_pos[i] - prev_state.cam_pos[i]);
+                    render_state.cam_yaw_rad = prev_state.cam_yaw_rad + alpha * yaw_delta;
+                    render_state.cam_pitch_rad = prev_state.cam_pitch_rad + alpha * (state.cam_pitch_rad - prev_state.cam_pitch_rad);
+                    render_state.drunk_shader_pct = prev_state.drunk_shader_pct + alpha * (state.drunk_shader_pct - prev_state.drunk_shader_pct);
+                }
+            }
+            rfx_render_frame(renderer, &render_state, &hud, &menu, player_hand, subtitle,
                              have_held ? &held_vf : NULL, (float)render_time);
             if (video_ok && !rfx_render_supports_dmabuf(renderer)) rfx_video_set_dmabuf_enabled(video, false);
             bool presented = rfx_display_present(display,
@@ -956,6 +1039,7 @@ int main(int argc, char **argv)
                 state.active_video.reel_id != RFX_SOUL_REEL &&
                 !(ending.active && (ending.panel_id != 0 || (ending.flags & 0x1Cu) != 0))
                     ? &held_vf : NULL);
+            if (video_ok) drain_deferred_videos(video, display, deferred_vfs, deferred_used, false);
             if (!presented) { failed = true; break; }
             const bool suppress_audio = paused && !first_win_summary;
             uint8_t bar_dialogue = !suppress_audio && state.scene_mode == RFX_SCENE_BAR3D &&
@@ -982,6 +1066,7 @@ int main(int argc, char **argv)
             ++count;
             pace_frame(vsync, interactive, &next, &abs_next);
         }
+        release_or_defer_video(renderer, video, display, &held_vf, &have_held, deferred_vfs, deferred_used);
         if (soak) {
             double elapsed = seconds() - start;
             long rss = memory_field("/proc/self/status", "VmRSS"), cma_end = memory_field("/proc/meminfo", "CmaFree");
@@ -1012,7 +1097,10 @@ done:
     /* Keep the last decoder buffer alive until GLES and scanout are done with it. */
     if (render_ok) rfx_render_shutdown(renderer);
     if (display_ok) rfx_display_shutdown(display);
-    if (video_ok) rfx_video_shutdown(video);
+    if (video_ok) {
+        drain_deferred_videos(video, display, deferred_vfs, deferred_used, true);
+        rfx_video_shutdown(video);
+    }
     if (audio_ok) rfx_audio_shutdown(audio);
     if (input_ok) rfx_input_shutdown(&g_input_ctx);
     if (ada) openreflux_final();

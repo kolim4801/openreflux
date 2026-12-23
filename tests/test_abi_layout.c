@@ -176,6 +176,11 @@ int main(int argc, char **argv)
     openreflux_init();
     g_armed = 1;
     CHECK(openreflux_ada_init(arena, sizeof arena, RFX_RULESET_CLASSIC_101, 1234, NULL, 0) == RFX_OK);
+    uint32_t rev = 0;
+    size_t allocs_before_revision = g_post_boot_allocs;
+    CHECK(openreflux_ada_save_revision(&rev) == RFX_OK && rev != 0);
+    CHECK(openreflux_ada_save_revision(NULL) == RFX_INVALID_ARGUMENT);
+    CHECK(g_post_boot_allocs == allocs_before_revision);
     if (pak.base_ptr) {
         CHECK(openreflux_ada_mount_pak(&pak) == RFX_OK);
         uint64_t toc_off = le(pak.base_ptr + 16, 8), toc_count = le(pak.base_ptr + 12, 4);

@@ -83,6 +83,21 @@ static inline bool rfx_gl_load(void) { return true; }
 #ifndef GL_UNPACK_ROW_LENGTH
 #define GL_UNPACK_ROW_LENGTH 0x0CF2
 #endif
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
 
 /* Define RFX_GL_IMPL in exactly one translation unit. */
 #define RFX_GL_FUNCTIONS(X) \
@@ -127,6 +142,8 @@ static inline bool rfx_gl_load(void) { return true; }
     X(PFNGLGETSHADERIVPROC, glGetShaderiv) \
     X(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation) \
     X(PFNGLLINKPROGRAMPROC, glLinkProgram) \
+    X(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange) \
+    X(PFNGLUNMAPBUFFERPROC, glUnmapBuffer) \
     X(PFNGLRENDERBUFFERSTORAGEPROC, glRenderbufferStorage) \
     X(PFNGLSHADERSOURCEPROC, glShaderSource) \
     X(PFNGLTEXIMAGE3DPROC, glTexImage3D) \
@@ -167,7 +184,9 @@ bool rfx_gl_load(void)
     _Static_assert(sizeof(proc) == sizeof(rfx_p_##name), "GL function pointer size mismatch"); \
     memcpy(&rfx_p_##name, &proc, sizeof(proc)); \
     if (!proc && strcmp(#name, "glTexStorage2D") != 0 && \
-        strcmp(#name, "glTexStorage3D") != 0) loaded = false; \
+        strcmp(#name, "glTexStorage3D") != 0 && \
+        strcmp(#name, "glMapBufferRange") != 0 && \
+        strcmp(#name, "glUnmapBuffer") != 0) loaded = false; \
 } while (0);
     RFX_GL_FUNCTIONS(RFX_GL_LOAD)
 #undef RFX_GL_LOAD
@@ -217,6 +236,8 @@ bool rfx_gl_load(void)
 #define glGetShaderiv rfx_p_glGetShaderiv
 #define glGetUniformLocation rfx_p_glGetUniformLocation
 #define glLinkProgram rfx_p_glLinkProgram
+#define glMapBufferRange rfx_p_glMapBufferRange
+#define glUnmapBuffer rfx_p_glUnmapBuffer
 #define glRenderbufferStorage rfx_p_glRenderbufferStorage
 #define glShaderSource rfx_p_glShaderSource
 #define glTexImage3D rfx_p_glTexImage3D

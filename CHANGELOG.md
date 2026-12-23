@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.5
+
+- Accumulate mouse and touch look deltas across zero-tick frames above 60 Hz and interpolate 3D camera movement (`cam_pos`, `cam_yaw_rad`, `cam_pitch_rad`, `drunk_shader_pct`) on VSync displays above 65 Hz.
+- Use a 16,384-slot UI instance VBO ring with orphaning and cached framebuffer, viewport, and depth/alpha state to remove steady-state `glGetError()`/`glGetIntegerv()` syncs. Extend the static 3D bar FBO cache to SDL3 desktops and handhelds with matching depth format, and pre-bake title-screen duel backdrops progressively, one pair per frame.
+- Add a three-frame ready video ring with non-blocking interactive cue handoff; hardware decode via VA-API on Linux, D3D11VA on Windows, and VideoToolbox on macOS with automatic software fallback; held-frame VA-API `EGLImageKHR` reuse; planar YUV420P shader conversion without scalar CPU chroma interleave; and double-buffered GL PBO uploads with direct fallback.
+- Use non-blocking KMSDRM atomic page flips (`DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT`) with synchronous fallback, SDL3 hardware-driven `SDL_SetAudioStreamGetCallback` in place of the 5 ms polling thread, and a dedicated sleeping bar-voice zlib decode worker with staging buffer for SDL3 and KMSDRM ALSA. Add a Windows high-resolution waitable timer for non-VSync pacing and Ada `openreflux_ada_save_revision` dirty tracking to eliminate per-tick 2.5 KiB save exports.
+- Fix headless `!c->gl_ready` guards in `release_bar_layout()`, `release_bar_framebuffer()`, `release_bar_geometry()`, and `rfx_render_mount_pak()` to prevent null GL function pointer crashes on Windows and macOS.
+- Add `gnat` to the `windows-x64` Debian trixie CI job so `gprlib` finds `gnatbind`.
+
 ## v0.1.4
 
 - Added native Windows `x64` (`openreflux.exe`, 653 KiB) and macOS `arm64` (`openreflux`, 517 KiB) engines with Desktop OpenGL Core, a pure-C23 ETC2-EAC decoder fallback, and portable Win32/macOS file mapping, clocks, and `poll`/`WSAPoll` PvP networking.

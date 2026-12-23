@@ -95,6 +95,7 @@ package body OpenReflux.FFI is
       Navigation : OpenReflux.Bar3D.Bar_Navigation;
       PvP : OpenReflux.PvP.PvP_State;
       Save : OpenReflux.Save.Save_State;
+      Save_Revision : Unsigned_32 := 1;
       Search : Search_Reference.Reference;
       Search_Catalog : Search_Draw.Catalog;
       Paintings : OpenReflux.Pak.Painting_Catalog;
@@ -222,6 +223,11 @@ package body OpenReflux.FFI is
 
    function Flag (Value : Boolean) return U8 is (Boolean'Pos (Value));
 
+   procedure Bump_Save_Revision (E : in out Engine_State) is
+   begin
+      E.Save_Revision := E.Save_Revision + 1;
+   end Bump_Save_Revision;
+
    procedure Sync (E : in out Engine_State) is
       B renames E.Bar3D;
       S renames E.Save;
@@ -229,7 +235,10 @@ package body OpenReflux.FFI is
    begin
       RNG.Get_Stream_Words (E.RNG, RNG.Stream_Bottles, A.Bottles);
       A.Bag := E.Match.Bag;
-      S.Persistent_Coins := E.Match.Coins;
+      if S.Persistent_Coins /= E.Match.Coins then
+         S.Persistent_Coins := E.Match.Coins;
+         Bump_Save_Revision (E);
+      end if;
       S.Earned_Souls_Bitset := B.Earned_Souls_Mask;
       S.Earned_Cursed_Count := B.Earned_Cursed_Count;
       S.Earned_Lost_Tier := B.Earned_Lost_Tier;
@@ -249,6 +258,7 @@ package body OpenReflux.FFI is
    begin
       Sync (E);
       Save.Capture_Snapshot (E.Save, Slot);
+      Bump_Save_Revision (E);
       E.Last_Snapshot_Slot := U8 (Slot);
    end Capture;
 
@@ -630,6 +640,7 @@ package body OpenReflux.FFI is
       end if;
       Engine_Addr := System.Null_Address;
       for Byte of Raw loop Byte := 0; end loop;
+      E.Save_Revision := 1;
       E.Bar_Stem := 1;
       E.Camera_Speed := 1;
       E.Walking_Speed := 1;
@@ -883,6 +894,7 @@ package body OpenReflux.FFI is
            and then E.Player_Levels (Player_Lvl'First).Alcohol_Max > 0
          then
             E.Save.Persistent_Coins := 100;
+            Bump_Save_Revision (E);
             E.Match.Coins := E.Save.Persistent_Coins;
             E.Fresh_Starter := False;
          end if;
@@ -986,9 +998,19 @@ package body OpenReflux.FFI is
                                    Integer (Candles), Integer (Virtue), Valid);
          if not Valid then return Invalid_Argument; end if;
          Sync (E);
+         Bump_Save_Revision (E);
          return OK;
       end;
    end Set_Mirror_Loadout;
+
+   function Query_Save_Revision (Out_Ptr : System.Address) return Unsigned_8 is
+      Output : Unsigned_32 with Import, Address => Out_Ptr;
+   begin
+      if not Ready then return Not_Ready; end if;
+      if Out_Ptr = System.Null_Address then return Invalid_Argument; end if;
+      Output := Pointers.To_Pointer (Engine_Addr).Save_Revision;
+      return OK;
+   end Query_Save_Revision;
 
    function Export_Save (Buffer : System.Address; Capacity : Size_T) return Unsigned_8 is
       Blob : Save.Save_Blob with Import, Address => Buffer;
@@ -1020,6 +1042,7 @@ package body OpenReflux.FFI is
          if not Valid then return Not_Found; end if;
          Restore (E, Valid);
          if not Valid then return Invalid_Data; end if;
+         Bump_Save_Revision (E);
          E.Last_Snapshot_Slot := Slot;
          return OK;
       end;
@@ -1085,12 +1108,14 @@ package body OpenReflux.FFI is
          if M.Terminal_Card_Played = Card_Pukey_Kiss or M.Pukey_Kiss_Used then
             S.Goddess_Fragment_Ever_Seen := True;
             A.Key_Flags := A.Key_Flags or 8;
+            Bump_Save_Revision (E);
          end if;
          if M.Outcome = Match.Outcome_Player_Overkill_Win then
             S.Overkill_Count := S.Overkill_Count + 1;
             if A.Story_Stage in 3 .. 4 then
                E.Bar3D.Room_Door_Unlocked := True;
                A.Key_Flags := A.Key_Flags or 2;
+               Bump_Save_Revision (E);
             end if;
          end if;
          if Uses_Mirror_Key (E) then
@@ -1103,6 +1128,7 @@ package body OpenReflux.FFI is
                   Capture (E, (if A.Story_Stage = 2 then Save.Lv2_Start else Save.Lv3_Start));
                when 3 =>
                   A.Key_Flags := A.Key_Flags or 3;
+                  Bump_Save_Revision (E);
                   Capture (E, Save.Lv3_Both_Keys_Stool_Choice);
                when others =>
                   A.Round_Index := 3;
@@ -1198,7 +1224,10 @@ package body OpenReflux.FFI is
       then
          A.Story_Stage := A.Story_Stage + 1;
          A.Round_Index := 0;
-         if A.Story_Stage = 3 then A.Key_Flags := A.Key_Flags and not U8'(3); end if;
+         if A.Story_Stage = 3 then
+            A.Key_Flags := A.Key_Flags and not U8'(3);
+            Bump_Save_Revision (E);
+         end if;
          E.Search := (others => <>);
          A.Stored_Search := Search_Reference.Empty_Stored;
          Capture (E, (if A.Story_Stage = 2 then Save.Lv2_Start else Save.Lv3_Start));
@@ -1210,6 +1239,7 @@ package body OpenReflux.FFI is
             return;
          end if;
          A.Key_Flags := A.Key_Flags or 4;
+         Bump_Save_Revision (E);
          A.Story_Stage := 4;
          A.Round_Index := 0;
          Capture (E, Save.Lv4_Start);
@@ -1405,6 +1435,7 @@ package body OpenReflux.FFI is
          E.Prologue_Next := 0;
          E.Save.Snapshot_Occupied_Mask := 0;
          E.Save.Snapshots := [others => (others => <>)];
+         Bump_Save_Revision (E);
          E.Save.Persistent_Coins := State.Coins;
          E.Save.Active.Round_Index := 1;
          E.Save.Win_Count := 1;
@@ -1737,7 +1768,10 @@ package body OpenReflux.FFI is
             when Zone_Room_Door =>
                Enter_Femme_Room (B, Triggered);
                if B.Location = Loc_Room then
-                  if not Triggered and then E.Save.Mode = Reflux_Extended then E.Save.Lust_Tip := True; end if;
+                  if not Triggered and then E.Save.Mode = Reflux_Extended then
+                     E.Save.Lust_Tip := True;
+                     Bump_Save_Revision (E);
+                  end if;
                   Visit (E, Loc_Room);
                end if;
             when Zone_Restroom_Door => Visit (E, Loc_Restroom);
@@ -2560,6 +2594,7 @@ package body OpenReflux.FFI is
             if E.Chosen_Key /= 0 then
                if E.Pause_Cursor = 0 and then Ready_Key (E) = E.Chosen_Key then
                   E.Save.Active.Key_Flags := E.Save.Active.Key_Flags or Key_Flag (E.Chosen_Key);
+                  Bump_Save_Revision (E);
                   E.Bar3D.Earned_Souls_Mask := E.Bar3D.Earned_Souls_Mask or Key_Soul (E.Chosen_Key);
                   Sync (E);
                   E.Match.Config := Configuration (E);
@@ -2598,6 +2633,7 @@ package body OpenReflux.FFI is
                      if Item.Upgrade /= Card_None then
                         E.Save.Soul_Trick_Ranks (Item.Upgrade) :=
                           Card_Tier'Max (Item.Rank, E.Save.Soul_Trick_Ranks (Item.Upgrade));
+                        Bump_Save_Revision (E);
                      end if;
                   else
                      Search_Reference.Queue_Boost (A.Stored_Search, Item.Drink);

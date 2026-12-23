@@ -11,6 +11,8 @@ uniform samplerExternalOES u_video;
 #elif defined(USE_NV12_VIDEO)
 uniform sampler2D u_video;
 uniform sampler2D u_video_uv;
+uniform sampler2D u_video_v;
+uniform bool u_video_planar;
 #else
 uniform sampler2D u_video;
 #endif
@@ -74,7 +76,7 @@ void main() {
     vec2 sample_uv = foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw;
 #if defined(USE_NV12_VIDEO) && !defined(USE_EXTERNAL_OES)
     float y_val = (texture(u_video, sample_uv).r * 255.0 - 16.0) * (298.0 / 256.0);
-    vec2 uv_val = texture(u_video_uv, sample_uv).rg * 255.0 - 128.0;
+    vec2 uv_val = u_video_planar ? vec2(texture(u_video_uv, sample_uv).r, texture(u_video_v, sample_uv).r) * 255.0 - 128.0 : texture(u_video_uv, sample_uv).rg * 255.0 - 128.0;
     vec4 texel = vec4(
         clamp((y_val + (459.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
         clamp((y_val - (55.0 / 256.0) * uv_val.x - (136.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
