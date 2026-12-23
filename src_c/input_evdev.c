@@ -139,6 +139,9 @@ static void key_event(rfx_input_ctx_t *ctx, rfx_input_frame_t *frame, unsigned c
     case KEY_F1: frame->buttons_pressed |= RFX_BTN_FLOWCHART; break;
     case KEY_M: frame->buttons_pressed |= RFX_BTN_MIRROR; break;
     case KEY_F2: case BTN_SELECT: frame->buttons_pressed |= RFX_BTN_ODDS_HUD; break;
+    case KEY_F11: ctx->pending_hotkeys |= RFX_HOTKEY_FULLSCREEN; break;
+    case KEY_F3: ctx->pending_hotkeys |= RFX_HOTKEY_FPS; break;
+    case KEY_F9: ctx->pending_hotkeys |= RFX_HOTKEY_MUTE; break;
     case KEY_R: case KEY_V: frame->buttons_pressed |= RFX_BTN_VIEW_HAND; break;
     case KEY_LEFT: case BTN_DPAD_LEFT: cursor(ctx, -1); break;
     case KEY_RIGHT: case BTN_DPAD_RIGHT: cursor(ctx, 1); break;
@@ -167,6 +170,9 @@ static unsigned wayland_key(SDL_Keycode key)
     case SDLK_e: return KEY_E;
     case SDLK_f: return KEY_F;
     case SDLK_F1: return KEY_F1;
+    case SDLK_F11: return KEY_F11;
+    case SDLK_F3: return KEY_F3;
+    case SDLK_F9: return KEY_F9;
     case SDLK_m: return KEY_M;
     case SDLK_o: return KEY_O;
     case SDLK_r: return KEY_R;
@@ -331,13 +337,20 @@ void rfx_input_poll(rfx_input_ctx_t *ctx, rfx_input_frame_t *out_frame,
             }
             if (!down || e.key.repeat) continue;
             switch (key) {
-            case SDLK_RETURN: case SDLK_SPACE: out_frame->buttons_pressed |= RFX_BTN_CONFIRM; break;
+            case SDLK_RETURN: case SDLK_KP_ENTER:
+                if (e.key.mod & SDL_KMOD_ALT) ctx->pending_hotkeys |= RFX_HOTKEY_FULLSCREEN;
+                else out_frame->buttons_pressed |= RFX_BTN_CONFIRM;
+                break;
+            case SDLK_SPACE: out_frame->buttons_pressed |= RFX_BTN_CONFIRM; break;
             case SDLK_ESCAPE: case SDLK_TAB: case SDLK_O: out_frame->buttons_pressed |= RFX_BTN_CANCEL; break;
             case SDLK_C: out_frame->buttons_pressed |= RFX_BTN_CHANGE; break;
             case SDLK_E: case SDLK_F: out_frame->buttons_pressed |= RFX_BTN_INTERACT; break;
             case SDLK_F1: out_frame->buttons_pressed |= RFX_BTN_FLOWCHART; break;
             case SDLK_M: out_frame->buttons_pressed |= RFX_BTN_MIRROR; break;
             case SDLK_F2: out_frame->buttons_pressed |= RFX_BTN_ODDS_HUD; break;
+            case SDLK_F11: ctx->pending_hotkeys |= RFX_HOTKEY_FULLSCREEN; break;
+            case SDLK_F3: ctx->pending_hotkeys |= RFX_HOTKEY_FPS; break;
+            case SDLK_F9: ctx->pending_hotkeys |= RFX_HOTKEY_MUTE; break;
             case SDLK_R: case SDLK_V: out_frame->buttons_pressed |= RFX_BTN_VIEW_HAND; break;
             case SDLK_LEFT: cursor(ctx, -1); break; case SDLK_RIGHT: cursor(ctx, 1); break;
             default: if (key >= SDLK_1 && key <= SDLK_9) out_frame->buttons_pressed |= RFX_BTN_CARD(key - SDLK_1); else if (key == SDLK_0) out_frame->buttons_pressed |= RFX_BTN_CARD(9); break;
@@ -421,6 +434,28 @@ void rfx_input_poll(rfx_input_ctx_t *ctx, rfx_input_frame_t *out_frame,
         if (ctx->turbo_device[i]) out_frame->turbo_hold = 1;
     }
     out_frame->cursor_slot = ctx->cursor_slot;
+}
+
+uint32_t rfx_input_take_hotkeys(rfx_input_ctx_t *ctx)
+{
+    if (!ctx) return 0;
+    uint32_t h = ctx->pending_hotkeys;
+    ctx->pending_hotkeys = 0;
+    return h;
+}
+
+void rfx_input_rumble(rfx_input_ctx_t *ctx, uint16_t low_freq, uint16_t high_freq, uint32_t duration_ms)
+{
+#if defined(RFX_BACKEND_SDL3)
+    if (!ctx || ctx->headless) return;
+    for (unsigned i = 0; i < RFX_INPUT_DEVICES; ++i) {
+        SDL_Gamepad *pad = ctx->gamepads[i];
+        if (pad && SDL_GamepadConnected(pad))
+            (void)SDL_RumbleGamepad(pad, low_freq, high_freq, duration_ms);
+    }
+#else
+    (void)ctx; (void)low_freq; (void)high_freq; (void)duration_ms;
+#endif
 }
 
 void rfx_input_shutdown(rfx_input_ctx_t *ctx)

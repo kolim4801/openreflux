@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.4
+
+- Added native Windows `x64` (`openreflux.exe`, 653 KiB) and macOS `arm64` (`openreflux`, 517 KiB) engines with Desktop OpenGL Core, a pure-C23 ETC2-EAC decoder fallback, and portable Win32/macOS file mapping, clocks, and `poll`/`WSAPoll` PvP networking.
+- Added GPU NV12 fragment shader conversion with zero duplicate frame uploads and removed the 8.29 MiB static `sw_rgba` buffer. Added an async single-owner video decode worker with slice multithreading and delayed frame-2 prefetch, progressive duel backdrop caching, cached EGLImages/DRM FBs/uniforms, fast non-modeset KMS flips, a dedicated audio thread, a coalescing background save writer, and adaptive VSync fixed-timestep pacing.
+- Added Linux `x86_64` hardware video decode through FFmpeg VA-API and zero-copy linear NV12 DMA-BUF mapping, with automatic transfer/software fallback.
+- Added SDL3 Audio on Linux `x86_64`, Windows, and macOS, with zero desktop ALSA dependency; ARM64 KMSDRM retains blocking ALSA.
+- Added an Audio & Video settings submenu with Master, Music, SFX, and Voice volume sliders, Fullscreen, Bloom, Gamepad Rumble, and FPS HUD, persisted in portable `settings.cfg`. Hotkeys: `F11`/`Alt+Enter` fullscreen, `F3` FPS HUD, and `F9` mute.
+- Added gamepad haptic rumble cues for clinks, drinking, trick cards/cut-ins, rule changes, wins, and heavy intoxication hits.
+- Added resolution-scaled duel backdrop baking and a bloom toggle for ARM64 handhelds/SBCs such as Khadas VIM1S, plus architectural contact occlusion (`codex/architecture-shadows-candidate`).
+- Added one-click `--auto-steam` discovery to RefluxPack and the Linux installer using `libraryfolders.vdf` and `appmanifest_4150720.acf`.
+- Added GitHub Actions CI for Linux `x86_64`, Linux `aarch64` (including a zero FFmpeg check), RefluxPack, Windows `x64`, and macOS `arm64`.
+
 ## v0.1.3
 
 - Restored true 1:1 original visual parity across the duel and drinking loop, including full-brightness neon-pink backlit gothic arched bar windows with baked bloom across all three duel camera views and `LINEUP`, `PREP_CARDS`, `GLASS_PICK`, `TOAST`, `DRINK`, `REACTION`, and `RULE_CHANGE`.

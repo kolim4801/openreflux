@@ -5,7 +5,7 @@ namespace RefluxPack;
 internal enum AssetKind : uint
 {
     VideoReel = 1, Etc2Texture, Mesh3D, AudioPcm, LocTable, RulesetToml, DialogueCues, SubtitleCoverage, DrunkProfiles, HandTiming, BarDialogueRoutes, BarDialogueText, BarDialogueVoice, BarMotion, BarLayout, BarNavigation, BarStanding, ReactionFraming, ResultAnimation, Prologue, PrologueText, BarSceneLight, PrologueWalk, BarFog, PrologueSpotlight, ProloguePresentation, TrickCatalog, TrickText, PlayerProgression, VictoryAnimation, FirstVictory, FirstVictoryText, DuelView, TrayArt, BarRabbits, BarShadows, BarFlames, BarEntryProps, BarEntrySurface, BarLayoutSurface, BarSearchPassage, BarGalleryLight, BarSoulHints, SoulAcquisition, BarSearchDraw, PaintingScenes, PaintingText, BarKeys, KeyPrayers, KeyDialogue, UiFont = 51, UiChrome = 52, EndingThumbs = 53, EndingPanels = 54, EndingScripts = 55, EndingText = 56, EndingVoices = 57, EndingSfx = 58, UiStrings = 59, SoulGhosts = 60, CreditsData = 61, DuelVfx = 62, FamCutIns = 63
-    , BattleBanterTable = 64, BattleBanterText = 65, BattleBanterVoices = 66
+    , BattleBanterTable = 64, BattleBanterText = 65, BattleBanterVoices = 66, FamAnimChooser = 67
 }
 
 [Flags]

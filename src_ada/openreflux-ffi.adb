@@ -41,7 +41,7 @@ package body OpenReflux.FFI is
    type Menu_Page is (Menu_Closed, Menu_Pause, Menu_Settings, Menu_Return_To_Title, Menu_Quit,
                        Menu_Restore_Error, Menu_Tricks, Menu_Trick_Detail, Menu_Progress, Menu_Search_Offer,
                        Menu_Difficulty, Menu_Tips, Menu_Credits, Menu_Language,
-                       Menu_Bad_End_Choice, Menu_Rule_Suggest, Menu_Prologue_Skip);
+                       Menu_Bad_End_Choice, Menu_Rule_Suggest, Menu_Prologue_Skip, Menu_Audio_Video);
    -- Match enum rfx_pointer_action. A pointer command is used once on the next tick.
    Pointer_Focus : constant U8 := 0;
    Pointer_Activate : constant U8 := 1;
@@ -144,6 +144,7 @@ package body OpenReflux.FFI is
       Active_Reel_Id : U8 := 0;
       Prev_Match_Clip : U32 := 0;
       Prev_Femme_Drink : U32 := 0;
+      Femme_Reaction_Reel : U8 := 0;
       Femme_Reaction_Clip : U32 := 0;
       Femme_Result_Clip : U32 := 0;
       Femme_Result_Sound_Pending : Boolean := False;
@@ -173,6 +174,11 @@ package body OpenReflux.FFI is
       Camera_Speed, Walking_Speed : Speed_Setting := 1;
       Invert_Camera_Y : Boolean := False;
       Render_Resolution : Resolution_Setting := 0;
+      Master_Volume, Bgm_Volume, Sfx_Volume, Voice_Volume : U8 := 100;
+      Fullscreen_Enabled : Boolean := False;
+      Bloom_Enabled : Boolean := True;
+      Rumble_Enabled : Boolean := True;
+      Show_Fps : Boolean := False;
       Pending_Pointer : U8 := Pointer_Focus;
       Has_Player_Drink, Has_Player_Toast, Has_Round_Results : Boolean := False;
       Player_Hand_Left : U32 := 0;
@@ -197,6 +203,7 @@ package body OpenReflux.FFI is
       Prev_Dir_X, Prev_Dir_Y : Integer range -1 .. 1 := 0;
       One_Shot_Reel : U8 := 0;
       One_Shot_Clip : U32 := 0;
+      Overkill_Pending_Ms : U32 := 0;
       JSON : Bytes (0 .. 4095);
    end record;
 
@@ -248,6 +255,7 @@ package body OpenReflux.FFI is
    procedure Visit (E : in out Engine_State; Place : Location_Kind) is
    begin
       E.Video_Timer_Ms := 0;
+      E.Overkill_Pending_Ms := 0;
       E.Femme_Reaction_Left := 0;
       E.Femme_Result_Clip := 0;
       E.Femme_Result_Sound_Pending := False;
@@ -579,6 +587,7 @@ package body OpenReflux.FFI is
       E.Scene := Scene_Tabletop;
       E.Prev_Match_Clip := 0;
       E.Prev_Femme_Drink := 0;
+      E.Overkill_Pending_Ms := 0;
       E.Femme_Reaction_Left := 0;
       E.Femme_Result_Clip := 0;
       E.Femme_Result_Sound_Pending := False;
@@ -624,6 +633,12 @@ package body OpenReflux.FFI is
       E.Bar_Stem := 1;
       E.Camera_Speed := 1;
       E.Walking_Speed := 1;
+      E.Master_Volume := 100;
+      E.Bgm_Volume := 100;
+      E.Sfx_Volume := 100;
+      E.Voice_Volume := 100;
+      E.Bloom_Enabled := True;
+      E.Rumble_Enabled := True;
       E.Fresh_Starter := Save_Bytes = System.Null_Address;
       E.Reference_Eligible := E.Fresh_Starter and then Ruleset_Mode = 1;
       E.Prologue_Next := (if E.Fresh_Starter then 1 else 0);
@@ -1233,6 +1248,127 @@ package body OpenReflux.FFI is
       E.Video_Timer_Ms := 1800;
    end One_Shot;
 
+   function Is_Cheers_Clip (Clip : U32) return Boolean is
+     (Clip in 6 | 13 | 514 | 515);
+
+   function Match_Stage (M : Match.Match_State) return Positive is
+     (Natural'Max (1, Natural'Min (5, M.Config.Story_Stage)));
+
+   function Is_Tenth_Round (M : Match.Match_State) return Boolean is
+     ((M.Config.Round_Index + 1) mod 10 = 0);
+
+   procedure One_Shot_Exact (E : in out Engine_State; Reel : U8; Clip : U32) is
+      Found : Boolean;
+      Cue : Pak.Video_Cue;
+   begin
+      One_Shot (E, Reel, Clip);
+      Pak.Lookup_Cue (E.Pak, U32 (Reel), Clip, Found, Cue);
+      if Found and then Cue.End_PTS > Cue.Start_PTS then
+         E.Video_Timer_Ms := U32 (U64'Max (300, U64'Min (U64 (U32'Last),
+                                         (Cue.End_PTS - Cue.Start_PTS) / 1_000)));
+      end if;
+   end One_Shot_Exact;
+
+   function Cue_Exists (E : Engine_State; Ref : Pak.Fam_Clip_Ref; Need_Loop : Boolean := False)
+                        return Boolean is
+      Found : Boolean;
+      Cue : Pak.Video_Cue;
+   begin
+      if Ref.Clip = 0 then return False; end if;
+      Pak.Lookup_Cue (E.Pak, U32 (Ref.Reel), Ref.Clip, Found, Cue);
+      return Found and then (not Need_Loop or else (Cue.Flags and 1) /= 0);
+   end Cue_Exists;
+
+   function Final_Drink_Ref (E : Engine_State) return Pak.Fam_Clip_Ref is
+      Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
+   begin
+      if Cue_Exists (E, Specials.Final_Drink) then return Specials.Final_Drink; end if;
+      return (0, 260);
+   end Final_Drink_Ref;
+
+   function Resolve_Fam_Fallback
+     (E : Engine_State; Kind : Pak.Fam_Anim_Kind; M : Match.Match_State; Intox : Natural)
+      return Pak.Fam_Clip_Ref
+   is
+      use type Pak.Fam_Anim_Kind;
+      Stage : constant Positive range 1 .. 5 := Match_Stage (M);
+      Tenth : constant Boolean := Is_Tenth_Round (M);
+      Ref : Pak.Fam_Clip_Ref;
+      Id : U32;
+   begin
+      if M.Femme_Defeat_Sealed and then Kind = Pak.Fam_Cheers then
+         declare
+            Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
+         begin
+            if Cue_Exists (E, Specials.Final_Cheers) then
+               return Specials.Final_Cheers;
+            end if;
+         end;
+         if Cue_Exists (E, (7, 515)) then return (7, 515); end if;
+         if Cue_Exists (E, (7, 514)) then return (7, 514); end if;
+         if Cue_Exists (E, (0, 13)) then return (0, 13); end if;
+         return (0, 6);
+      elsif M.Femme_Defeat_Sealed and then
+        Kind in Pak.Fam_Drink_Weak | Pak.Fam_Drink_Strong
+      then
+         return Final_Drink_Ref (E);
+      end if;
+
+      Ref := Pak.Select_Fam_Clip (E.Pak, Kind, U32 (Stage), U32 (Intox), Tenth);
+      if Ref.Clip /= 0 and then
+        Cue_Exists (E, Ref, Need_Loop => Kind = Pak.Fam_Suggest and then Ref.Clip = 519)
+      then
+         return Ref;
+      end if;
+
+      case Kind is
+         when Pak.Fam_Idle =>
+            Id :=
+              (case Stage is
+                  when 1 => (if Intox < 9 then 1 else 15),
+                  when 2 => (if Intox < 9 then 1 elsif Intox <= 26 then 15 else 16),
+                  when 3 => (if Intox < 14 then 1 elsif Intox <= 26 then 15
+                             elsif Intox <= 40 then 16 else 2),
+                  when 4 => (if Intox < 36 then 14 else 3),
+                  when 5 => (if Tenth then (if Intox < 36 then 14 else 3)
+                             elsif Intox < 19 then 1 elsif Intox <= 35 then 15
+                             elsif Intox <= 54 then 16 else 2));
+            if Id in 14 .. 16 and then not Cue_Exists (E, (0, Id), Need_Loop => True) then
+               declare
+                  Cap : constant Positive := Integer'Max (1, M.Femme_Max);
+               begin
+                  Id := (if Intox * 3 < Cap then 1 elsif Intox * 3 < 2 * Cap then 2 else 3);
+               end;
+            end if;
+            return (0, Id);
+
+         when Pak.Fam_Cheers =>
+            Id := Match.Femme_Cheers_Cue (M);
+            if Id = 514 and then Cue_Exists (E, (7, 514)) then return (7, 514); end if;
+            if Id /= 6 and then Cue_Exists (E, (0, 13)) then return (0, 13); end if;
+            return (0, 6);
+
+         when Pak.Fam_Suggest | Pak.Fam_Suggest_Yes =>
+            Id :=
+              (case Stage is
+                  when 1 => 516,
+                  when 2 => (if Intox <= 26 then 516 else 517),
+                  when 3 => (if Intox <= 26 then 516 elsif Intox <= 40 then 517 else 518),
+                  when 4 => 519,
+                  when 5 => (if Tenth then 519 elsif Intox <= 35 then 516
+                             elsif Intox <= 54 then 517 else 518));
+            if Kind = Pak.Fam_Suggest_Yes then Id := Id + 4; end if;
+            Ref := (7, Id);
+            if Cue_Exists (E, Ref, Need_Loop => Id = 519) then return Ref; end if;
+            return (0, (if Kind = Pak.Fam_Suggest_Yes then 9 else 0));
+
+         when Pak.Fam_Drink_Weak | Pak.Fam_Drink_Strong =>
+            return (0, Match.Femme_Drink_Cue
+              (Stage, M.Config.Round_Index, Intox,
+               Strong => Kind = Pak.Fam_Drink_Strong, Defeat_Sealed => False));
+      end case;
+   end Resolve_Fam_Fallback;
+
    function Is_Reference_Search (E : Engine_State) return Boolean is
      (E.Search.Enabled and then E.Scene = Scene_Bar3D and then E.Navigation.Cells /= System.Null_Address
       and then not E.Save.Active.Search_After_Loss);
@@ -1670,6 +1806,11 @@ package body OpenReflux.FFI is
    end Step_Painting;
 
    procedure Start_Femme_Reaction (E : in out Engine_State; Turbo : Boolean) is
+      Stage : constant Positive := Match_Stage (E.Match);
+      Tenth : constant Boolean := Is_Tenth_Round (E.Match);
+      Voice_Stage : constant U32 := U32 (if Stage = 5 then (if Tenth then 4 else 3) else Stage);
+      Ref : Pak.Fam_Clip_Ref;
+      Target_Clip : U32;
       Found : Boolean;
       Cue : Pak.Video_Cue;
    begin
@@ -1678,28 +1819,48 @@ package body OpenReflux.FFI is
       E.Femme_Result_Clip := 0;
       E.Femme_Result_Sound_Pending := False;
       if not E.Pak_Mounted then return; end if;
-      Pak.Lookup_Cue (E.Pak, 0, E.Match.Femme_Drink_Clip, Found, Cue);
+      Ref := (if E.Match.Femme_Defeat_Sealed then Final_Drink_Ref (E)
+              else Resolve_Fam_Fallback
+                (E, (if E.Match.Femme_Drink_Strong then Pak.Fam_Drink_Strong else Pak.Fam_Drink_Weak),
+                 E.Match, E.Match.Femme_Pre_Drink_Intox));
+      Target_Clip := Ref.Clip;
+      Pak.Lookup_Cue (E.Pak, U32 (Ref.Reel), Target_Clip, Found, Cue);
+      if not Found then
+         Target_Clip := E.Match.Femme_Drink_Clip;
+         Pak.Lookup_Cue (E.Pak, 0, Target_Clip, Found, Cue);
+      end if;
       if not Found then Pak.Lookup_Cue (E.Pak, 0, 7, Found, Cue); end if;
       if Found then
+         E.Femme_Reaction_Reel := U8 (Cue.Reel_Id);
          E.Femme_Reaction_Clip := Cue.Clip_Id;
          E.Femme_Reaction_Length := (Cue.End_PTS - Cue.Start_PTS) / 16_667 + 1;
          E.Femme_Reaction_Outcome := (Cue.Outcome_PTS - Cue.Start_PTS) / 16_667;
          E.Femme_Reaction_Turbo := Turbo;
          E.Femme_Reaction_Left := E.Femme_Reaction_Length -
            (if Turbo then E.Femme_Reaction_Outcome else 0);
-         if Cue.Clip_Id = E.Match.Femme_Drink_Clip and then
+         if Cue.Clip_Id = Target_Clip and then
            (E.Match.Femme_Drink_ABV <= 1 or else E.Match.Femme_Drink_ABV >= 5)
          then
             E.Femme_Reaction_Voice := Pak.Find_Reaction_Voice
-              (E.Pak, Cue.Clip_Id, U32 (E.Match.Config.Story_Stage),
-            E.Femme_Reaction_Length, E.Tick_Counter);
+              (E.Pak, Cue.Clip_Id, Voice_Stage, E.Femme_Reaction_Length, E.Tick_Counter);
          end if;
          if E.Match.Outcome = Match.Outcome_Ongoing then
             E.Femme_Result_Clip := Pak.Result_Clip
-              (E.Pak, U32 (E.Match.Config.Story_Stage), U32 (E.Match.Femme_Intox),
+              (E.Pak, U32 (Stage), U32 (E.Match.Femme_Intox),
                Strong => Integer'Max (E.Match.Round_Player_ABV, E.Match.Round_Femme_ABV) >=
                          E.Hand_Timing.Strong_Min,
-               Tenth_Round => (E.Match.Config.Round_Index + 1) mod 10 = 0);
+               Tenth_Round => Tenth);
+            if E.Match.Femme_Defeat_Sealed then
+               declare
+                  Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
+               begin
+                  if Specials.Final_Result.Reel = 0 and then Specials.Final_Result.Clip in 261 .. 324
+                    and then Cue_Exists (E, Specials.Final_Result, Need_Loop => True)
+                  then
+                     E.Femme_Result_Clip := Specials.Final_Result.Clip;
+                  end if;
+               end;
+            end if;
             E.Femme_Result_Sound_Pending := E.Femme_Result_Clip /= 0;
          end if;
          E.Video_Timer_Ms := 0;
@@ -1714,7 +1875,7 @@ package body OpenReflux.FFI is
       if E.Pause_Page /= Menu_Closed then return; end if;
       -- A seek changes the timeline only when the host re-applies the cue.
       if not Resuming and then (Turbo /= E.Femme_Reaction_Turbo or else
-        E.Active_Clip_Id /= E.Femme_Reaction_Clip)
+        E.Active_Reel_Id /= E.Femme_Reaction_Reel or else E.Active_Clip_Id /= E.Femme_Reaction_Clip)
       then
          E.Femme_Reaction_Left := E.Femme_Reaction_Length -
            (if Turbo then E.Femme_Reaction_Outcome else 0);
@@ -1757,34 +1918,30 @@ package body OpenReflux.FFI is
       Bar_Clip : constant U32 := (if E.Scene = Scene_Bar3D and then E.Bar_Dialogue_Open
                                   then Pak.Bar_Motion_Clip (E.Pak, E.Bar_Dialogue_Line) else 0);
       Awaiting_Toast : constant Boolean := E.Hand_Timing.FPS /= 0
-        and then M.Active_Clip_Id = 6 and then Player_Holding_Glass (E);
+        and then Is_Cheers_Clip (M.Active_Clip_Id) and then Player_Holding_Glass (E);
+      Win_Ref : Pak.Fam_Clip_Ref;
 
-      function Femme_Idle return U32 is
-         Stage : constant Natural range 1 .. 5 :=
-           Natural'Max (1, Natural'Min (5, E.Save.Active.Story_Stage));
-         Intox : constant Natural := M.Femme_Intox;
-         Id : constant U32 :=
-           (case Stage is
-               when 1 => (if Intox < 9 then 1 else 15),
-               when 2 => (if Intox < 9 then 1 elsif Intox <= 26 then 15 else 16),
-               when 3 => (if Intox < 14 then 1 elsif Intox <= 26 then 15
-                          elsif Intox <= 40 then 16 else 2),
-               when 4 => (if Intox < 36 then 14 else 3),
-               when 5 => (if M.Config.Round_Index mod 10 = 0 then (if Intox < 36 then 14 else 3)
-                          elsif Intox < 19 then 1 elsif Intox <= 35 then 15
-                          elsif Intox <= 49 then 16 else 2));
-         Found : Boolean;
-         Cue : Pak.Video_Cue;
-         Cap : constant Positive := Integer'Max (1, M.Femme_Max);
+      procedure Femme_Idle is
+         Ref : constant Pak.Fam_Clip_Ref := Resolve_Fam_Fallback (E, Pak.Fam_Idle, M, M.Femme_Intox);
       begin
-         if Id in 14 .. 16 then
-            Pak.Lookup_Cue (E.Pak, 0, Id, Found, Cue);
-            if not Found or else (Cue.Flags and 1) = 0 then
-               return (if Intox * 3 < Cap then 1 elsif Intox * 3 < 2 * Cap then 2 else 3);
-            end if;
-         end if;
-         return Id;
+         Reel := Ref.Reel;
+         Clip := (if Ref.Clip /= 0 then Ref.Clip else 1);
       end Femme_Idle;
+
+      function Player_Defeat_Clip return Pak.Fam_Clip_Ref is
+         Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
+         Win_A : Pak.Fam_Clip_Ref;
+      begin
+         if Cue_Exists (E, Specials.Win_A) then
+            Win_A := Specials.Win_A;
+         elsif Cue_Exists (E, (7, 524)) then
+            Win_A := (7, 524);
+         end if;
+         if E.Bar3D.Active_Candles <= 1 and then Win_A.Clip /= 0 then return Win_A; end if;
+         if Cue_Exists (E, Specials.Win_B, Need_Loop => True) then return Specials.Win_B; end if;
+         if Cue_Exists (E, (7, 512), Need_Loop => True) then return (7, 512); end if;
+         return Win_A;
+      end Player_Defeat_Clip;
    begin
       if E.Soul_Playback = Soul_Key_Reveal then
          Reel := U8 (Pak.Soul_Reel);
@@ -1825,6 +1982,9 @@ package body OpenReflux.FFI is
          end if;
       elsif E.Scene = Scene_Tabletop then
          if M.Femme_Drink_Serial /= E.Prev_Femme_Drink then Start_Femme_Reaction (E, Turbo); end if;
+         if M.Outcome = Match.Outcome_Player_Loss and then E.PvP.Connected_Mask = 0 then
+            Win_Ref := Player_Defeat_Clip;
+         end if;
          if M.Active_Clip_Id = 5 or else M.Outcome /= Match.Outcome_Ongoing then
             E.Femme_Result_Clip := 0;
             E.Femme_Result_Sound_Pending := False;
@@ -1865,32 +2025,80 @@ package body OpenReflux.FFI is
                      One_Shot (E, 0, M.Active_Clip_Id);
                   end if;
                end;
+            elsif Is_Cheers_Clip (M.Active_Clip_Id) then
+               declare
+                  Ch : constant Pak.Fam_Clip_Ref :=
+                    Resolve_Fam_Fallback (E, Pak.Fam_Cheers, M, M.Femme_Intox);
+               begin
+                  if Ch.Clip = 515 then
+                     One_Shot_Exact (E, Ch.Reel, Ch.Clip);
+                  else
+                     One_Shot (E, Ch.Reel, Ch.Clip);
+                  end if;
+               end;
+            elsif M.Active_Clip_Id = 9 then
+               declare
+                  Yes : constant Pak.Fam_Clip_Ref :=
+                    Resolve_Fam_Fallback (E, Pak.Fam_Suggest_Yes, M, M.Femme_Intox);
+               begin
+                  One_Shot_Exact (E, Yes.Reel, Yes.Clip);
+               end;
+            elsif M.Active_Clip_Id = 10 and then M.Outcome /= Match.Outcome_Ongoing then
+               if E.Victory.Cues.Reaction.Clip_Id = 0 and then Win_Ref.Clip = 0
+                 and then E.Overkill_Pending_Ms = 0
+                 and then not (M.Outcome = Match.Outcome_Player_Overkill_Win
+                               and then U32 (E.One_Shot_Reel) = Pak.Extras_Reel
+                               and then E.Video_Timer_Ms > 0)
+               then
+                  One_Shot (E, 0, 10);
+               end if;
             elsif M.Active_Clip_Id /= 0 then
                One_Shot (E, 0, M.Active_Clip_Id);
             end if;
          end if;
          Reel := 0;
          if E.Pause_Page = Menu_Rule_Suggest then
-            Clip := Femme_Idle;
+            declare
+               Sug : constant Pak.Fam_Clip_Ref :=
+                 Resolve_Fam_Fallback (E, Pak.Fam_Suggest, M, M.Femme_Intox);
+            begin
+               if Sug.Clip /= 0 then
+                  Reel := Sug.Reel;
+                  Clip := Sug.Clip;
+               else
+                  Femme_Idle;
+               end if;
+            end;
          elsif E.PvP.Active_Bluff_Emote /= Bluff_None then
             Clip := 10 + U32 (Bluff_Emote'Pos (E.PvP.Active_Bluff_Emote));
          elsif E.Femme_Reaction_Left > 0 then
+            Reel := E.Femme_Reaction_Reel;
             Clip := E.Femme_Reaction_Clip;
             Step_Femme_Reaction (E, Turbo, Resuming);
          elsif E.First_Win_Active and then E.First_Win_Row /= 0 then
             Reel := U8 (Pak.Victory_Reel);
             Clip := E.First_Win_Page.Clip;
-         elsif E.Victory.Cues.Reaction.Clip_Id /= 0 and then E.Player_Hand_Left = 0 then
+         elsif E.Victory.Cues.Reaction.Clip_Id /= 0 and then E.Player_Hand_Left = 0
+           and then E.Femme_Reaction_Left = 0
+         then
             Reel := U8 (Pak.Victory_Reel);
-            if E.Victory.Started then
-               Clip := E.Victory.Cues.Reaction.Clip_Id;
-               if E.Pause_Page = Menu_Closed and then E.Victory.Ticks_Left > 0 then
-                  E.Victory.Ticks_Left := E.Victory.Ticks_Left - 1;
-               end if;
-            else
-               Clip := E.Victory.Cues.Standby.Clip_Id;
+            if not E.Victory.Started then
+               E.Victory.Started := True;
+               E.Victory.Ticks_Left :=
+                 (E.Victory.Cues.Reaction.End_PTS - E.Victory.Cues.Reaction.Start_PTS) / 16_667 + 1;
             end if;
-         elsif E.Video_Timer_Ms > 0 and E.One_Shot_Clip /= 0 then
+            Clip := E.Victory.Cues.Reaction.Clip_Id;
+            if E.Pause_Page = Menu_Closed and then E.Victory.Ticks_Left > 0 then
+               E.Victory.Ticks_Left := E.Victory.Ticks_Left - 1;
+            end if;
+         elsif Win_Ref.Clip /= 0 and then E.Player_Hand_Left = 0 and then E.Femme_Reaction_Left = 0 then
+            Reel := Win_Ref.Reel;
+            Clip := Win_Ref.Clip;
+         elsif E.Overkill_Pending_Ms > 0 or else (E.Video_Timer_Ms > 0 and then E.One_Shot_Clip /= 0) then
+            if E.Overkill_Pending_Ms > 0 then
+               E.Video_Timer_Ms := E.Overkill_Pending_Ms;
+               E.Overkill_Pending_Ms := 0;
+            end if;
             Reel := E.One_Shot_Reel;
             Clip := E.One_Shot_Clip;
          elsif M.Phase = Phase_Lineup_And_Change and then E.Femme_Result_Clip /= 0 then
@@ -1900,7 +2108,7 @@ package body OpenReflux.FFI is
                E.Femme_Result_Sound_Pending := False;
             end if;
          else
-            Clip := Femme_Idle;
+            Femme_Idle;
          end if;
          E.Audio_Stem_Id := (if E.First_Win_Active and then E.First_Win_Row /= 0 and then E.First_Win.Music
            then (if E.First_Win_Row = 1 and then E.First_Win_Delay > 0 then 0 else First_Win_Stem)
@@ -1951,7 +2159,8 @@ package body OpenReflux.FFI is
 
    function Menu_Rows (E : Engine_State; Page : Menu_Page) return Positive is
      (case Page is when Menu_Pause => (if E.Has_Ui_Extras then 6 else 5),
-                   when Menu_Settings => (if E.Has_Ui_Extras then 7 else 5),
+                   when Menu_Settings => (if E.Has_Ui_Extras then 8 else 6),
+                   when Menu_Audio_Video => 9,
                    when Menu_Difficulty => 4, when Menu_Tips => 17,
                    when Menu_Credits => 1, when Menu_Language => 16, when Menu_Tricks => 10,
                    when Menu_Restore_Error | Menu_Progress | Menu_Trick_Detail | Menu_Closed => 1,
@@ -1970,7 +2179,8 @@ package body OpenReflux.FFI is
          E renames Pointers.To_Pointer (Engine_Addr).all;
       begin
          if Action in Pointer_Left | Pointer_Right and then
-           (E.Pause_Page /= Menu_Settings or else Row > (if E.Has_Ui_Extras then 5 else 3))
+           not ((E.Pause_Page = Menu_Settings and then Row <= (if E.Has_Ui_Extras then 5 else 3))
+                or else (E.Pause_Page = Menu_Audio_Video and then Row <= 7))
          then
             return Invalid_Argument;
          end if;
@@ -2049,10 +2259,15 @@ package body OpenReflux.FFI is
                          Dir_X, Dir_Y : Integer; Pointer : U8) is
       Page : constant Menu_Page := E.Pause_Page;
       Rows : constant Positive := Menu_Rows (E, Page);
+      Audio_Video_Row : constant U8 := (if E.Has_Ui_Extras then 6 else 4);
       Restored : Boolean;
 
       function Adjusted (Value : Speed_Setting; Change_By : Integer) return Speed_Setting is
         (Speed_Setting (Integer'Max (0, Integer'Min (2, Integer (Value) + Change_By))));
+
+      function Step_Vol (V : U8; Delta_Step : Integer) return U8 is
+        (if Dir_X = 0 and then (Pressed and Confirm) /= 0 and then V = 100 then 0
+         else U8 (Integer'Max (0, Integer'Min (100, Integer (V) + Delta_Step * 10))));
    begin
       if Page = Menu_Search_Offer and then (Pressed and Cancel) /= 0 then
          E.Pause_Page := Menu_Closed;
@@ -2116,6 +2331,13 @@ package body OpenReflux.FFI is
          elsif (Pressed and Cancel) /= 0 or else (E.Pause_Cursor = 1 and then (Pressed and Confirm) /= 0) then
             E.Pause_Page := Menu_Closed;
             E.Pause_Cursor := 0;
+            declare
+               Yes : constant Pak.Fam_Clip_Ref :=
+                 Resolve_Fam_Fallback (E, Pak.Fam_Suggest_Yes, E.Match, E.Match.Femme_Intox);
+            begin
+               One_Shot_Exact (E, Yes.Reel, Yes.Clip);
+               E.Prev_Match_Clip := E.Match.Active_Clip_Id;
+            end;
          elsif (Pressed and Change) /= 0 or else (E.Pause_Cursor = 0 and then (Pressed and Confirm) /= 0) then
             declare
                Slot : constant Positive :=
@@ -2124,10 +2346,17 @@ package body OpenReflux.FFI is
             begin
                Match.Buy_Rule_Swap (E.Match, Slot, E.RNG, Swapped);
                if Swapped then
-                  Sound (E, 64);
-                  E.Last_Rules := E.Match.Active_Rules;
-                  E.Pause_Page := Menu_Closed;
-                  E.Pause_Cursor := 0;
+                  declare
+                     Yes : constant Pak.Fam_Clip_Ref :=
+                       Resolve_Fam_Fallback (E, Pak.Fam_Suggest_Yes, E.Match, E.Match.Femme_Intox);
+                  begin
+                     Sound (E, 64);
+                     E.Last_Rules := E.Match.Active_Rules;
+                     E.Pause_Page := Menu_Closed;
+                     E.Pause_Cursor := 0;
+                     One_Shot_Exact (E, Yes.Reel, Yes.Clip);
+                     E.Prev_Match_Clip := E.Match.Active_Clip_Id;
+                  end;
                else
                   Sound (E, 4);
                end if;
@@ -2148,6 +2377,9 @@ package body OpenReflux.FFI is
          elsif Page = Menu_Language then
             E.Pause_Page := Menu_Settings;
             E.Pause_Cursor := 5;
+         elsif Page = Menu_Audio_Video then
+            E.Pause_Page := Menu_Settings;
+            E.Pause_Cursor := Audio_Video_Row;
          elsif Page in Menu_Difficulty | Menu_Credits then
             E.Pause_Page := Menu_Closed;
             E.Pause_Cursor := 0;
@@ -2222,9 +2454,39 @@ package body OpenReflux.FFI is
                            E.Pause_Cursor := E.Language_Index;
                         end if;
                      elsif (Pressed and Confirm) /= 0 then
-                        E.Pause_Page := (if E.Scene = Scene_Title then Menu_Closed else Menu_Pause);
+                        if E.Pause_Cursor = Audio_Video_Row then
+                           E.Pause_Page := Menu_Audio_Video;
+                        else
+                           E.Pause_Page := (if E.Scene = Scene_Title then Menu_Closed else Menu_Pause);
+                        end if;
                         E.Pause_Cursor := 0;
                      end if;
+               end case;
+            end;
+         when Menu_Audio_Video =>
+            declare
+               Step : constant Integer := (if Dir_X /= 0 then Dir_X
+                                           elsif (Pressed and Confirm) /= 0 then 1 else 0);
+            begin
+               case E.Pause_Cursor is
+                  when 0 => E.Master_Volume := Step_Vol (E.Master_Volume, Step);
+                  when 1 => E.Bgm_Volume := Step_Vol (E.Bgm_Volume, Step);
+                  when 2 => E.Sfx_Volume := Step_Vol (E.Sfx_Volume, Step);
+                  when 3 => E.Voice_Volume := Step_Vol (E.Voice_Volume, Step);
+                  when 4 =>
+                     if Step /= 0 then E.Fullscreen_Enabled := not E.Fullscreen_Enabled; end if;
+                  when 5 =>
+                     if Step /= 0 then E.Bloom_Enabled := not E.Bloom_Enabled; end if;
+                  when 6 =>
+                     if Step /= 0 then E.Rumble_Enabled := not E.Rumble_Enabled; end if;
+                  when 7 =>
+                     if Step /= 0 then E.Show_Fps := not E.Show_Fps; end if;
+                  when 8 =>
+                     if (Pressed and Confirm) /= 0 then
+                        E.Pause_Page := Menu_Settings;
+                        E.Pause_Cursor := Audio_Video_Row;
+                     end if;
+                  when others => null;
                end case;
             end;
          when Menu_Difficulty =>
@@ -2851,7 +3113,7 @@ package body OpenReflux.FFI is
                               E.Player_Previous_Rim := Rim;
                               E.Player_Toast_Start := Player_Drink_Duration (E);
                               E.Player_Hand_Left := E.Player_Toast_Start;
-                              if E.Has_Player_Toast and then M.Active_Clip_Id = 6
+                              if E.Has_Player_Toast and then Is_Cheers_Clip (M.Active_Clip_Id)
                                 and then E.PvP.Connected_Mask = 0
                               then
                                  E.Player_Toast_Start := E.Player_Toast_Start + Player_Toast_Duration (E);
@@ -2970,25 +3232,34 @@ package body OpenReflux.FFI is
                  and then E.PvP.Connected_Mask = 0 and then not E.First_Win_Active
                then
                   declare
-                     Clip_Id : constant U32 := (if M.Config.Story_Stage = 4 then 511 else 510);
+                     High_Tier : constant Boolean := Match_Stage (M) = 4
+                       or else (Match_Stage (M) = 5 and then Is_Tenth_Round (M));
+                     Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
+                     Ref : Pak.Fam_Clip_Ref :=
+                       (if High_Tier then Specials.Overkill_High else Specials.Overkill_Low);
                      Found : Boolean;
                      Cue : Pak.Video_Cue;
                   begin
-                     Pak.Lookup_Cue (E.Pak, Pak.Extras_Reel, Clip_Id, Found, Cue);
+                     if Ref.Clip = 0 then
+                        Ref := (Reel => U8 (Pak.Extras_Reel), Clip => (if High_Tier then 511 else 510));
+                     end if;
+                     Pak.Lookup_Cue (E.Pak, U32 (Ref.Reel), Ref.Clip, Found, Cue);
                      if Found then
-                        One_Shot (E, U8 (Pak.Extras_Reel), Clip_Id);
+                        One_Shot (E, Ref.Reel, Ref.Clip);
                         if Cue.End_PTS > Cue.Start_PTS then
                            E.Video_Timer_Ms := U32 (U64'Min (U64 (U32'Last),
                                                              (Cue.End_PTS - Cue.Start_PTS) / 1_000));
                         end if;
+                        -- The one-shot starts after any active Femme drink reaction.
+                        E.Overkill_Pending_Ms := E.Video_Timer_Ms;
                      end if;
                   end;
                end if;
                if not E.First_Win_Active and then M.Outcome = Match.Outcome_Player_Win
                  and then E.PvP.Connected_Mask = 0
                then
-                  E.Victory.Cues := Pak.Read_Victory (E.Pak, U32 (M.Config.Story_Stage), U32 (M.Femme_Intox),
-                                                     (M.Config.Round_Index + 1) mod 10 = 0);
+                  E.Victory.Cues := Pak.Read_Victory
+                    (E.Pak, U32 (Match_Stage (M)), U32 (M.Femme_Intox), Is_Tenth_Round (M));
                end if;
                if not (E.First_Win_Active and then E.First_Win.Sting) then
                   Sound (E, (if Won then 128 else 256));
@@ -3238,6 +3509,44 @@ package body OpenReflux.FFI is
       Pointers.To_Pointer (Engine_Addr).all.Render_Resolution := Resolution;
       return OK;
    end Set_Render_Resolution;
+
+   function Query_Host_Settings (Out_Ptr : System.Address) return Unsigned_8 is
+      S : Host_Settings with Import, Address => Out_Ptr;
+   begin
+      if not Ready then return Not_Ready; end if;
+      if Out_Ptr = System.Null_Address then return Invalid_Argument; end if;
+      declare
+         E renames Pointers.To_Pointer (Engine_Addr).all;
+      begin
+         S := (Master_Volume => E.Master_Volume, Bgm_Volume => E.Bgm_Volume,
+               Sfx_Volume => E.Sfx_Volume, Voice_Volume => E.Voice_Volume,
+               Fullscreen => Flag (E.Fullscreen_Enabled), Bloom_Enabled => Flag (E.Bloom_Enabled),
+               Rumble_Enabled => Flag (E.Rumble_Enabled), Show_Fps => Flag (E.Show_Fps),
+               Language_Index => E.Language_Index, Pad0 => 0, Pad1 => 0, Pad2 => 0);
+      end;
+      return OK;
+   end Query_Host_Settings;
+
+   function Set_Host_Settings (In_Ptr : System.Address) return Unsigned_8 is
+      S : constant Host_Settings with Import, Address => In_Ptr;
+   begin
+      if not Ready then return Not_Ready; end if;
+      if In_Ptr = System.Null_Address then return Invalid_Argument; end if;
+      declare
+         E renames Pointers.To_Pointer (Engine_Addr).all;
+      begin
+         E.Master_Volume := U8'Min (S.Master_Volume, 100);
+         E.Bgm_Volume := U8'Min (S.Bgm_Volume, 100);
+         E.Sfx_Volume := U8'Min (S.Sfx_Volume, 100);
+         E.Voice_Volume := U8'Min (S.Voice_Volume, 100);
+         E.Fullscreen_Enabled := S.Fullscreen /= 0;
+         E.Bloom_Enabled := S.Bloom_Enabled /= 0;
+         E.Rumble_Enabled := S.Rumble_Enabled /= 0;
+         E.Show_Fps := S.Show_Fps /= 0;
+         if S.Language_Index <= 15 then E.Language_Index := S.Language_Index; end if;
+      end;
+      return OK;
+   end Set_Host_Settings;
 
    package Ending_Scene_Pointers is new System.Address_To_Access_Conversions (Ending_Scene_State);
 

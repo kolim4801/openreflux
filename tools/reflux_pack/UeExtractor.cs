@@ -301,8 +301,10 @@ internal static class UeExtractor
             outputAssets.AddRange(OriginalUiChrome.Import(provider, work));
             outputAssets.AddRange(UiExtras.Import(provider, work));
             outputAssets.AddRange(DuelEffects.Import(provider, work));
-            outputAssets.AddRange(EndingScenes.Import(provider, work, out var extraClips));
+            outputAssets.AddRange(EndingScenes.Import(provider, profile, work, out var extraClips));
             outputClips.AddRange(extraClips);
+            if (FamAnimChooser.Import(provider, work) is { } famChooser)
+                outputAssets.Add(famChooser);
         }
         if (strings.Count > 0)
         {

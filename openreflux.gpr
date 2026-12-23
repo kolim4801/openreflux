@@ -1,15 +1,17 @@
 library project OpenReflux is
    type Mode_Kind is ("debug", "release");
-   type Arch_Kind is ("x86_64", "aarch64");
+   type Arch_Kind is ("x86_64", "aarch64", "win64", "macos_arm64");
 
    Mode : Mode_Kind := external ("MODE", "debug");
    Arch : Arch_Kind := external ("ARCH", "x86_64");
 
    case Arch is
-      when "x86_64" =>
+      when "x86_64" | "macos_arm64" =>
          null;
       when "aarch64" =>
          for Target use "aarch64-linux-gnu";
+      when "win64" =>
+         for Target use "x86_64-w64-mingw32";
    end case;
 
    for Languages use ("Ada", "C");

@@ -140,7 +140,7 @@ internal static class LocalAssetUpdate
                 keys.Add((AssetKind.VideoReel, PaintingScenes.Reel));
                 cues = cues.Where(cue => cue.ReelId != PaintingScenes.Reel).Concat(paintingCues).ToArray();
             }
-            var endings = EndingScenes.Import(provider, work, out var extraClips);
+            var endings = EndingScenes.Import(provider, profile, work, out var extraClips);
             if (endings.Count > 0)
             {
                 assets.AddRange(endings);
@@ -152,6 +152,11 @@ internal static class LocalAssetUpdate
                     onlyReel: EndingScenes.ExtrasReel);
                 keys.Add((AssetKind.VideoReel, EndingScenes.ExtrasReel));
                 cues = cues.Where(cue => cue.ReelId != EndingScenes.ExtrasReel).Concat(extraCues).ToArray();
+            }
+            if (FamAnimChooser.Import(provider, work) is { } famChooser)
+            {
+                assets.Add(famChooser);
+                keys.Add((AssetKind.FamAnimChooser, 0));
             }
             var buffer = new byte[128 * 1024];
             foreach (var entry in index.Entries)

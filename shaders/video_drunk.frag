@@ -8,6 +8,9 @@ precision highp float;
 
 #ifdef USE_EXTERNAL_OES
 uniform samplerExternalOES u_video;
+#elif defined(USE_NV12_VIDEO)
+uniform sampler2D u_video;
+uniform sampler2D u_video_uv;
 #else
 uniform sampler2D u_video;
 #endif
@@ -68,7 +71,18 @@ void main() {
     if (u_keyed_overlay &&
         (foreground_uv.x < 0.0 || foreground_uv.x > 1.0 || foreground_uv.y < 0.0 || foreground_uv.y > 1.0))
         discard;
-    vec4 texel = texture(u_video, foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw);
+    vec2 sample_uv = foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw;
+#if defined(USE_NV12_VIDEO) && !defined(USE_EXTERNAL_OES)
+    float y_val = (texture(u_video, sample_uv).r * 255.0 - 16.0) * (298.0 / 256.0);
+    vec2 uv_val = texture(u_video_uv, sample_uv).rg * 255.0 - 128.0;
+    vec4 texel = vec4(
+        clamp((y_val + (459.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
+        clamp((y_val - (55.0 / 256.0) * uv_val.x - (136.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
+        clamp((y_val + (541.0 / 256.0) * uv_val.x) / 255.0, 0.0, 1.0),
+        1.0);
+#else
+    vec4 texel = texture(u_video, sample_uv);
+#endif
     if (u_plain_video) {
         frag_color = vec4(texel.rgb, 1.0);
         return;

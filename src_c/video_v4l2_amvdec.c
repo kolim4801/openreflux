@@ -6,27 +6,49 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__linux__)
 #include <linux/media.h>
 #include <linux/videodev2.h>
-#include <limits.h>
 #include <poll.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#endif
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+static _Atomic uint64_t g_frame_serial = 1;
+#if defined(__linux__)
+static _Atomic uint64_t g_dmabuf_epoch = 1;
+#endif
+
+#if defined(__linux__)
 #ifndef V4L2_PIX_FMT_AV1_FRAME
 #define V4L2_PIX_FMT_AV1_FRAME v4l2_fourcc('A', 'V', '1', 'F')
+#endif
 #endif
 
 #if defined(RFX_HAVE_AVCODEC)
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
+#if defined(__linux__)
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
+#ifndef DRM_FORMAT_NV12
+#define DRM_FORMAT_NV12 0x3231564eu
+#endif
+#ifndef DRM_FORMAT_MOD_LINEAR
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#endif
+#endif
 
-enum { SW_MAX_W = 1920, SW_MAX_H = 1088, SW_SLOTS = 2 };
+enum { SW_MAX_W = 1920, SW_MAX_H = 1088, SW_SLOTS = 3 };
 static uint8_t sw_nv12[SW_SLOTS][SW_MAX_W * SW_MAX_H * 3 / 2];
 static bool sw_held[SW_SLOTS];
 #endif
@@ -62,6 +84,7 @@ struct bits {
     bool bad;
 };
 
+#if defined(__linux__)
 struct capture {
     int fd;
     bool dequeued, held, reference;
@@ -84,11 +107,22 @@ struct picture {
     bool has_weights;
 };
 
+#endif
+
 struct rfx_video_ctx {
 #if defined(RFX_HAVE_AVCODEC)
     AVCodecContext *av_ctx;
     AVPacket *av_pkt;
     AVFrame *av_frame;
+    bool headless_mode;
+#if defined(__linux__)
+    AVBufferRef *hw_device_ctx;
+    AVFrame *vaapi_drm_frames[SW_SLOTS];
+    AVFrame *sw_transfer_frame;
+    _Atomic bool vaapi_active;
+    bool vaapi_failed;
+    _Atomic bool vaapi_no_dmabuf;
+#endif
 #endif
     struct reel reels[REELS];
     struct cue_entry cues[MAX_CUES];
@@ -99,22 +133,39 @@ struct rfx_video_ctx {
     uint64_t frames_decoded;
     double last_switch_ms, max_switch_ms;
     bool initialized, turbo, loop, av1;
+    _Atomic uint8_t backend_kind; /* 0: NONE, 1: PAT, 2: SW, 3: VAAPI, 4: V4L2 */
+
+    pthread_t worker;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool sync_init, worker_running, stop_worker, flush_pending, ready_valid, eof, worker_failed;
+    uint64_t cue_gen, ready_gen;
+    uint64_t prefetch_after_ns;
+    uint32_t cue_frames_served;
+    rfx_video_frame_t ready_frame;
 
     uint8_t pattern[PATTERN_COUNT][PATTERN_SIDE * PATTERN_SIDE * 3 / 2];
     bool pattern_held[PATTERN_COUNT];
 
     int video_fd, media_fd;
+#if defined(__linux__)
     struct capture capture[CAPTURE_COUNT];
     struct output output[OUTPUT_COUNT];
-    bool hw_active, slice_control, raw_slice;
+#endif
+    _Atomic bool hw_active;
+    bool slice_control, raw_slice;
     unsigned output_index, dpb_count, refs[CAPTURE_COUNT];
     uint64_t sequence;
+    uint64_t dmabuf_epoch;
     uint32_t width, height, stride, uv_offset;
+#if defined(__linux__)
     struct v4l2_ctrl_h264_sps sps;
     struct v4l2_ctrl_h264_pps pps;
     struct v4l2_ctrl_h264_scaling_matrix sps_scaling, scaling;
     struct picture picture;
-    bool have_sps, have_pps, sps_matrix;
+    bool sps_matrix;
+#endif
+    bool have_sps, have_pps;
     int32_t prev_poc_msb;
     uint16_t prev_poc_lsb, prev_frame_num;
     int64_t frame_num_offset;
@@ -134,6 +185,24 @@ static uint64_t monotonic_ns(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static int cond_timedwait_ns(pthread_cond_t *cond, pthread_mutex_t *lock, uint64_t target_mono_ns)
+{
+    struct timespec until;
+#if defined(__linux__)
+    until.tv_sec = (time_t)(target_mono_ns / UINT64_C(1000000000));
+    until.tv_nsec = (long)(target_mono_ns % UINT64_C(1000000000));
+#else
+    uint64_t now = monotonic_ns();
+    uint64_t wait_ns = target_mono_ns > now ? target_mono_ns - now : 0;
+    if (!wait_ns) return ETIMEDOUT;
+    if (clock_gettime(CLOCK_REALTIME, &until) != 0) return errno;
+    until.tv_sec += (time_t)(wait_ns / UINT64_C(1000000000));
+    until.tv_nsec += (long)(wait_ns % UINT64_C(1000000000));
+    if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
+#endif
+    return pthread_cond_timedwait(cond, lock, &until);
 }
 
 static uint64_t read_le(const uint8_t *p, unsigned bytes)
@@ -217,7 +286,7 @@ static unsigned ue(struct bits *b, unsigned max)
     return value;
 }
 
-static int se(struct bits *b, int min, int max)
+[[maybe_unused]] static int se(struct bits *b, int min, int max)
 {
     unsigned code = ue(b, INT_MAX);
     int value = (code & 1) ? (int)(code / 2 + 1) : -(int)(code / 2);
@@ -437,6 +506,7 @@ static bool mount_pak(rfx_video_ctx_t *ctx, const rfx_mapped_file_t *pak)
     return true;
 }
 
+#if defined(__linux__)
 static const uint8_t scan4[] = {
     0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15
 };
@@ -738,6 +808,8 @@ static bool parse_slice_header(rfx_video_ctx_t *ctx, struct nal nal)
 
 enum { OUTPUT = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, CAPTURE = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
 
+#endif
+
 static bool failed(const char *step, int error)
 {
     fprintf(stderr, "video: %s failed%s%s\n", step, error ? ": " : "",
@@ -746,6 +818,7 @@ static bool failed(const char *step, int error)
     return false;
 }
 
+#if defined(__linux__)
 static bool control(int fd, unsigned long op, void *arg, const char *step)
 {
     int rc;
@@ -768,20 +841,87 @@ static bool queue_capture(rfx_video_ctx_t *ctx, unsigned i)
     return true;
 }
 
+#endif
+
 #if defined(RFX_HAVE_AVCODEC)
+#if defined(__linux__)
+static enum AVPixelFormat get_vaapi_format(AVCodecContext *avctx, const enum AVPixelFormat *formats)
+{
+    (void)avctx;
+    for (const enum AVPixelFormat *p = formats; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == AV_PIX_FMT_VAAPI) return *p;
+    return formats[0];
+}
+#endif
+
 static bool open_software(rfx_video_ctx_t *ctx)
 {
-    const AVCodec *codec = ctx->av1 ? avcodec_find_decoder_by_name("libdav1d") : NULL;
+    const AVCodec *codec = NULL;
+    bool vaapi_ready = false;
+#if defined(__linux__)
+    const char *hwdec = getenv("OPENREFLUX_HWDEC");
+    bool try_vaapi = !ctx->headless_mode && !ctx->vaapi_failed && !(hwdec && !strcmp(hwdec, "0"));
+    if (try_vaapi)
+        vaapi_ready = av_hwdevice_ctx_create(&ctx->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, NULL, NULL, 0) >= 0;
+    if (ctx->av1 && vaapi_ready)
+        codec = avcodec_find_decoder_by_name("av1");
+#endif
+    if (!codec && ctx->av1 && !vaapi_ready) codec = avcodec_find_decoder_by_name("libdav1d");
     if (!codec) codec = avcodec_find_decoder(ctx->av1 ? AV_CODEC_ID_AV1 : AV_CODEC_ID_H264);
-    if (!codec || (ctx->av1 && (codec->capabilities & AV_CODEC_CAP_HARDWARE))) return false;
+    if (!codec || (ctx->av1 && !vaapi_ready && (codec->capabilities & AV_CODEC_CAP_HARDWARE))) {
+#if defined(__linux__)
+        av_buffer_unref(&ctx->hw_device_ctx);
+#endif
+        return false;
+    }
     ctx->av_ctx = avcodec_alloc_context3(codec);
     ctx->av_pkt = av_packet_alloc();
     ctx->av_frame = av_frame_alloc();
     if (!ctx->av_ctx || !ctx->av_pkt || !ctx->av_frame) return false;
-    ctx->av_ctx->thread_count = 1;
+    #if defined(__linux__)
+    if (vaapi_ready) {
+        ctx->av_ctx->hw_device_ctx = av_buffer_ref(ctx->hw_device_ctx);
+        ctx->sw_transfer_frame = av_frame_alloc();
+        if (ctx->av_ctx->hw_device_ctx && ctx->sw_transfer_frame) {
+            ctx->av_ctx->get_format = get_vaapi_format;
+            ctx->av_ctx->opaque = ctx;
+            ctx->vaapi_active = true;
+            ctx->dmabuf_epoch = atomic_fetch_add_explicit(&g_dmabuf_epoch, 1, memory_order_relaxed);
+        } else {
+            av_buffer_unref(&ctx->av_ctx->hw_device_ctx);
+            av_buffer_unref(&ctx->hw_device_ctx);
+            av_frame_free(&ctx->sw_transfer_frame);
+            avcodec_free_context(&ctx->av_ctx);
+            av_packet_free(&ctx->av_pkt);
+            av_frame_free(&ctx->av_frame);
+            ctx->vaapi_failed = true;
+            return open_software(ctx);
+        }
+    }
+    if (ctx->vaapi_active) ctx->av_ctx->thread_count = 1;
+    else
+    #endif
+    {
+        ctx->av_ctx->thread_type = FF_THREAD_SLICE;
+        ctx->av_ctx->thread_count = 4;
+    }
     ctx->av_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    return avcodec_open2(ctx->av_ctx, codec, NULL) >= 0 &&
-           av_new_packet(ctx->av_pkt, sizeof(sw_nv12[0])) >= 0;
+    int rc = avcodec_open2(ctx->av_ctx, codec, NULL);
+#if defined(__linux__)
+    if (rc < 0 && ctx->vaapi_active) {
+        avcodec_free_context(&ctx->av_ctx);
+        av_packet_free(&ctx->av_pkt);
+        av_frame_free(&ctx->av_frame);
+        av_frame_free(&ctx->sw_transfer_frame);
+        av_buffer_unref(&ctx->hw_device_ctx);
+        ctx->vaapi_active = false;
+        ctx->vaapi_failed = true;
+        return open_software(ctx);
+    }
+#endif
+    bool ok = rc >= 0 && av_new_packet(ctx->av_pkt, sizeof(sw_nv12[0])) >= 0;
+    if (ok && ctx->initialized) atomic_store(&ctx->backend_kind, 2);
+    return ok;
 }
 
 static bool software_frame(const AVFrame *src, unsigned slot, rfx_video_frame_t *out)
@@ -808,7 +948,6 @@ static bool software_frame(const AVFrame *src, unsigned slot, rfx_video_frame_t 
             }
         }
     }
-    sw_held[slot] = true;
     *out = (rfx_video_frame_t){.dmabuf_fd = -1, .width = w, .height = h,
         .stride_y = w, .stride_uv = stride, .offset_uv = offset,
         .sw_y = y, .sw_uv = uv, .valid = true};
@@ -816,35 +955,63 @@ static bool software_frame(const AVFrame *src, unsigned slot, rfx_video_frame_t 
 }
 #endif
 
-static void close_decoder(rfx_video_ctx_t *ctx)
+#if defined(__linux__)
+static void close_hardware(rfx_video_ctx_t *ctx, bool keep_held)
 {
-#if defined(RFX_HAVE_AVCODEC)
-    av_frame_free(&ctx->av_frame);
-    av_packet_free(&ctx->av_pkt);
-    avcodec_free_context(&ctx->av_ctx);
-    memset(sw_held, 0, sizeof(sw_held));
-#endif
+    ctx->dmabuf_epoch = atomic_fetch_add_explicit(&g_dmabuf_epoch, 1, memory_order_relaxed);
+    atomic_store(&ctx->hw_active, false);
+    if (ctx->initialized) atomic_store(&ctx->backend_kind, 1);
     if (ctx->video_fd >= 0 && ctx->initialized) {
         int out = OUTPUT, cap = CAPTURE;
         control(ctx->video_fd, VIDIOC_STREAMOFF, &out, "STREAMOFF OUTPUT");
         control(ctx->video_fd, VIDIOC_STREAMOFF, &cap, "STREAMOFF CAPTURE");
     }
-    ctx->hw_active = false;
     for (unsigned i = 0; i < OUTPUT_COUNT; ++i) {
         struct output *o = &ctx->output[i];
         if (o->data) munmap(o->data, o->size);
         if (o->request >= 0) close(o->request);
         *o = (struct output){.request = -1};
     }
-    for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
-        if (ctx->capture[i].fd >= 0) close(ctx->capture[i].fd);
-        ctx->capture[i].fd = -1;
-    }
-    if (ctx->media_fd >= 0) close(ctx->media_fd);
-    if (ctx->video_fd >= 0) close(ctx->video_fd);
+    int vfd = ctx->video_fd, mfd = ctx->media_fd;
+    if (ctx->sync_init) pthread_mutex_lock(&ctx->lock);
     ctx->video_fd = ctx->media_fd = -1;
+    for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
+        struct capture *c = &ctx->capture[i];
+        if (keep_held && c->held) continue;
+        if (c->fd >= 0) close(c->fd);
+        c->fd = -1;
+        c->held = false;
+    }
+    if (ctx->sync_init) pthread_mutex_unlock(&ctx->lock);
+    if (mfd >= 0) close(mfd);
+    if (vfd >= 0) close(vfd);
 }
 
+#else
+static void close_hardware(rfx_video_ctx_t *ctx, bool keep_held)
+{
+    (void)ctx; (void)keep_held;
+}
+#endif
+
+static void close_decoder(rfx_video_ctx_t *ctx)
+{
+#if defined(RFX_HAVE_AVCODEC)
+#if defined(__linux__)
+    for (unsigned i = 0; i < SW_SLOTS; ++i) av_frame_free(&ctx->vaapi_drm_frames[i]);
+    av_frame_free(&ctx->sw_transfer_frame);
+    av_buffer_unref(&ctx->hw_device_ctx);
+    ctx->vaapi_active = false;
+#endif
+    if (ctx->av_frame) av_frame_free(&ctx->av_frame);
+    if (ctx->av_pkt) av_packet_free(&ctx->av_pkt);
+    if (ctx->av_ctx) avcodec_free_context(&ctx->av_ctx);
+#endif
+    close_hardware(ctx, false);
+    if (ctx->initialized) atomic_store(&ctx->backend_kind, 1);
+}
+
+#if defined(__linux__)
 static bool open_decoder(rfx_video_ctx_t *ctx)
 {
     int fd = ctx->video_fd = open("/dev/video0", O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -924,6 +1091,7 @@ static bool open_decoder(rfx_video_ctx_t *ctx)
         ctx->capture[i].fd = exp.fd;
         if (!queue_capture(ctx, i)) return false;
     }
+    ctx->dmabuf_epoch = atomic_fetch_add_explicit(&g_dmabuf_epoch, 1, memory_order_relaxed);
     if (!ctx->av1) {
         for (unsigned i = 0; i < OUTPUT_COUNT; ++i)
             if (!control(ctx->media_fd, MEDIA_IOC_REQUEST_ALLOC, &ctx->output[i].request, "MEDIA_IOC_REQUEST_ALLOC"))
@@ -1012,7 +1180,7 @@ static bool submit_frame(rfx_video_ctx_t *ctx, unsigned idx, size_t bytes, rfx_v
         !control(o->request, MEDIA_REQUEST_IOC_REINIT, NULL, "MEDIA_REQUEST_IOC_REINIT")) return false;
     ctx->output_index = (idx + 1) % OUTPUT_COUNT;
     struct capture *c = &ctx->capture[cap.index];
-    c->held = c->dequeued = true;
+    c->dequeued = true;
     if (!ctx->av1) {
         uint64_t ts = (uint64_t)cap.timestamp.tv_sec * 1000000000 + cap.timestamp.tv_usec * 1000;
         remember(ctx, cap.index, ts ? ts : stamp * 1000);
@@ -1021,7 +1189,7 @@ static bool submit_frame(rfx_video_ctx_t *ctx, unsigned idx, size_t bytes, rfx_v
     }
     *frame = (rfx_video_frame_t){.dmabuf_fd = c->fd, .width = ctx->width, .height = ctx->height,
         .stride_y = ctx->stride, .stride_uv = ctx->stride, .offset_uv = ctx->uv_offset,
-        .is_dmabuf = true, .valid = true};
+        .dmabuf_epoch = ctx->dmabuf_epoch, .is_dmabuf = true, .valid = true};
     return true;
 }
 
@@ -1039,14 +1207,15 @@ static bool decode_av1(rfx_video_ctx_t *ctx, const uint8_t *packet, const uint8_
     return submit_frame(ctx, idx, bytes, frame);
 }
 
-static bool decode_frame(rfx_video_ctx_t *ctx, struct access_unit unit, rfx_video_frame_t *frame)
+static bool decode_frame(rfx_video_ctx_t *ctx, const uint8_t *au_start,
+                         struct access_unit unit, rfx_video_frame_t *frame)
 {
     unsigned idx = ctx->output_index;
     struct output *o = &ctx->output[idx];
     static const uint8_t eos[] = {0, 0, 0, 1, 11};
     size_t used = 0, tail = sizeof(eos) + VLD_PADDING_BYTES;
     if (o->size <= tail) return failed("decode_frame OUTPUT capacity", 0);
-    struct nal next = start_code(ctx->cursor, unit.end);
+    struct nal next = start_code(au_start, unit.end);
     while (next.start != unit.end) {
         struct nal n = next_nal(&next);
         unsigned type = *n.header & 31;
@@ -1080,178 +1249,521 @@ static bool decode_frame(rfx_video_ctx_t *ctx, struct access_unit unit, rfx_vide
     return submit_frame(ctx, idx, used + tail, frame);
 }
 
+#else
+static bool open_decoder(rfx_video_ctx_t *ctx) { (void)ctx; return false; }
+static void reset_dpb(rfx_video_ctx_t *ctx) { (void)ctx; }
+#endif
+
+static bool ensure_sync(rfx_video_ctx_t *ctx)
+{
+    if (ctx->sync_init) return true;
+    pthread_condattr_t attr;
+    if (pthread_mutex_init(&ctx->lock, NULL) != 0) return false;
+    if (pthread_condattr_init(&attr) != 0) { pthread_mutex_destroy(&ctx->lock); return false; }
+    int rc = 0;
+#if defined(__linux__)
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    if (!rc) rc = pthread_cond_init(&ctx->cond, &attr);
+    pthread_condattr_destroy(&attr);
+    if (rc) { pthread_mutex_destroy(&ctx->lock); return false; }
+    ctx->sync_init = true;
+    return true;
+}
+
+static void release_slot_locked(rfx_video_ctx_t *ctx, const rfx_video_frame_t *frame)
+{
+    if (!frame->valid) return;
+    if (frame->is_dmabuf) {
+#if defined(RFX_HAVE_AVCODEC) && defined(__linux__)
+        for (unsigned i = 0; i < SW_SLOTS; ++i) {
+            AVFrame *drm = ctx->vaapi_drm_frames[i];
+            const AVDRMFrameDescriptor *desc = drm ? (const AVDRMFrameDescriptor *)drm->data[0] : NULL;
+            if (desc && desc->objects[0].fd == frame->dmabuf_fd) {
+                av_frame_free(&ctx->vaapi_drm_frames[i]);
+                sw_held[i] = false;
+                return;
+            }
+        }
+#endif
+#if defined(__linux__)
+        for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
+            struct capture *c = &ctx->capture[i];
+            if (c->fd != frame->dmabuf_fd) continue;
+            c->held = false;
+            if (!atomic_load(&ctx->hw_active) && ctx->video_fd < 0 && c->fd >= 0) {
+                close(c->fd); c->fd = -1;
+            }
+            break;
+        }
+#endif
+    } else {
+#if defined(RFX_HAVE_AVCODEC)
+        for (unsigned i = 0; i < SW_SLOTS; ++i)
+            if (frame->sw_y == sw_nv12[i]) sw_held[i] = false;
+#endif
+        for (unsigned i = 0; i < PATTERN_COUNT; ++i)
+            if (frame->sw_y == ctx->pattern[i]) ctx->pattern_held[i] = false;
+    }
+}
+
+static void mark_dmabuf_held_locked(rfx_video_ctx_t *ctx, int fd)
+{
+#if defined(__linux__)
+    for (unsigned i = 0; i < CAPTURE_COUNT; ++i)
+        if (ctx->capture[i].fd == fd) { ctx->capture[i].held = true; break; }
+#else
+    (void)ctx; (void)fd;
+#endif
+}
+
+static void *worker_main(void *arg)
+{
+    rfx_video_ctx_t *ctx = arg;
+    pthread_mutex_lock(&ctx->lock);
+    for (;;) {
+        while (!ctx->stop_worker && (!ctx->active || ctx->paused_at || ctx->ready_valid || ctx->eof || ctx->worker_failed))
+            pthread_cond_wait(&ctx->cond, &ctx->lock);
+        if (ctx->stop_worker) break;
+        if (ctx->active && !ctx->paused_at && !ctx->ready_valid && !ctx->eof && !ctx->worker_failed && ctx->prefetch_after_ns) {
+            uint64_t target = ctx->prefetch_after_ns;
+            uint64_t now = monotonic_ns();
+            if (now < target) {
+                (void)cond_timedwait_ns(&ctx->cond, &ctx->lock, target);
+                continue;
+            }
+            ctx->prefetch_after_ns = 0;
+        }
+        if (ctx->flush_pending) {
+            ctx->flush_pending = false;
+            reset_dpb(ctx); ctx->have_sps = ctx->have_pps = false;
+#if defined(RFX_HAVE_AVCODEC)
+            if (ctx->av_ctx) avcodec_flush_buffers(ctx->av_ctx);
+#endif
+        }
+        if (ctx->cursor >= ctx->end || frame_pts(ctx->frame_number) >= ctx->end_pts) {
+            if (!ctx->loop) { ctx->eof = true; pthread_cond_broadcast(&ctx->cond); continue; }
+            ctx->cursor = ctx->loop_start; ctx->frame_number = ctx->loop_frame;
+            reset_dpb(ctx); ctx->have_sps = ctx->have_pps = false;
+#if defined(RFX_HAVE_AVCODEC)
+            if (ctx->av_ctx) avcodec_flush_buffers(ctx->av_ctx);
+#endif
+        }
+        uint64_t gen = ctx->cue_gen, number = ctx->frame_number;
+        const uint8_t *cursor = ctx->cursor, *end = ctx->end, *next_cursor = cursor;
+        bool av1 = ctx->av1, hw = ctx->video_fd >= 0 && atomic_load(&ctx->hw_active);
+#if defined(RFX_HAVE_AVCODEC)
+        unsigned slot = SW_SLOTS;
+        bool sw_eagain = false;
+        bool vaapi_error = false;
+        bool vaapi_restart = false;
+#endif
+#if defined(__linux__)
+        if (hw) {
+            unsigned indices[CAPTURE_COUNT], count = 0;
+            for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
+                struct capture *c = &ctx->capture[i];
+                if (c->dequeued && !c->held && !c->reference && c->fd >= 0) indices[count++] = i;
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            for (unsigned i = 0; i < count; ++i)
+                if (!queue_capture(ctx, indices[i])) { close_hardware(ctx, true); hw = false; break; }
+            pthread_mutex_lock(&ctx->lock);
+            if (ctx->stop_worker || ctx->cue_gen != gen) continue;
+            if (hw) {
+                bool available = false;
+                for (unsigned i = 0; i < CAPTURE_COUNT; ++i)
+                    if (!ctx->capture[i].dequeued && ctx->capture[i].fd >= 0) available = true;
+                if (!available) { pthread_cond_wait(&ctx->cond, &ctx->lock); continue; }
+            }
+        }
+#endif
+#if defined(RFX_HAVE_AVCODEC)
+        if (!hw && !ctx->av_ctx) {
+            pthread_mutex_unlock(&ctx->lock);
+            bool opened = open_software(ctx);
+            pthread_mutex_lock(&ctx->lock);
+            if (!opened) { ctx->worker_failed = true; pthread_cond_broadcast(&ctx->cond); continue; }
+            if (ctx->stop_worker || ctx->cue_gen != gen) continue;
+        }
+        if (!hw && ctx->av_ctx) {
+            for (slot = 0; slot < SW_SLOTS && sw_held[slot]; ++slot) {}
+            if (slot == SW_SLOTS) { pthread_cond_wait(&ctx->cond, &ctx->lock); continue; }
+            sw_held[slot] = true;
+        }
+#endif
+        pthread_mutex_unlock(&ctx->lock);
+        rfx_video_frame_t decoded = {.dmabuf_fd = -1};
+#if defined(RFX_HAVE_AVCODEC) && defined(__linux__)
+        AVFrame *mapped_drm = NULL;
+#endif
+        bool ok = false;
+        const uint8_t *packet = cursor;
+        struct access_unit unit = {0};
+        if (av1) {
+            unit.end = ivf_packet_end(cursor, end);
+            if (unit.end) packet += IVF_FRAME_BYTES;
+        } else unit = find_unit(cursor, end);
+        bool unit_ok = unit.end && unit.end > cursor && (av1 || unit.first_slice);
+        if (unit_ok) {
+            next_cursor = unit.end;
+#if defined(__linux__)
+            if (hw) {
+                ok = av1 ? decode_av1(ctx, packet, unit.end, &decoded) : decode_frame(ctx, cursor, unit, &decoded);
+                if (!ok) { close_hardware(ctx, true); hw = false; }
+            }
+#endif
+#if defined(RFX_HAVE_AVCODEC)
+            if (!hw) {
+                if (!ctx->av_ctx && !open_software(ctx)) goto decode_done;
+                if (slot == SW_SLOTS) {
+                    pthread_mutex_lock(&ctx->lock);
+                    while (!ctx->stop_worker && ctx->cue_gen == gen) {
+                        for (slot = 0; slot < SW_SLOTS && sw_held[slot]; ++slot) {}
+                        if (slot < SW_SLOTS) { sw_held[slot] = true; break; }
+                        pthread_cond_wait(&ctx->cond, &ctx->lock);
+                    }
+                    pthread_mutex_unlock(&ctx->lock);
+                    if (slot == SW_SLOTS) goto decode_done;
+                }
+                for (unsigned attempts = 0; attempts < 4; ++attempts) {
+                    size_t bytes = (size_t)(unit.end - packet);
+                    AVPacket *pkt = ctx->av_pkt;
+                    if (bytes > sizeof(sw_nv12[0]) || !av_buffer_is_writable(pkt->buf)) break;
+                    memcpy(pkt->data, packet, bytes);
+                    memset(pkt->data + bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                    pkt->size = (int)bytes;
+                    int sent = avcodec_send_packet(ctx->av_ctx, pkt);
+                    if (sent < 0 && sent != AVERROR(EAGAIN)) { vaapi_error = true; break; }
+                    int rc = avcodec_receive_frame(ctx->av_ctx, ctx->av_frame);
+                    if (sent == AVERROR(EAGAIN)) next_cursor = cursor;
+                    if (rc >= 0) {
+#if defined(__linux__)
+                        if (ctx->av_frame->format == AV_PIX_FMT_VAAPI) {
+                            atomic_store(&ctx->hw_active, true);
+                            ctx->vaapi_active = true;
+                            atomic_store(&ctx->backend_kind, 3);
+                            AVFrame *drm = NULL;
+                            if (!atomic_load(&ctx->vaapi_no_dmabuf) && (drm = av_frame_alloc())) {
+                                drm->format = AV_PIX_FMT_DRM_PRIME;
+                                if (av_hwframe_map(drm, ctx->av_frame, AV_HWFRAME_MAP_READ) >= 0) {
+                                    const AVDRMFrameDescriptor *d = (const AVDRMFrameDescriptor *)drm->data[0];
+                                    if (d && d->nb_objects == 1 && d->nb_layers == 1 &&
+                                        d->layers[0].format == DRM_FORMAT_NV12 && d->layers[0].nb_planes == 2 &&
+                                        d->layers[0].planes[0].object_index == 0 && d->layers[0].planes[1].object_index == 0 &&
+                                        d->layers[0].planes[0].offset == 0 &&
+                                        d->objects[0].format_modifier == DRM_FORMAT_MOD_LINEAR && d->objects[0].fd >= 0 &&
+                                        d->layers[0].planes[0].pitch > 0 && d->layers[0].planes[1].pitch > 0 &&
+                                        d->layers[0].planes[1].offset >= 0 &&
+                                        (uint64_t)d->layers[0].planes[0].pitch <= UINT32_MAX &&
+                                        (uint64_t)d->layers[0].planes[1].pitch <= UINT32_MAX &&
+                                        (uint64_t)d->layers[0].planes[1].offset <= UINT32_MAX) {
+                                        mapped_drm = drm;
+                                        decoded = (rfx_video_frame_t){.dmabuf_fd = d->objects[0].fd,
+                                            .width = (uint32_t)ctx->av_frame->width, .height = (uint32_t)ctx->av_frame->height,
+                                            .stride_y = (uint32_t)d->layers[0].planes[0].pitch,
+                                            .stride_uv = (uint32_t)d->layers[0].planes[1].pitch,
+                                            .offset_uv = (uint32_t)d->layers[0].planes[1].offset,
+                                            .dmabuf_epoch = 0, .is_dmabuf = true, .valid = true};
+                                        ok = true;
+                                        drm = NULL;
+                                    }
+                                } else atomic_store(&ctx->vaapi_no_dmabuf, true);
+                                av_frame_free(&drm);
+                            }
+                            if (!ok && ctx->sw_transfer_frame) {
+                                av_frame_unref(ctx->sw_transfer_frame);
+                                if (av_hwframe_transfer_data(ctx->sw_transfer_frame, ctx->av_frame, 0) >= 0)
+                                    ok = software_frame(ctx->sw_transfer_frame, slot, &decoded);
+                            }
+                            if (!ok) vaapi_error = true;
+                        } else
+#endif
+                        ok = software_frame(ctx->av_frame, slot, &decoded);
+                        av_frame_unref(ctx->av_frame);
+                        break;
+                    }
+                    if (rc == AVERROR(EAGAIN) && sent == AVERROR(EAGAIN)) {
+                        sw_eagain = true;
+                        break;
+                    }
+                    if (rc != AVERROR(EAGAIN)) { vaapi_error = true; break; }
+                    if (sent != 0 || next_cursor >= end) break;
+                    if (attempts == 3) { sw_eagain = true; break; }
+                    cursor = next_cursor; packet = cursor;
+                    if (av1) {
+                        unit.end = ivf_packet_end(cursor, end);
+                        if (!unit.end) break;
+                        packet += IVF_FRAME_BYTES;
+                    } else {
+                        unit = find_unit(cursor, end);
+                        if (!unit.first_slice || unit.end <= cursor) break;
+                    }
+                    next_cursor = unit.end;
+                }
+#if defined(__linux__)
+                if (vaapi_error && ctx->vaapi_active) {
+                    avcodec_free_context(&ctx->av_ctx);
+                    av_packet_free(&ctx->av_pkt);
+                    av_frame_free(&ctx->av_frame);
+                    av_frame_free(&ctx->sw_transfer_frame);
+                    av_buffer_unref(&ctx->hw_device_ctx);
+                    ctx->vaapi_failed = true;
+                    ctx->vaapi_active = false;
+                    atomic_store(&ctx->hw_active, false);
+                    atomic_store(&ctx->backend_kind, 1);
+                    ctx->dmabuf_epoch = atomic_fetch_add_explicit(&g_dmabuf_epoch, 1, memory_order_relaxed);
+                    vaapi_restart = true;
+                    sw_eagain = true;
+                }
+#else
+                (void)vaapi_error;
+#endif
+            }
+decode_done:
+#endif
+            ;
+        }
+        pthread_mutex_lock(&ctx->lock);
+#if defined(RFX_HAVE_AVCODEC) && defined(__linux__)
+        if (ctx->stop_worker || ctx->cue_gen != gen || !ok) av_frame_free(&mapped_drm);
+        else if (mapped_drm) ctx->vaapi_drm_frames[slot] = mapped_drm;
+#endif
+        if (ctx->stop_worker || ctx->cue_gen != gen) {
+            release_slot_locked(ctx, &decoded);
+#if defined(RFX_HAVE_AVCODEC)
+            if (slot < SW_SLOTS) sw_held[slot] = false;
+#endif
+            continue;
+        }
+        if (!ok) {
+#if defined(RFX_HAVE_AVCODEC)
+            if (slot < SW_SLOTS) sw_held[slot] = false;
+            if (vaapi_restart) {
+                ctx->cursor = ctx->loop_start;
+                ctx->frame_number = ctx->loop_frame;
+                ctx->flush_pending = true;
+                continue;
+            }
+            if (sw_eagain) { ctx->cursor = next_cursor; continue; }
+#endif
+            ctx->worker_failed = true; pthread_cond_broadcast(&ctx->cond); continue;
+        }
+        if (decoded.is_dmabuf && hw) mark_dmabuf_held_locked(ctx, decoded.dmabuf_fd);
+        ctx->cursor = next_cursor; ctx->frame_number = number + 1; ++ctx->frames_decoded;
+        decoded.pts = frame_pts(number); decoded.serial = atomic_fetch_add_explicit(&g_frame_serial, 1, memory_order_relaxed);
+        ctx->ready_frame = decoded; ctx->ready_gen = gen; ctx->ready_valid = true;
+        pthread_cond_broadcast(&ctx->cond);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return NULL;
+}
+
+static bool start_worker(rfx_video_ctx_t *ctx)
+{
+    if (ctx->worker_running) return true;
+    ctx->stop_worker = false;
+    if (pthread_create(&ctx->worker, NULL, worker_main, ctx) != 0) return false;
+    ctx->worker_running = true;
+    return true;
+}
+
+static void stop_worker_thread(rfx_video_ctx_t *ctx)
+{
+    if (!ctx->sync_init) return;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->stop_worker = true; pthread_cond_broadcast(&ctx->cond);
+    pthread_mutex_unlock(&ctx->lock);
+    if (ctx->worker_running) pthread_join(ctx->worker, NULL);
+    pthread_mutex_lock(&ctx->lock);
+    ctx->worker_running = false;
+    if (ctx->ready_valid) release_slot_locked(ctx, &ctx->ready_frame);
+    ctx->ready_valid = false;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
 bool rfx_video_init(rfx_video_ctx_t *ctx, const rfx_mapped_file_t *pak, bool headless)
 {
     if (!ctx) return false;
     if (ctx->initialized) rfx_video_shutdown(ctx);
+    uint64_t dmabuf_epoch = ctx->dmabuf_epoch;
     memset(ctx, 0, sizeof(*ctx));
+#if defined(RFX_HAVE_AVCODEC) && defined(__linux__)
+    atomic_init(&ctx->vaapi_no_dmabuf, false);
+#endif
+    ctx->dmabuf_epoch = dmabuf_epoch;
 #if defined(RFX_HAVE_AVCODEC)
     memset(sw_held, 0, sizeof(sw_held));
+    ctx->headless_mode = headless;
 #endif
     ctx->video_fd = ctx->media_fd = -1;
+#if defined(__linux__)
     for (unsigned i = 0; i < CAPTURE_COUNT; ++i) ctx->capture[i].fd = -1;
     for (unsigned i = 0; i < OUTPUT_COUNT; ++i) ctx->output[i].request = -1;
-    if (!mount_pak(ctx, pak)) return false;
+#endif
+    if (!ensure_sync(ctx)) return false;
+    if (!mount_pak(ctx, pak)) goto fail;
     if (!headless || ctx->av1) {
-        ctx->hw_active = open_decoder(ctx);
-        if (!ctx->hw_active) close_decoder(ctx);
+        atomic_store(&ctx->hw_active, open_decoder(ctx));
+        if (!atomic_load(&ctx->hw_active)) close_decoder(ctx);
 #if defined(RFX_HAVE_AVCODEC)
-        if (!ctx->hw_active && !open_software(ctx)) close_decoder(ctx);
+        if (!atomic_load(&ctx->hw_active) && !open_software(ctx)) close_decoder(ctx);
 #endif
     }
-    if (ctx->av1 && !ctx->hw_active
+    if (ctx->av1 && !atomic_load(&ctx->hw_active)
 #if defined(RFX_HAVE_AVCODEC)
         && !ctx->av_ctx
 #endif
-    ) return failed("AV1 decoder unavailable", 0);
-    fprintf(stderr, "video: hw_active=%d codec=%s\n", ctx->hw_active, ctx->av1 ? "av1" : "h264");
+    ) { failed("AV1 decoder unavailable", 0); goto fail; }
+    fprintf(stderr, "video: hw_active=%d codec=%s\n", atomic_load(&ctx->hw_active), ctx->av1 ? "av1" : "h264");
     ctx->initialized = true;
+    atomic_store(&ctx->backend_kind, atomic_load(&ctx->hw_active) ? 4 :
+#if defined(RFX_HAVE_AVCODEC)
+                 ctx->av_ctx ? 2 :
+#endif
+                 1);
+    if ((atomic_load(&ctx->hw_active)
+#if defined(RFX_HAVE_AVCODEC)
+         || ctx->av_ctx != NULL
+#endif
+        ) && !start_worker(ctx)) { rfx_video_shutdown(ctx); return false; }
     return true;
+fail:
+    close_decoder(ctx);
+    pthread_cond_destroy(&ctx->cond); pthread_mutex_destroy(&ctx->lock); ctx->sync_init = false;
+    return false;
+}
+
+void rfx_video_set_dmabuf_enabled(rfx_video_ctx_t *ctx, bool enabled)
+{
+#if defined(RFX_HAVE_AVCODEC) && defined(__linux__)
+    if (!ctx) return;
+    if (ctx->sync_init) pthread_mutex_lock(&ctx->lock);
+    atomic_store(&ctx->vaapi_no_dmabuf, !enabled);
+    if (ctx->sync_init) pthread_mutex_unlock(&ctx->lock);
+#else
+    (void)ctx; (void)enabled;
+#endif
 }
 
 bool rfx_video_apply_cue(rfx_video_ctx_t *ctx, const rfx_video_cue_t *cue,
                          uint8_t turbo_hold, double *out_switch_ms)
 {
     uint64_t before = monotonic_ns();
-    if (!ctx || !ctx->initialized || !cue) return false;
+    if (!ctx || !ctx->initialized || !cue || !ensure_sync(ctx)) return false;
     const struct cue_entry *entry = NULL;
     for (size_t i = 0; i < ctx->cue_count; ++i)
-        if (ctx->cues[i].reel == cue->reel_id &&
-            ctx->cues[i].start_pts == cue->start_idr_pts) {
-            entry = &ctx->cues[i];
-            break;
-        }
+        if (ctx->cues[i].reel == cue->reel_id && ctx->cues[i].start_pts == cue->start_idr_pts) { entry = &ctx->cues[i]; break; }
     if (!entry) return false;
     const struct reel *reel = &ctx->reels[entry->reel];
     bool outcome = turbo_hold != 0;
     size_t start = outcome ? entry->outcome : entry->start;
     size_t idr = outcome ? entry->outcome_idr : entry->idr;
     if (!ctx->av1 && !canonical_idr(reel->data + idr, reel->data + entry->end)) return false;
-    ctx->active = entry;
-    ctx->cursor = ctx->loop_start = reel->data + start;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->cue_frames_served = 0; ctx->prefetch_after_ns = 0;
+    if (ctx->ready_valid) release_slot_locked(ctx, &ctx->ready_frame);
+    ctx->ready_valid = false;
+    ctx->active = entry; ctx->cursor = ctx->loop_start = reel->data + start;
     ctx->end = reel->data + entry->end;
     ctx->frame_number = ctx->loop_frame = pts_frame(outcome ? entry->outcome_pts : entry->start_pts);
-    ctx->end_pts = entry->end_pts;
-    ctx->loop = cue->loop_clip != 0;
-    ctx->turbo = turbo_hold != 0;
-    ctx->deadline = 0;
-    ctx->have_sps = ctx->have_pps = false;
-    reset_dpb(ctx);
+    ctx->end_pts = entry->end_pts; ctx->loop = cue->loop_clip != 0; ctx->turbo = outcome;
+    ctx->deadline = 0; ctx->flush_pending = true; ctx->eof = false; ctx->worker_failed = false; ++ctx->cue_gen;
+    if (!ctx->worker_running) {
+        reset_dpb(ctx); ctx->have_sps = ctx->have_pps = false;
 #if defined(RFX_HAVE_AVCODEC)
-    if (ctx->av_ctx) avcodec_flush_buffers(ctx->av_ctx);
+        if (ctx->av_ctx) avcodec_flush_buffers(ctx->av_ctx);
 #endif
+        ctx->flush_pending = false;
+    }
     uint64_t after = monotonic_ns();
     ctx->last_switch_ms = after >= before ? (double)(after - before) / 1000000.0 : 0;
     if (ctx->last_switch_ms > ctx->max_switch_ms) ctx->max_switch_ms = ctx->last_switch_ms;
     if (out_switch_ms) *out_switch_ms = ctx->last_switch_ms;
+    pthread_cond_broadcast(&ctx->cond); pthread_mutex_unlock(&ctx->lock);
+    size_t length = entry->end - start;
+    rfx_mmap_prefetch(reel->data + start, length < 128u * 1024u ? length : 128u * 1024u);
     return true;
 }
 
 void rfx_video_set_paused(rfx_video_ctx_t *ctx, bool paused)
 {
     if (!ctx || !ctx->initialized) return;
-    if (paused && !ctx->paused_at) {
-        ctx->paused_at = monotonic_ns();
-    } else if (!paused && ctx->paused_at) {
+    if (ctx->sync_init) pthread_mutex_lock(&ctx->lock);
+    if (paused && !ctx->paused_at) ctx->paused_at = monotonic_ns();
+    else if (!paused && ctx->paused_at) {
         if (ctx->deadline) ctx->deadline += monotonic_ns() - ctx->paused_at;
         ctx->paused_at = 0;
+        if (ctx->sync_init) pthread_cond_broadcast(&ctx->cond);
     }
+    if (ctx->sync_init) pthread_mutex_unlock(&ctx->lock);
 }
 
 void rfx_video_set_rate(rfx_video_ctx_t *ctx, bool turbo)
 {
-    if (ctx) ctx->turbo = turbo;
+    if (!ctx) return;
+    if (ctx->sync_init) pthread_mutex_lock(&ctx->lock);
+    ctx->turbo = turbo;
+    if (ctx->sync_init) pthread_mutex_unlock(&ctx->lock);
 }
 
 bool rfx_video_acquire_frame(rfx_video_ctx_t *ctx, rfx_video_frame_t *out_frame)
 {
     if (!out_frame) return false;
-    memset(out_frame, 0, sizeof(*out_frame));
-    out_frame->dmabuf_fd = -1;
-    if (!ctx || !ctx->initialized || !ctx->active || ctx->paused_at) return false;
+    memset(out_frame, 0, sizeof(*out_frame)); out_frame->dmabuf_fd = -1;
+    if (!ctx || !ctx->initialized) return false;
+#if defined(RFX_HAVE_AVCODEC)
+    if (!ctx->worker_running && !ctx->av1) {
+        if (!ctx->av_ctx && !open_software(ctx)) close_decoder(ctx);
+        if (ctx->av_ctx && !start_worker(ctx)) { close_decoder(ctx); return false; }
+    }
+#endif
+    if (ctx->worker_running) {
+        pthread_mutex_lock(&ctx->lock);
+        uint64_t now = monotonic_ns();
+        if (!ctx->active || ctx->paused_at || (ctx->deadline && now < ctx->deadline)) { pthread_mutex_unlock(&ctx->lock); return false; }
+        uint64_t gen = ctx->cue_gen;
+        if (!ctx->deadline) {
+            uint64_t target = now + UINT64_C(2000000000);
+            while (!ctx->ready_valid && !ctx->eof && !ctx->worker_failed && !ctx->stop_worker && ctx->cue_gen == gen)
+                if (cond_timedwait_ns(&ctx->cond, &ctx->lock, target) == ETIMEDOUT) break;
+        }
+        if (ctx->ready_valid && ctx->ready_gen == ctx->cue_gen) {
+            *out_frame = ctx->ready_frame; ctx->ready_valid = false;
+            now = monotonic_ns();
+            uint64_t period = ctx->turbo ? UINT64_C(16666666) : UINT64_C(33333333);
+            ++ctx->cue_frames_served;
+            uint64_t pace = ctx->deadline && now - ctx->deadline < period ? ctx->deadline : now;
+            ctx->deadline = pace + period;
+            /* Decode frame 2 half a period ahead of deadline so cue switches stay crisp without stalling frame 2. */
+            ctx->prefetch_after_ns = (ctx->cue_frames_served == 1u) ? (now + period / 2u) : 0;
+            pthread_cond_broadcast(&ctx->cond); pthread_mutex_unlock(&ctx->lock); return true;
+        }
+#if !defined(RFX_HAVE_AVCODEC)
+        if (ctx->worker_failed && !ctx->av1 && !atomic_load(&ctx->hw_active)) {
+            pthread_mutex_unlock(&ctx->lock);
+            stop_worker_thread(ctx);
+            ctx->worker_failed = false;
+        } else
+#endif
+        { pthread_mutex_unlock(&ctx->lock); return false; }
+    }
+    if (!ctx->active || ctx->paused_at) return false;
     uint64_t now = monotonic_ns();
     if (ctx->deadline && now < ctx->deadline) return false;
     if (ctx->cursor >= ctx->end || frame_pts(ctx->frame_number) >= ctx->end_pts) {
         if (!ctx->loop) return false;
-        ctx->cursor = ctx->loop_start;
-        ctx->frame_number = ctx->loop_frame;
-#if defined(RFX_HAVE_AVCODEC)
-        if (ctx->av_ctx) avcodec_flush_buffers(ctx->av_ctx);
-#endif
+        ctx->cursor = ctx->loop_start; ctx->frame_number = ctx->loop_frame;
     }
-#if defined(RFX_HAVE_AVCODEC)
-    unsigned attempts = 0;
-next_unit:
-#endif
-    struct access_unit unit;
-    const uint8_t *packet = ctx->cursor;
-    if (ctx->av1) {
-        const uint8_t *end = ivf_packet_end(ctx->cursor, ctx->end);
-        if (!end) return false;
-        packet += IVF_FRAME_BYTES;
-        unit = (struct access_unit){.end = end};
-    } else {
-        unit = find_unit(packet, ctx->end);
-        if (!unit.first_slice || unit.end <= packet) return false;
-    }
-    if (ctx->hw_active) {
-        bool available = false;
-        for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
-            struct capture *c = &ctx->capture[i];
-            if (c->dequeued && !c->held && !c->reference && !queue_capture(ctx, i)) {
-                ctx->hw_active = false;
-                break;
-            }
-            if (!c->dequeued) available = true;
-        }
-        if (ctx->hw_active && !available) return false;
-        if (ctx->hw_active &&
-            (ctx->av1 ? decode_av1(ctx, packet, unit.end, out_frame)
-                      : decode_frame(ctx, unit, out_frame))) goto decoded;
-        ctx->hw_active = false;
-        fprintf(stderr, "video: hardware decode failed, trying software\n");
-        close_decoder(ctx);
-    }
-#if defined(RFX_HAVE_AVCODEC)
-    if (!ctx->av_ctx && !open_software(ctx)) close_decoder(ctx);
-#endif
-    if (!ctx->av1) {
-        struct nal next = start_code(ctx->cursor, unit.end);
-        while (next.start != unit.end) {
-            struct nal nal = next_nal(&next);
-            unsigned type = *nal.header & 31;
-            if (type == 5 && !canonical_idr(nal.start, nal.end)) return false;
-        }
+    if (ctx->av1) return false;
+    struct access_unit unit = find_unit(ctx->cursor, ctx->end);
+    if (!unit.first_slice || unit.end <= ctx->cursor) return false;
+    struct nal next = start_code(ctx->cursor, unit.end);
+    while (next.start != unit.end) {
+        struct nal nal = next_nal(&next);
+        if ((*nal.header & 31) == 5 && !canonical_idr(nal.start, nal.end)) return false;
     }
     unsigned slot;
-#if defined(RFX_HAVE_AVCODEC)
-    if (ctx->av_ctx) {
-        for (slot = 0; slot < SW_SLOTS && sw_held[slot]; ++slot) {}
-        if (slot == SW_SLOTS) return false;
-        AVPacket *pkt = ctx->av_pkt;
-        size_t bytes = unit.end - packet;
-        /* Each AU needs its own zero padding, including the last AU in the mapping. */
-        if (bytes > sizeof(sw_nv12[0]) || !av_buffer_is_writable(pkt->buf)) return false;
-        memcpy(pkt->data, packet, bytes);
-        memset(pkt->data + bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-        pkt->size = (int)bytes;
-        int sent = avcodec_send_packet(ctx->av_ctx, pkt);
-        if (sent < 0 && sent != AVERROR(EAGAIN)) return false;
-        int rc = avcodec_receive_frame(ctx->av_ctx, ctx->av_frame);
-        if (sent == AVERROR(EAGAIN)) unit.end = ctx->cursor;
-        if (rc == AVERROR(EAGAIN) && sent == 0) {
-            ctx->cursor = unit.end;
-            if (++attempts < 4 && ctx->cursor < ctx->end) goto next_unit;
-            return false;
-        }
-        if (rc < 0) return false;
-        bool ok = software_frame(ctx->av_frame, slot, out_frame);
-        av_frame_unref(ctx->av_frame);
-        if (!ok) return false;
-        goto decoded;
-    }
-#endif
-    if (ctx->av1) return false;
     for (slot = 0; slot < PATTERN_COUNT && ctx->pattern_held[slot]; ++slot) {}
     if (slot == PATTERN_COUNT) return false;
     uint8_t *pixels = ctx->pattern[slot];
@@ -1263,17 +1775,11 @@ next_unit:
     out_frame->width = out_frame->height = PATTERN_SIDE;
     out_frame->stride_y = out_frame->stride_uv = PATTERN_SIDE;
     out_frame->offset_uv = PATTERN_SIDE * PATTERN_SIDE;
-    out_frame->sw_y = pixels;
-    out_frame->sw_uv = pixels + out_frame->offset_uv;
-    out_frame->valid = true;
-decoded:
-    ctx->cursor = unit.end;
-    out_frame->pts = frame_pts(ctx->frame_number);
-    ++ctx->frame_number;
+    out_frame->sw_y = pixels; out_frame->sw_uv = pixels + out_frame->offset_uv; out_frame->valid = true;
+    ctx->cursor = unit.end; out_frame->pts = frame_pts(ctx->frame_number++);
     ++ctx->frames_decoded;
-    // Keep the frame cadence across host ticks. Reset after a missed period
-    // so a blocked renderer does not have to play a burst of late frames.
-    const uint64_t period = ctx->turbo ? UINT64_C(16666666) : UINT64_C(33333333);
+    out_frame->serial = atomic_fetch_add_explicit(&g_frame_serial, 1, memory_order_relaxed);
+    uint64_t period = ctx->turbo ? UINT64_C(16666666) : UINT64_C(33333333);
     uint64_t pace = ctx->deadline && now - ctx->deadline < period ? ctx->deadline : now;
     ctx->deadline = pace + period;
     return true;
@@ -1282,48 +1788,41 @@ decoded:
 void rfx_video_release_frame(rfx_video_ctx_t *ctx, const rfx_video_frame_t *frame)
 {
     if (!ctx || !ctx->initialized || !frame || !frame->valid) return;
-    if (frame->is_dmabuf) {
-        for (unsigned i = 0; i < CAPTURE_COUNT; ++i) {
-            struct capture *c = &ctx->capture[i];
-            if (!c->held || c->fd != frame->dmabuf_fd) continue;
-            c->held = false;
-            /* A released reference remains pinned until retired by the DPB. */
-            if (ctx->hw_active && !c->reference && !queue_capture(ctx, i)) {
-                ctx->hw_active = false;
-                fprintf(stderr, "video: capture queue failed, trying software\n");
-                close_decoder(ctx);
-#if defined(RFX_HAVE_AVCODEC)
-                if (!ctx->av_ctx && !open_software(ctx)) close_decoder(ctx);
-#endif
-            }
-            break;
-        }
-        return;
-    }
-#if defined(RFX_HAVE_AVCODEC)
-    for (unsigned i = 0; i < SW_SLOTS; ++i)
-        if (frame->sw_y == sw_nv12[i]) sw_held[i] = false;
-#endif
-    for (unsigned i = 0; i < PATTERN_COUNT; ++i)
-        if (frame->sw_y == ctx->pattern[i]) ctx->pattern_held[i] = false;
+    if (ctx->sync_init) pthread_mutex_lock(&ctx->lock);
+    release_slot_locked(ctx, frame);
+    if (ctx->sync_init) { pthread_cond_broadcast(&ctx->cond); pthread_mutex_unlock(&ctx->lock); }
 }
 
 void rfx_video_shutdown(rfx_video_ctx_t *ctx)
 {
     if (!ctx || !ctx->initialized) return;
-    close_decoder(ctx);
-    ctx->initialized = false;
+    stop_worker_thread(ctx); close_decoder(ctx); ctx->initialized = false;
+    atomic_store(&ctx->backend_kind, 0);
+    if (ctx->sync_init) { pthread_cond_destroy(&ctx->cond); pthread_mutex_destroy(&ctx->lock); ctx->sync_init = false; }
 }
 
 bool rfx_video_is_hw_active(const rfx_video_ctx_t *ctx)
 {
-    return ctx != nullptr && ctx->hw_active;
+    return ctx != nullptr && atomic_load(&ctx->hw_active);
+}
+
+const char *rfx_video_backend_name(const rfx_video_ctx_t *ctx)
+{
+    switch (ctx ? atomic_load(&ctx->backend_kind) : 0) {
+    case 1: return "PAT";
+    case 2: return "SW";
+    case 3: return "VAAPI";
+    case 4: return "V4L2";
+    default: return "NONE";
+    }
 }
 
 void rfx_video_get_stats(const rfx_video_ctx_t *ctx, uint64_t *frames_decoded,
                          double *last_switch_ms, double *max_switch_ms)
 {
+    if (ctx && ctx->sync_init) pthread_mutex_lock((pthread_mutex_t *)&ctx->lock);
     if (frames_decoded) *frames_decoded = ctx ? ctx->frames_decoded : 0;
     if (last_switch_ms) *last_switch_ms = ctx ? ctx->last_switch_ms : 0;
     if (max_switch_ms) *max_switch_ms = ctx ? ctx->max_switch_ms : 0;
+    if (ctx && ctx->sync_init) pthread_mutex_unlock((pthread_mutex_t *)&ctx->lock);
 }

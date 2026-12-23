@@ -18,26 +18,44 @@ internal static class EndingAssets
     private const string Content = "PUKEY_GODDESS_SHOT_TRICK/Content";
     private const string Root = Content + "/Bacchus";
 
-    internal static List<SourceClip> ExtractExtraClips(DefaultFileProvider provider, string work)
+    internal static List<SourceClip> ExtractExtraClips(DefaultFileProvider provider, VideoProfile profile, string work)
     {
-        (uint Id, string Path)[] sources = [(114, "Movie/Event/T_EVENT_030_030.mp4"),
-            (115, "Movie/Event/T_EVENT_010_090.mp4"), (501, "Movie/Player/T_PLAYER_LIGHTER_A.mp4"),
-            (502, "Movie/Player/T_PLAYER_ICEPICK_A.mp4"), (509, "Movie/Player/T_PLAYER_TWOHAND_A.mp4"),
-            (510, "Movie/Fam/T_FAM_PUKE_A_04.mp4"), (511, "Movie/Fam/T_FAM_PUKE_A_06.mp4"),
-            (512, "Movie/Fam/T_FAM_WIN_A_TYPEB.mp4"), (513, "Movie/Logo/T_PRERENDER_OP_EN.mp4")];
+        (uint Id, string Path, bool Loop)[] sources = [(114, "Movie/Event/T_EVENT_030_030.mp4", false),
+            (115, "Movie/Event/T_EVENT_010_090.mp4", false), (501, "Movie/Player/T_PLAYER_LIGHTER_A.mp4", false),
+            (502, "Movie/Player/T_PLAYER_ICEPICK_A.mp4", false), (509, "Movie/Player/T_PLAYER_TWOHAND_A.mp4", false),
+            (510, "Movie/Fam/T_FAM_PUKE_A_04.mp4", false), (511, "Movie/Fam/T_FAM_PUKE_A_06.mp4", false),
+            (512, "Movie/Fam/T_FAM_WIN_A_TYPEB.mp4", true), (513, "Movie/Logo/T_PRERENDER_OP_EN.mp4", false),
+            (514, "Movie/Fam/T_FAM_CHEERS_A_TYPEC_01.mp4", false),
+            (515, "Movie/Fam/T_FAM_CHEERS_A_TYPEC_02.mp4", false),
+            (516, "Movie/Fam/T_FAM_SUGGEST_A_TYPEA.mp4", false),
+            (517, "Movie/Fam/T_FAM_SUGGEST_A_TYPEB.mp4", false),
+            (518, "Movie/Fam/T_FAM_SUGGEST_A_TYPEC.mp4", false),
+            (519, "Movie/Fam/T_FAM_STANDBY_A_TYPEC_05.mp4", true),
+            (520, "Movie/Fam/T_FAM_YES_A_TYPEA.mp4", false),
+            (521, "Movie/Fam/T_FAM_YES_A_TYPEB.mp4", false),
+            (522, "Movie/Fam/T_FAM_YES_A_TYPEC.mp4", false),
+            (523, "Movie/Fam/T_FAM_STANDBY_A_TYPEC_06.mp4", false)];
         Directory.CreateDirectory(work);
         var clips = new List<SourceClip>();
-        foreach (var (id, source) in sources)
+        foreach (var (id, source, loop) in sources)
         {
             try
             {
                 string path = Path.Combine(work, $"ending-extra-{id}.mp4");
                 File.WriteAllBytes(path, provider.SaveAsset($"{Root}/{source}"));
-                clips.Add(new SourceClip(ExtrasReel, id, path, false));
+                clips.Add(new SourceClip(ExtrasReel, id, path, loop));
             }
             catch (Exception ex) when (ex is KeyNotFoundException || OriginalAudio.ReadFailure(ex))
             { Console.Error.WriteLine($"Warning: ending clip {source}: {ex.Message}"); }
         }
+        const string win = "/Game/Bacchus/Gameplay/Character/Fam/Anim/Win/DA_FamAnim_Win_00.DA_FamAnim_Win_00";
+        try
+        {
+            clips.Add(new SourceClip(ExtrasReel, 524,
+                ResultAnimation.ReadSource(provider, win, profile, work, 524), Loop: false));
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException || OriginalAudio.ReadFailure(ex))
+        { Console.Error.WriteLine($"Warning: ending clip {win}: {ex.Message}"); }
         return clips;
     }
 

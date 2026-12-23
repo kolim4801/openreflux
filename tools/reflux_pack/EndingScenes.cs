@@ -171,9 +171,11 @@ internal sealed class EndingScenes
         }
         WalkCommands(root["Properties"]?["Commands"] as JArray ?? throw new InvalidDataException("Missing ending commands."));
     }
-    internal static List<PackAsset> Import(DefaultFileProvider provider, string work, out List<SourceClip> extraClips)
+    internal static List<PackAsset> Import(DefaultFileProvider provider, VideoProfile profile, string work,
+                                          out List<SourceClip> extraClips)
     {
-        Directory.CreateDirectory(work); var scene = new EndingScenes(provider, work); extraClips = EndingAssets.ExtractExtraClips(provider, work);
+        Directory.CreateDirectory(work); var scene = new EndingScenes(provider, work);
+        extraClips = EndingAssets.ExtractExtraClips(provider, profile, work);
         var entries = new List<Entry>();
         for (int i = 0; i < Endings.Length; i++)
         {

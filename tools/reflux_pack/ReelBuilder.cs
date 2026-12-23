@@ -123,6 +123,7 @@ internal static class ReelBuilder
         ReactionDialogue.Verify(pak, index);
         ReactionFraming.Verify(pak, index);
         ResultAnimation.Verify(pak, index);
+        FamAnimChooser.Verify(pak, index);
         VictoryAnimation.Verify(pak, index);
         FirstVictory.Verify(pak, index);
         DuelView.Verify(pak,index);

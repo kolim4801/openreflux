@@ -1,0 +1,8 @@
+with "../openreflux.gpr";
+project Test_Femme_Chooser is
+   for Source_Dirs use (".");
+   for Object_Dir use "../build/femme_test/obj";
+   for Exec_Dir use "../build/femme_test/bin";
+   for Main use ("test_femme_chooser_ada.adb");
+   package Compiler renames OpenReflux.Compiler;
+end Test_Femme_Chooser;

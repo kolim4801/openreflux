@@ -1,13 +1,17 @@
 #include "rfx_platform.h"
 
 #include <string.h>
+#if defined(__linux__)
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#endif
 
 #if defined(RFX_BACKEND_SDL3)
 #include <SDL3/SDL.h>
-#include <GLES3/gl3.h>
+#include "rfx_gl.h"
+#if defined(RFX_HAVE_PNG) || (defined(__linux__) && !defined(RFX_NO_PNG))
 #include <png.h>
+#endif
 #include <stdlib.h>
 #else
 #include <errno.h>
@@ -26,6 +30,8 @@
 
 struct rfx_display_ctx {
     bool initialized, headless;
+    bool vsync_paced;
+    float refresh_hz;
 #if defined(RFX_BACKEND_SDL3)
     bool video_initialized;
     SDL_Window *window;
@@ -42,12 +48,15 @@ struct rfx_display_ctx {
     EGLContext egl_context;
     EGLSurface egl_surface;
     uint32_t connector, crtc, ui_plane, video_plane, mode_blob;
+    uint32_t front_fb, video_fb;
     uint32_t ui_drm_format;
     uint32_t width, height;
     uint32_t conn_crtc, crtc_active, crtc_mode;
     struct plane_props { uint32_t fb, crtc, sx, sy, sw, sh, dx, dy, dw, dh, zpos; } ui, video;
     struct gbm_bo *front;
-    uint32_t front_fb, video_fb;
+    struct { struct gbm_bo *bo; uint32_t fb; } ui_fbs[8];
+    struct vid_fb_slot { int fd; uint64_t dmabuf_epoch; uint32_t w, h, sy, suv, ouv, fb; } vid_fbs[8];
+    unsigned ui_fb_next, vid_fb_next;
     bool modeset, underlay, master;
 #endif
 };
@@ -155,6 +164,7 @@ static bool find_output(struct rfx_display_ctx *c)
         return false;
     }
     c->width = mode.hdisplay; c->height = mode.vdisplay;
+    c->refresh_hz = mode.vrefresh > 0 ? (float)mode.vrefresh : 60.0f;
     c->conn_crtc = property_id(c->card_fd, c->connector, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
     c->crtc_active = property_id(c->card_fd, c->crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE");
     c->crtc_mode = property_id(c->card_fd, c->crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID");
@@ -301,15 +311,17 @@ static void add_plane(struct atomic_req *r, uint32_t id, const struct plane_prop
     add(r,id,p->dx,0); add(r,id,p->dy,0); add(r,id,p->dw,dw); add(r,id,p->dh,dh);
     if (set_z) add(r,id,p->zpos,z);
 }
-static bool commit(struct rfx_display_ctx *c, uint32_t fb, uint32_t vfb, uint32_t vw, uint32_t vh, bool set_z)
+static bool commit(struct rfx_display_ctx *c, uint32_t fb, uint32_t vfb, uint32_t vw, uint32_t vh, bool set_z, bool modeset)
 {
     struct atomic_req r = {0};
     struct drm_mode_atomic a = {0};
-    add(&r,c->connector,c->conn_crtc,c->crtc);
-    add(&r,c->crtc,c->crtc_active,1); add(&r,c->crtc,c->crtc_mode,c->mode_blob);
+    if (modeset) {
+        add(&r,c->connector,c->conn_crtc,c->crtc);
+        add(&r,c->crtc,c->crtc_active,1); add(&r,c->crtc,c->crtc_mode,c->mode_blob);
+    }
     add_plane(&r,c->ui_plane,&c->ui,c->crtc,fb,c->width,c->height,c->width,c->height,1,set_z);
     if (c->video_plane) add_plane(&r,c->video_plane,&c->video,c->crtc,vfb,vw,vh,c->width,c->height,0,set_z);
-    a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET; a.count_objs = r.nobj;
+    a.flags = modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0; a.count_objs = r.nobj;
     a.objs_ptr = (uintptr_t)r.objects; a.count_props_ptr = (uintptr_t)r.counts;
     a.props_ptr = (uintptr_t)r.props; a.prop_values_ptr = (uintptr_t)r.values;
     return drmIoctl(c->card_fd, DRM_IOCTL_MODE_ATOMIC, &a) == 0;
@@ -318,9 +330,64 @@ static void close_handle(int fd, uint32_t handle)
 {
     if (handle) { struct drm_gem_close close_arg = { .handle = handle }; (void)drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg); }
 }
+
+static uint32_t get_or_add_ui_fb(struct rfx_display_ctx *c, struct gbm_bo *bo)
+{
+    for (unsigned i = 0; i < 8; ++i)
+        if (c->ui_fbs[i].bo == bo && c->ui_fbs[i].fb) return c->ui_fbs[i].fb;
+    unsigned slot, candidates;
+    for (candidates = 0; candidates < 8; ++candidates) {
+        slot = c->ui_fb_next++ % 8;
+        if (!c->ui_fbs[slot].fb || c->ui_fbs[slot].fb != c->front_fb) break;
+    }
+    if (candidates == 8) return 0;
+    int fd = gbm_bo_get_fd(bo);
+    uint32_t handles[4] = {0}, pitches[4] = {gbm_bo_get_stride(bo)}, offsets[4] = {0}, fb = 0;
+    if (fd < 0) return 0;
+    int rc = drmPrimeFDToHandle(c->card_fd, fd, &handles[0]);
+    close(fd);
+    if (rc) return 0;
+    rc = drmModeAddFB2(c->card_fd, c->width, c->height, c->ui_drm_format, handles, pitches, offsets, &fb, 0);
+    close_handle(c->card_fd, handles[0]);
+    if (rc) return 0;
+    if (c->ui_fbs[slot].fb) drmModeRmFB(c->card_fd, c->ui_fbs[slot].fb);
+    c->ui_fbs[slot].bo = bo; c->ui_fbs[slot].fb = fb;
+    return fb;
+}
+
+static uint32_t get_or_add_vid_fb(struct rfx_display_ctx *c, const rfx_video_frame_t *frame)
+{
+    for (unsigned i = 0; i < 8; ++i)
+        if (frame->dmabuf_epoch != 0 && c->vid_fbs[i].dmabuf_epoch == frame->dmabuf_epoch &&
+            c->vid_fbs[i].fb && c->vid_fbs[i].fd == frame->dmabuf_fd &&
+            c->vid_fbs[i].w == frame->width && c->vid_fbs[i].h == frame->height &&
+            c->vid_fbs[i].sy == frame->stride_y && c->vid_fbs[i].suv == frame->stride_uv &&
+            c->vid_fbs[i].ouv == frame->offset_uv) return c->vid_fbs[i].fb;
+    unsigned slot, candidates;
+    for (candidates = 0; candidates < 8; ++candidates) {
+        slot = c->vid_fb_next++ % 8;
+        if (!c->vid_fbs[slot].fb || c->vid_fbs[slot].fb != c->video_fb) break;
+    }
+    if (candidates == 8) return 0;
+    uint32_t handle = 0, fb = 0;
+    if (drmPrimeFDToHandle(c->card_fd, frame->dmabuf_fd, &handle)) return 0;
+    uint32_t handles[4] = {handle, handle, 0, 0};
+    uint32_t pitches[4] = {frame->stride_y, frame->stride_uv, 0, 0};
+    uint32_t offsets[4] = {0, frame->offset_uv, 0, 0};
+    int rc = drmModeAddFB2(c->card_fd, frame->width, frame->height, DRM_FORMAT_NV12, handles, pitches, offsets, &fb, 0);
+    close_handle(c->card_fd, handle);
+    if (rc) return 0;
+    if (c->vid_fbs[slot].fb) drmModeRmFB(c->card_fd, c->vid_fbs[slot].fb);
+    c->vid_fbs[slot].fd = frame->dmabuf_fd; c->vid_fbs[slot].w = frame->width;
+    c->vid_fbs[slot].h = frame->height; c->vid_fbs[slot].sy = frame->stride_y;
+    c->vid_fbs[slot].suv = frame->stride_uv; c->vid_fbs[slot].ouv = frame->offset_uv;
+    c->vid_fbs[slot].dmabuf_epoch = frame->dmabuf_epoch;
+    c->vid_fbs[slot].fb = fb;
+    return fb;
+}
 #endif
 
-#if defined(RFX_BACKEND_SDL3)
+#if defined(RFX_BACKEND_SDL3) && (defined(RFX_HAVE_PNG) || (defined(__linux__) && !defined(RFX_NO_PNG)))
 static SDL_Cursor *load_original_cursor(void)
 {
     const char *path = SDL_getenv("OPENREFLUX_CURSOR");
@@ -386,6 +453,7 @@ static void close_wayland(rfx_display_ctx_t *c)
 
 static bool open_wayland(rfx_display_ctx_t *c,int width,int height)
 {
+    c->vsync_paced = false; c->refresh_hz = 60.0f;
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR,"0");
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) return false;
     c->wayland_initialized = true;
@@ -418,21 +486,63 @@ bool rfx_display_init(rfx_display_ctx_t *c, int width, int height, bool headless
     if (!c || width <= 0 || height <= 0) return false;
     memset(c, 0, sizeof(*c)); c->headless = headless;
 #if defined(RFX_BACKEND_SDL3)
+    c->refresh_hz = 60.0f;
     if (!headless) {
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) goto fail;
         c->video_initialized = true;
+#if defined(__APPLE__)
+        if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG)) goto fail;
+#elif defined(_WIN32)
+        if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3)) goto fail;
+#else
         if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) ||
-            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) || !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)) goto fail;
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
+            !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)) goto fail;
+#endif
         SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
         if (SDL_GetHintBoolean("OPENREFLUX_FULLSCREEN", false))
             flags |= SDL_WINDOW_FULLSCREEN;
         c->window = SDL_CreateWindow("OpenReflux", width, height, flags);
-        if (!c->window || !(c->gl = SDL_GL_CreateContext(c->window)) || !SDL_GL_MakeCurrent(c->window, c->gl)) goto fail;
-        (void)SDL_GL_SetSwapInterval(1);
+        if (c->window) c->gl = SDL_GL_CreateContext(c->window);
+#if !defined(__APPLE__)
+        if (!c->window || !c->gl) {
+            if (c->window) SDL_DestroyWindow(c->window);
+            c->window = NULL;
+#if defined(_WIN32)
+            if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) ||
+                !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
+                !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)) goto fail;
+#else
+            if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE) ||
+                !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
+                !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3)) goto fail;
+#endif
+            c->window = SDL_CreateWindow("OpenReflux", width, height, flags);
+            if (c->window) c->gl = SDL_GL_CreateContext(c->window);
+        }
+#endif
+        if (!c->window || !c->gl || !SDL_GL_MakeCurrent(c->window, c->gl)) goto fail;
+        if (!rfx_gl_load()) goto fail;
+        if (!SDL_GL_SetSwapInterval(-1)) (void)SDL_GL_SetSwapInterval(1);
+        int interval = 0;
+        (void)SDL_GL_GetSwapInterval(&interval);
+        c->vsync_paced = (!headless && interval != 0);
+        SDL_DisplayID did = SDL_GetDisplayForWindow(c->window);
+        const SDL_DisplayMode *dm = did ? SDL_GetCurrentDisplayMode(did) : NULL;
+        if (dm && dm->refresh_rate > 1.0f) c->refresh_hz = dm->refresh_rate;
+#if defined(RFX_HAVE_PNG) || (defined(__linux__) && !defined(RFX_NO_PNG))
         c->original_cursor = load_original_cursor();
+#endif
     }
 #else
     c->card_fd = -1; c->render_fd = -1;
+    c->refresh_hz = 60.0f; c->vsync_paced = !headless;
+    for (unsigned i = 0; i < 8; ++i) { c->vid_fbs[i].fd = -1; c->ui_fbs[i].fb = 0; }
     c->egl_display = EGL_NO_DISPLAY; c->egl_context = EGL_NO_CONTEXT; c->egl_surface = EGL_NO_SURFACE;
     const char *wayland = getenv("WAYLAND_DISPLAY");
     if (!headless && wayland && *wayland) {
@@ -509,6 +619,23 @@ static void update_wayland_viewport(SDL_Window *window)
 }
 #endif
 
+void rfx_display_set_fullscreen(rfx_display_ctx_t *c, bool fullscreen)
+{
+#if defined(RFX_BACKEND_SDL3)
+    if (!c || !c->initialized || c->headless || !c->window) return;
+    (void)SDL_SetWindowFullscreen(c->window, fullscreen);
+    SDL_DisplayID did = SDL_GetDisplayForWindow(c->window);
+    const SDL_DisplayMode *dm = did ? SDL_GetCurrentDisplayMode(did) : NULL;
+    if (dm && dm->refresh_rate > 1.0f) c->refresh_hz = dm->refresh_rate;
+    int interval = 0;
+    (void)SDL_GL_GetSwapInterval(&interval);
+    c->vsync_paced = interval != 0;
+    update_sdl_viewport(c->window);
+#else
+    (void)c; (void)fullscreen;
+#endif
+}
+
 bool rfx_display_make_current(rfx_display_ctx_t *c)
 {
     if (!c || !c->initialized) return false;
@@ -545,35 +672,22 @@ bool rfx_display_present(rfx_display_ctx_t *c, const rfx_video_frame_t *frame)
     if (c->headless) return c->egl_display == EGL_NO_DISPLAY || eglSwapBuffers(c->egl_display, c->egl_surface) == EGL_TRUE;
     if (!eglSwapBuffers(c->egl_display, c->egl_surface)) return false;
     struct gbm_bo *bo = gbm_surface_lock_front_buffer(c->surface);
-    uint32_t fb = 0, vfb = 0, handle = 0;
     if (!bo) return false;
-    uint32_t handles[4] = {gbm_bo_get_handle(bo).u32, 0, 0, 0};
-    uint32_t pitches[4] = {gbm_bo_get_stride(bo), 0, 0, 0};
-    uint32_t offsets[4] = {0};
-    /* GBM runs on a different DRM device: import its DMA-BUF into meson. */
-    int fd = gbm_bo_get_fd(bo);
-    handles[0] = 0;
-    if (fd < 0 || drmPrimeFDToHandle(c->card_fd, fd, &handles[0]) != 0) { if (fd >= 0) close(fd); gbm_surface_release_buffer(c->surface, bo); return false; }
-    close(fd);
-    int rc = drmModeAddFB2(c->card_fd, c->width, c->height, c->ui_drm_format, handles, pitches, offsets, &fb, 0);
-    close_handle(c->card_fd, handles[0]);
-    if (rc) { gbm_surface_release_buffer(c->surface, bo); return false; }
-    if (c->video_plane && frame && frame->valid && frame->is_dmabuf && frame->dmabuf_fd >= 0 && frame->width && frame->height && frame->stride_y && frame->stride_uv &&
-        drmPrimeFDToHandle(c->card_fd, frame->dmabuf_fd, &handle) == 0) {
-        uint32_t vh[4] = {handle, handle, 0, 0};
-        uint32_t vp[4] = {frame->stride_y, frame->stride_uv, 0, 0};
-        uint32_t vo[4] = {0, frame->offset_uv, 0, 0};
-        (void)drmModeAddFB2(c->card_fd, frame->width, frame->height, DRM_FORMAT_NV12, vh, vp, vo, &vfb, 0);
-        close_handle(c->card_fd, handle); handle = 0;
-    }
-    bool ok = commit(c, fb, vfb, frame ? frame->width : 0, frame ? frame->height : 0, vfb != 0);
+    uint32_t fb = get_or_add_ui_fb(c, bo), vfb = 0;
+    if (!fb) { gbm_surface_release_buffer(c->surface, bo); return false; }
+    if (c->video_plane && frame && frame->valid && frame->is_dmabuf && frame->dmabuf_fd >= 0 &&
+        frame->width && frame->height && frame->stride_y && frame->stride_uv)
+        vfb = get_or_add_vid_fb(c, frame);
+    bool do_modeset = !c->modeset;
+    bool ok = commit(c, fb, vfb, frame ? frame->width : 0, frame ? frame->height : 0, vfb != 0, do_modeset);
+    if (!ok && !do_modeset)
+        ok = commit(c, fb, vfb, frame ? frame->width : 0, frame ? frame->height : 0, vfb != 0, true);
     if (!ok && vfb) {
-        drmModeRmFB(c->card_fd, vfb); vfb = 0;
-        ok = commit(c, fb, 0, 0, 0, false);
+        vfb = 0;
+        ok = commit(c, fb, 0, 0, 0, false, do_modeset);
+        if (!ok && !do_modeset) ok = commit(c, fb, 0, 0, 0, false, true);
     }
-    if (!ok) { drmModeRmFB(c->card_fd, fb); gbm_surface_release_buffer(c->surface, bo); c->underlay = false; return false; }
-    if (c->front_fb) drmModeRmFB(c->card_fd, c->front_fb);
-    if (c->video_fb) drmModeRmFB(c->card_fd, c->video_fb);
+    if (!ok) { gbm_surface_release_buffer(c->surface, bo); c->underlay = false; return false; }
     if (c->front) gbm_surface_release_buffer(c->surface, c->front);
     c->front = bo; c->front_fb = fb; c->video_fb = vfb;
     c->modeset = true; c->underlay = vfb != 0;
@@ -581,8 +695,11 @@ bool rfx_display_present(rfx_display_ctx_t *c, const rfx_video_frame_t *frame)
 #endif
 }
 
+bool rfx_display_is_headless(const rfx_display_ctx_t *c) { return c && c->headless; }
+
 void rfx_display_get_egl(const rfx_display_ctx_t *c, void **dpy, void **surf, void **ctx_out)
 {
+#if defined(__linux__)
 #if defined(RFX_BACKEND_SDL3)
     EGLDisplay d = EGL_NO_DISPLAY;
     EGLSurface s = EGL_NO_SURFACE;
@@ -606,6 +723,22 @@ void rfx_display_get_egl(const rfx_display_ctx_t *c, void **dpy, void **surf, vo
     if (dpy) *dpy = d;
     if (surf) *surf = s;
     if (ctx_out) *ctx_out = x;
+#else
+    (void)c;
+    if (dpy) *dpy = NULL;
+    if (surf) *surf = NULL;
+    if (ctx_out) *ctx_out = NULL;
+#endif
+}
+
+bool rfx_display_is_vsync_paced(const rfx_display_ctx_t *c)
+{
+    return c && c->initialized && c->vsync_paced;
+}
+
+float rfx_display_refresh_hz(const rfx_display_ctx_t *c)
+{
+    return (c && c->initialized && c->refresh_hz > 1.0f) ? c->refresh_hz : 60.0f;
 }
 
 bool rfx_display_is_underlay_active(const rfx_display_ctx_t *c)
@@ -643,9 +776,12 @@ void rfx_display_shutdown(rfx_display_ctx_t *c)
             a.count_props_ptr = (uintptr_t)r.counts; a.props_ptr = (uintptr_t)r.props; a.prop_values_ptr = (uintptr_t)r.values;
             (void)drmIoctl(c->card_fd, DRM_IOCTL_MODE_ATOMIC, &a);
         }
-        if (c->front_fb) drmModeRmFB(c->card_fd, c->front_fb);
-        if (c->video_fb) drmModeRmFB(c->card_fd, c->video_fb);
-            if (c->mode_blob) drmModeDestroyPropertyBlob(c->card_fd, c->mode_blob);
+        for (unsigned i = 0; i < 8; ++i) {
+            if (c->ui_fbs[i].fb) drmModeRmFB(c->card_fd, c->ui_fbs[i].fb);
+            if (c->vid_fbs[i].fb) drmModeRmFB(c->card_fd, c->vid_fbs[i].fb);
+            c->ui_fbs[i].fb = 0; c->vid_fbs[i].fb = 0;
+        }
+        if (c->mode_blob) drmModeDestroyPropertyBlob(c->card_fd, c->mode_blob);
         if (c->master) drmDropMaster(c->card_fd);
     }
     if (c->front && c->surface) gbm_surface_release_buffer(c->surface, c->front);

@@ -64,7 +64,8 @@ enum rfx_menu_page : uint8_t {
     RFX_MENU_LANGUAGE = 13,
     RFX_MENU_BAD_END_CHOICE = 14,
     RFX_MENU_RULE_SUGGEST = 15,
-    RFX_MENU_PROLOGUE_SKIP = 16
+    RFX_MENU_PROLOGUE_SKIP = 16,
+    RFX_MENU_AUDIO_VIDEO = 17
 };
 
 enum rfx_render_resolution : uint8_t {
@@ -294,6 +295,13 @@ typedef struct {
     enum rfx_render_resolution render_resolution;
 } rfx_game_menu_state_t;
 
+typedef struct {
+    uint8_t master_volume, bgm_volume, sfx_volume, voice_volume;
+    uint8_t fullscreen, bloom_enabled, rumble_enabled, show_fps;
+    uint8_t language_index, pad0, pad1, pad2;
+} rfx_host_settings_t;
+static_assert(sizeof(rfx_host_settings_t) == 12, "rfx_host_settings_t size");
+
 #define RFX_EXTRAS_REEL 7u
 typedef struct {
     uint8_t active, ending_id, ue_ending_idx, heading_kind;
@@ -378,6 +386,8 @@ enum rfx_status openreflux_ada_import_search_reference(const rfx_mmap_view_t *vi
 enum rfx_status openreflux_ada_query_search_offer(rfx_search_offer_ui_t *offer);
 enum rfx_status openreflux_ada_menu_pointer(uint8_t row, uint8_t action);
 enum rfx_status openreflux_ada_set_render_resolution(uint8_t resolution);
+enum rfx_status openreflux_ada_query_host_settings(rfx_host_settings_t *out);
+enum rfx_status openreflux_ada_set_host_settings(const rfx_host_settings_t *in);
 enum rfx_status openreflux_ada_load_snapshot(uint8_t slot);
 enum rfx_status openreflux_ada_resolve_video_slice(const rfx_video_cue_t *cue,
                                                    rfx_mmap_view_t *slice);

@@ -4,10 +4,11 @@ set -eu
 
 usage() {
     cat <<'HELP'
-Usage: install --engine-only | --pak FILE | --steam-dir DIR [options]
+Usage: install (--engine-only | --pak FILE | --steam-dir DIR | --auto-steam) [options]
   --engine-only              Install the engine, documentation and launchers
   --pak FILE                 Install an existing local RPK1 pack
   --steam-dir DIR            Build a pack from your Steam installation
+  --auto-steam               Find Steam automatically and build a pack
   --usmap FILE               Mapping for the installed game build
   --packer BIN               RefluxPack executable (default: package bin or PATH)
   --profile vim1s|1080p      Video profile for a new pack
@@ -130,10 +131,10 @@ launcher=1
 force=0
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --pak|--steam-dir|--engine-only)
-            [ -z "$mode" ] || die 'supply exactly one of --engine-only, --pak, or --steam-dir'
+        --pak|--steam-dir|--engine-only|--auto-steam)
+            [ -z "$mode" ] || die 'supply exactly one of --engine-only, --pak, --steam-dir, or --auto-steam'
             mode=$1
-            if [ "$mode" = --engine-only ]; then
+            if [ "$mode" = --engine-only ] || [ "$mode" = --auto-steam ]; then
                 shift
                 continue
             fi
@@ -162,12 +163,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-[ -n "$mode" ] || die 'supply exactly one of --engine-only, --pak, or --steam-dir'
+[ -n "$mode" ] || die 'supply exactly one of --engine-only, --pak, --steam-dir, or --auto-steam'
 case $ruleset in classic|extended) ;; *) die 'invalid --ruleset' ;; esac
 case $profile in ''|vim1s|1080p) ;; *) die 'invalid --profile' ;; esac
 case $codec in ''|h264|av1) ;; *) die 'invalid --video-codec' ;; esac
-if [ "$mode" != --steam-dir ] && [ -n "$usmap$packer$profile$codec" ]; then
-    die '--usmap, --packer, --profile and --video-codec require --steam-dir'
+if [ "$mode" != --steam-dir ] && [ "$mode" != --auto-steam ] && [ -n "$usmap$packer$profile$codec" ]; then
+    die '--usmap, --packer, --profile and --video-codec require --steam-dir or --auto-steam'
 fi
 
 PKG_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
@@ -180,8 +181,10 @@ case $mode in
     --pak)
         [ -f "$pak" ] && [ -r "$pak" ] || die '--pak requires a readable file'
         ;;
-    --steam-dir)
-        [ -d "$steam_dir" ] || die '--steam-dir requires a directory'
+    --steam-dir|--auto-steam)
+        if [ "$mode" = --steam-dir ]; then
+            [ -d "$steam_dir" ] || die '--steam-dir requires a directory'
+        fi
         if [ -n "$usmap" ]; then
             [ -f "$usmap" ] && [ -r "$usmap" ] || die '--usmap requires a readable file'
         fi
@@ -240,7 +243,11 @@ if [ "$mode" != --engine-only ]; then
     if [ "$mode" = --pak ]; then
         cat -- "$pak" > "$PAK_TMP"
     else
-        set -- --steam-dir "$steam_dir" --output "$PAK_TMP"
+        if [ "$mode" = --steam-dir ]; then
+            set -- --steam-dir "$steam_dir" --output "$PAK_TMP"
+        else
+            set -- --auto-steam --output "$PAK_TMP"
+        fi
         if [ -n "$usmap" ]; then set -- "$@" --usmap "$usmap"; fi
         if [ -n "$profile" ]; then set -- "$@" --profile "$profile"; fi
         if [ -n "$codec" ]; then set -- "$@" --video-codec "$codec"; fi

@@ -471,10 +471,10 @@ internal static class BarLayout
             }
         }
         assets.Add(new PackAsset(AssetKind.BarSceneLight, 0, "prologue-lighting.bin", 0, 0, path));
-        var selected = drawBatches.Select(group => group.Any(part => part.Surface.NormalTexture is not null)
+        var selected = drawBatches.Select(group => group.Any(part => part.Surface.NormalTexture is not null || part.Batch.Vertices.Any(vertex => vertex.ContactShadow))
             ? group.SelectMany(part => part.Batch.Vertices.Select(vertex =>
                 new BarEntrySurface.SurfaceVertex(vertex.Position, vertex.Normal,
-                    part.Surface.NormalTexture, part.Surface.NormalStrength))).ToArray()
+                    part.Surface.NormalTexture, part.Surface.NormalStrength, vertex.ContactShadow))).ToArray()
             : []).ToArray();
         if (BarEntrySurface.ImportSparse(provider, work, layout, selected, entry, openingOccluders, mobile) is { } surface)
             assets.Add(surface);

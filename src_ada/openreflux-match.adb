@@ -611,6 +611,7 @@ package body OpenReflux.Match is
       State.Card_Played_This_Turn := False;
       State.Player_Picks_Remaining := 1;
       State.Femme_Picks_Remaining := 1;
+      State.Femme_Defeat_Sealed := False;
    end Confirm_Shuffle;
 
    procedure Enter_Glass_Pick (State : in out Match_State) is
@@ -752,6 +753,91 @@ package body OpenReflux.Match is
       end if;
    end Play_Card;
 
+   procedure Refresh_Remaining_Effective_ABVs
+     (Effective_ABVs : in out Tray_ABV_Array; Base_ABVs : Tray_ABV_Array;
+      Ferment_Stacks : Ferment_Stack_Array; Count : Tray_Slot;
+      Consumed_Mask : U8; Multiplier : Positive) is
+   begin
+      for I in 1 .. Count loop
+         if (Consumed_Mask and Bit (I)) = 0 then
+            Effective_ABVs (I) :=
+              (if Base_ABVs (I) > 0
+               then ABV_Value'Min (99, Base_ABVs (I) * Multiplier + 2 * Ferment_Stacks (I))
+               else Base_ABVs (I));
+         end if;
+      end loop;
+   end Refresh_Remaining_Effective_ABVs;
+
+   function Greedy_Femme_Slot
+     (State : Match_State; Consumed_Mask : U8; Effective_ABVs : Tray_ABV_Array)
+      return Natural is
+      Slot : Natural := 0;
+      Best : Integer := Integer'First;
+   begin
+      for I in 1 .. State.Tray_Count loop
+         if State.Tray_Drinks (I) /= Drink_None
+           and then (Consumed_Mask and Bit (I)) = 0
+           and then Effective_ABVs (I) > Best
+         then
+            Best := Effective_ABVs (I);
+            Slot := I;
+         end if;
+      end loop;
+      return Slot;
+   end Greedy_Femme_Slot;
+
+   function Predict_Femme_Defeat_Sealed (State : Match_State) return Boolean is
+      Sim_Mask : U8 := State.Tray_Consumed_Mask;
+      --  On_Slot_Consumed updates both chemistry and base ABVs between picks.
+      Sim_Chem : Tray_Chemistry_State := State.Chemistry;
+      Sim_Base_ABVs : Tray_ABV_Array := State.Tray_Base_ABVs;
+      Sim_Eff_ABVs : Tray_ABV_Array := State.Tray_Effective_ABVs;
+      Upcoming_Femme : Integer := 0;
+      Upcoming_Player_Splash : Integer := 0;
+      Slot, Coins, Splash : Natural;
+      Threshold : constant Integer := State.Femme_Max
+        + (if Has_Rule (State, Rule_Last_Call) then Overkill_Offset else 0);
+   begin
+      if State.Outcome /= Outcome_Ongoing or else State.Player_Picks_Remaining /= 0
+        or else State.Femme_Picks_Remaining = 0
+        or else not ((State.Config.Story_Stage = 4 and then State.Config.Round_Index = 2)
+                     or else (State.Config.Story_Stage = 5 and then State.Config.Round_Index = 98))
+        or else Has_Rule (State, Rule_Demons_Decree)
+      then
+         return False;
+      end if;
+
+      for Pick in 1 .. State.Femme_Picks_Remaining loop
+         Slot := Greedy_Femme_Slot (State, Sim_Mask, Sim_Eff_ABVs);
+         exit when Slot = 0;
+         Upcoming_Femme := Upcoming_Femme + Sim_Eff_ABVs (Slot);
+         On_Slot_Consumed (Slot, State.Tray_Drinks, Sim_Base_ABVs, State.Tray_Count,
+                           Extended (State), False, Sim_Chem, Coins, Splash);
+         Upcoming_Player_Splash := Upcoming_Player_Splash
+           + Integer'Max (0, Splash - Stopper_Splash_Reduction (State.Config.Relics));
+         Sim_Mask := Sim_Mask or Bit (Slot);
+         Refresh_Remaining_Effective_ABVs
+           (Sim_Eff_ABVs, Sim_Base_ABVs, Sim_Chem.Ferment_Stacks, State.Tray_Count,
+            Sim_Mask, Coin_Multiplier (State));
+      end loop;
+
+      return State.Player_Intox + Upcoming_Player_Splash < State.Player_Max
+        and then Integer'Max (0, State.Femme_Intox + Upcoming_Femme) >= Threshold;
+   end Predict_Femme_Defeat_Sealed;
+
+   function Femme_Cheers_Cue (State : Match_State) return Interfaces.Unsigned_32 is
+      Stage : constant Natural := Natural'Max (1, Natural'Min (5, State.Config.Story_Stage));
+   begin
+      if Stage = 4 or else (Stage = 5 and then State.Config.Round_Index mod 10 = 9) then
+         return 514;
+      elsif (Stage in 2 .. 3 and then State.Femme_Intox >= 27)
+        or else (Stage = 5 and then State.Femme_Intox >= 36)
+      then
+         return 13;
+      end if;
+      return 6;
+   end Femme_Cheers_Cue;
+
    procedure Pick_Player_Glass
      (State : in out Match_State; RNG : in out Random.RNG_State; Slot : Tray_Slot)
    is
@@ -808,7 +894,8 @@ package body OpenReflux.Match is
       elsif State.Outcome /= Outcome_Ongoing then
          State.Active_Clip_Id := 10;
       else
-         State.Active_Clip_Id := 6;
+         State.Femme_Defeat_Sealed := Predict_Femme_Defeat_Sealed (State);
+         State.Active_Clip_Id := (if State.Femme_Defeat_Sealed then 515 else Femme_Cheers_Cue (State));
       end if;
       if State.Outcome = Outcome_Ongoing and then State.Player_Picks_Remaining = 0 then
          State.Phase := Phase_Resolution_And_Rules;
@@ -823,25 +910,33 @@ package body OpenReflux.Match is
       if Rule = Rule_Astaquila then State.Femme_Intox := State.Femme_Intox / 2; end if;
    end Install_Rule;
 
-   function Femme_Drink_Cue (State : Match_State; Strong : Boolean)
-                            return Interfaces.Unsigned_32 is
-      Stage : constant Positive := State.Config.Story_Stage;
+   function Femme_Drink_Cue
+     (Stage : Positive; Round_Index, Intox : Natural; Strong, Defeat_Sealed : Boolean)
+      return Interfaces.Unsigned_32
+   is
+      Stage_C : constant Natural := Natural'Max (1, Natural'Min (5, Stage));
    begin
-      -- A, B and C are the source media families in the installed game.
-      if Stage = 4 or else (Stage = 5 and then (State.Config.Round_Index + 1) mod 10 = 0) then
+      if Defeat_Sealed then
+         return 260;
+      elsif Stage_C = 4 or else (Stage_C = 5 and then Round_Index mod 10 = 9) then
          return (if Strong then 260 else 259);
-      elsif (Stage in 2 .. 3 and then State.Femme_Intox >= 27)
-        or else (Stage = 5 and then State.Femme_Intox >= 36)
+      elsif (Stage_C in 2 .. 3 and then Intox >= 27)
+        or else (Stage_C = 5 and then Intox >= 36)
       then
          return (if Strong then 258 else 257);
       end if;
       return (if Strong then 256 else 7);
    end Femme_Drink_Cue;
 
+   function Femme_Drink_Cue (State : Match_State; Strong : Boolean)
+                            return Interfaces.Unsigned_32 is
+     (Femme_Drink_Cue (State.Config.Story_Stage, State.Config.Round_Index,
+                       State.Femme_Pre_Drink_Intox, Strong, State.Femme_Defeat_Sealed));
+
    procedure Step_Femme_Turn
      (State : in out Match_State; RNG : in out Random.RNG_State; Strong_Min : Positive := 4) is
-      Slot : Tray_Slot := 1;
-      Best : Integer := Integer'First;
+      Pre_Intox : constant Natural := State.Femme_Intox;
+      Slot : Tray_Slot;
       Coins, Splash : Natural;
       Value : Integer;
       Total : Integer := 0;
@@ -854,12 +949,7 @@ package body OpenReflux.Match is
          elsif State.Config.PvP_Femme_Controlled then
             return;
          else
-            Best := Integer'First;
-            for I in 1 .. State.Tray_Count loop
-               if Available (State, I) and then State.Tray_Effective_ABVs (I) > Best then
-                  Best := State.Tray_Effective_ABVs (I); Slot := I;
-               end if;
-            end loop;
+            Slot := Greedy_Femme_Slot (State, State.Tray_Consumed_Mask, State.Tray_Effective_ABVs);
          end if;
          State.Pending_Femme_Slot := 0;
          Value := State.Tray_Effective_ABVs (Slot);
@@ -874,12 +964,21 @@ package body OpenReflux.Match is
          end if;
          Total := Total + Value;
          State.Round_Femme_ABV := State.Round_Femme_ABV + Value;
-         State.Femme_Drink_Clip := Femme_Drink_Cue (State, Strong => Total >= Strong_Min);
+         State.Femme_Pre_Drink_Intox := Pre_Intox;
+         State.Femme_Drink_Strong := Total >= Strong_Min;
+         State.Femme_Drink_Clip := Femme_Drink_Cue
+           (State.Config.Story_Stage, State.Config.Round_Index, Pre_Intox,
+            State.Femme_Drink_Strong, State.Femme_Defeat_Sealed);
          State.Femme_Drink_ABV := Total;
          State.Femme_Drink_Serial := State.Femme_Drink_Serial + 1;
          State.Active_Clip_Id := 0;
          State.Tray_Consumed_Mask := State.Tray_Consumed_Mask or Bit (Slot);
          State.Femme_Picks_Remaining := State.Femme_Picks_Remaining - 1;
+         if State.Femme_Picks_Remaining > 0 then
+            Refresh_Remaining_Effective_ABVs
+              (State.Tray_Effective_ABVs, State.Tray_Base_ABVs, State.Chemistry.Ferment_Stacks,
+               State.Tray_Count, State.Tray_Consumed_Mask, Coin_Multiplier (State));
+         end if;
          Gauge_Add := (if Has_Rule (State, Rule_Triple) then 3 elsif Has_Rule (State, Rule_Double) then 2 else 1);
          Gauge_Add := Gauge_Add + (State.Gauge_Fraction + (if Value = 1 then Femme_Gauge_Bonus_Percent (State.Config.Seals) else 0)) / 100;
          State.Gauge_Fraction := (State.Gauge_Fraction + (if Value = 1 then Femme_Gauge_Bonus_Percent (State.Config.Seals) else 0)) mod 100;

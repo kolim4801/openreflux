@@ -2,12 +2,98 @@
 #define _GNU_SOURCE
 #endif
 #include "rfx_platform.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <io.h>
+#include <direct.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+static bool utf8_to_wide(const char *path, wchar_t *out, int cap)
+{
+    return path && *path && out && cap > 0 &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, cap) > 0;
+}
+
+bool rfx_mmap_open_ro(const char *path, rfx_mapped_file_t *out)
+{
+    if (!out) return false;
+    *out = (rfx_mapped_file_t){ .fd = -1 };
+    wchar_t wpath[PATH_MAX];
+    if (!utf8_to_wide(path, wpath, PATH_MAX)) return false;
+    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
+        (uintmax_t)size.QuadPart > SIZE_MAX) {
+        CloseHandle(file); return false;
+    }
+    HANDLE map = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!map) { CloseHandle(file); return false; }
+    void *data = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    if (!data) { CloseHandle(map); CloseHandle(file); return false; }
+    *out = (rfx_mapped_file_t){ .data = data, .size = (size_t)size.QuadPart,
+                                .fd = -1, .win_file = file, .win_map = map };
+    return true;
+}
+
+void rfx_mmap_close(rfx_mapped_file_t *f)
+{
+    if (!f) return;
+    if (f->data) UnmapViewOfFile(f->data);
+    if (f->win_map) CloseHandle(f->win_map);
+    if (f->win_file) CloseHandle(f->win_file);
+    *f = (rfx_mapped_file_t){ .fd = -1 };
+}
+
+void rfx_mmap_release_cold_pages(const rfx_mapped_file_t *f) { (void)f; }
+void rfx_mmap_prefetch(const void *addr, size_t len) { (void)addr; (void)len; }
+
+static bool publish_file(const char *path, const uint8_t *buf, size_t len, bool new_file)
+{
+    if (!path || !*path || !buf || !len) return false;
+    char tmp[4096];
+    wchar_t wpath[PATH_MAX], wtmp[PATH_MAX];
+    if (!utf8_to_wide(path, wpath, PATH_MAX)) return false;
+    static atomic_uint counter;
+    HANDLE file;
+    for (;;) {
+        unsigned value = atomic_fetch_add_explicit(&counter, 1U, memory_order_relaxed) + 1U;
+        int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu.%u", path,
+                         (unsigned long)GetCurrentProcessId(), value);
+        if (n < 0 || (size_t)n >= sizeof tmp) return false;
+        if (!utf8_to_wide(tmp, wtmp, PATH_MAX)) return false;
+        file = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) break;
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return false;
+    }
+    size_t pos = 0;
+    bool ok = true;
+    while (pos < len) {
+        DWORD count = len - pos > (size_t)UINT32_MAX ? UINT32_MAX : (DWORD)(len - pos);
+        DWORD written = 0;
+        if (!WriteFile(file, buf + pos, count, &written, NULL) || !written) { ok = false; break; }
+        pos += written;
+    }
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    if (ok && !MoveFileExW(wtmp, wpath, new_file ? 0 : MOVEFILE_REPLACE_EXISTING)) ok = false;
+    if (!ok) DeleteFileW(wtmp);
+    return ok;
+}
+
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -41,6 +127,34 @@ void rfx_mmap_close(rfx_mapped_file_t *f)
     if (f->data && f->size) munmap((void *)f->data, f->size);
     if (f->fd >= 0) close(f->fd);
     *f = (rfx_mapped_file_t){ .fd = -1 };
+}
+
+void rfx_mmap_release_cold_pages(const rfx_mapped_file_t *f)
+{
+    if (f && f->data && f->size)
+#if defined(__APPLE__)
+        (void)posix_madvise((void *)f->data, f->size, POSIX_MADV_DONTNEED);
+#else
+        (void)madvise((void *)f->data, f->size, MADV_DONTNEED);
+#endif
+}
+
+void rfx_mmap_prefetch(const void *addr, size_t len)
+{
+    if (!addr || !len) return;
+    const uintptr_t mask = 4095;
+    const uintptr_t start = (uintptr_t)addr;
+    const uintptr_t page = start & ~mask;
+    if (len > UINTPTR_MAX - start) return;
+    const uintptr_t end = start + len;
+    if (end > UINTPTR_MAX - mask) return;
+    const uintptr_t span = ((end + mask) & ~mask) - page;
+    if (span > SIZE_MAX) return;
+#if defined(__APPLE__)
+    (void)posix_madvise((void *)page, (size_t)span, POSIX_MADV_WILLNEED);
+#else
+    (void)madvise((void *)page, (size_t)span, MADV_WILLNEED);
+#endif
 }
 
 static bool publish_file(const char *path, const uint8_t *buf, size_t len, bool new_file)
@@ -77,7 +191,15 @@ static bool publish_file(const char *path, const uint8_t *buf, size_t len, bool 
     if (ok && fsync(fd) < 0) ok = false;
     if (close(fd) < 0) ok = false;
     if (ok) {
-        int published = new_file ? renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE) : rename(tmp, path);
+        int published;
+#if defined(__linux__)
+        published = new_file ? renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE) : rename(tmp, path);
+#else
+        if (new_file) {
+            published = link(tmp, path);
+            if (published == 0 && unlink(tmp) < 0) published = -1;
+        } else published = rename(tmp, path);
+#endif
         if (published < 0) ok = false;
     }
     if (ok && fsync(dfd) < 0) ok = false;
@@ -85,6 +207,8 @@ static bool publish_file(const char *path, const uint8_t *buf, size_t len, bool 
     if (close(dfd) < 0) ok = false;
     return ok;
 }
+
+#endif
 
 bool rfx_atomic_write_file(const char *path, const uint8_t *buf, size_t len)
 {
@@ -105,6 +229,29 @@ bool rfx_load_save_blob(const char *path, uint8_t *out_buf, size_t cap, size_t *
 {
     if (out_len) *out_len = 0;
     if (!path || !out_buf || !out_len) return false;
+#if defined(_WIN32)
+    wchar_t wpath[PATH_MAX];
+    if (!utf8_to_wide(path, wpath, PATH_MAX)) return false;
+    HANDLE file = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    size_t pos = 0;
+    bool ok = true;
+    for (;;) {
+        uint8_t extra;
+        void *dst = pos < cap ? out_buf + pos : &extra;
+        size_t remaining = pos < cap ? cap - pos : 1;
+        DWORD count = remaining > (size_t)UINT32_MAX ? UINT32_MAX : (DWORD)remaining;
+        DWORD n = 0;
+        if (!ReadFile(file, dst, count, &n, NULL)) { ok = false; break; }
+        if (!n) break;
+        if (pos == cap) { ok = false; break; }
+        pos += n;
+    }
+    if (!CloseHandle(file)) ok = false;
+    if (ok) *out_len = pos;
+    return ok;
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     size_t pos = 0;
@@ -124,4 +271,5 @@ bool rfx_load_save_blob(const char *path, uint8_t *out_buf, size_t cap, size_t *
     if (close(fd) < 0) ok = false;
     if (ok) *out_len = pos;
     return ok;
+#endif
 }

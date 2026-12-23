@@ -126,7 +126,7 @@ vec3 entry_surface(vec3 lit, vec3 albedo) {
     vec3 dx = dFdx(v_pos), dy = dFdy(v_pos);
     vec2 ux = dFdx(v_uv), uy = dFdy(v_uv);
     bool relief_only = u_entry_detail == 2;
-    if (relief_only && v_surface_layer < 0) return lit;
+    if (relief_only && v_surface_layer < 0) return lit * (1.0 - 0.72 * v_entry_light.w);
     vec3 n = normalize(v_entry_normal);
     vec3 lamp = normalize(v_entry_light.xyz);
     float determinant = ux.x * uy.y - uy.x * ux.y;

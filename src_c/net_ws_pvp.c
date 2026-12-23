@@ -1,17 +1,41 @@
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SOCKET rfx_sock_t;
+#define RFX_INVALID_SOCKET INVALID_SOCKET
+#define rfx_close_socket closesocket
+#define strcasecmp _stricmp
+#define strncasecmp _strnicmp
+#define RFX_SEND_FLAGS 0
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/epoll.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <strings.h>
+typedef int rfx_sock_t;
+#define RFX_INVALID_SOCKET (-1)
+#define rfx_close_socket close
+#if defined(__APPLE__)
+#define RFX_SEND_FLAGS 0
+#else
+#define RFX_SEND_FLAGS MSG_NOSIGNAL
+#endif
+#endif
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 #include "rfx_platform.h"
 #include "openreflux_bridge.h"
@@ -26,7 +50,7 @@ static const unsigned char rfx_femme_ctrl_html[] = {
 
 enum { MAX_CLIENTS = 8, RX_SIZE = 2048, TX_SIZE = 4096, CMD_CAP = 256 };
 typedef struct {
-    int fd;
+    rfx_sock_t fd;
     unsigned char rx_buf[RX_SIZE], tx_buf[TX_SIZE];
     size_t rx_len, tx_off, tx_len, http_body_off;
     uint64_t last_hash;
@@ -36,7 +60,7 @@ typedef struct {
     bool websocket, http_body, closing, authenticated, auth_pending, has_last_hash;
 } client_t;
 struct rfx_pvp_net_ctx {
-    int listen_fd, epoll_fd;
+    rfx_sock_t listen_fd;
     client_t clients[MAX_CLIENTS];
     rfx_pvp_cmd_t cmd_ring[CMD_CAP];
     size_t cmd_head, cmd_count;
@@ -53,42 +77,71 @@ static bool enqueue(rfx_pvp_net_ctx_t *ctx, rfx_pvp_cmd_t cmd) {
 }
 static bool seat_owned(const rfx_pvp_net_ctx_t *ctx, size_t except, uint8_t seat) {
     for (size_t i = 0; i < MAX_CLIENTS; ++i)
-        if (i != except && ctx->clients[i].fd >= 0 && ctx->clients[i].authenticated && ctx->clients[i].seat_id == seat) return true;
+        if (i != except && ctx->clients[i].fd != RFX_INVALID_SOCKET && ctx->clients[i].authenticated && ctx->clients[i].seat_id == seat) return true;
     return false;
 }
 static void close_client(rfx_pvp_net_ctx_t *ctx, size_t i) {
     client_t *c = &ctx->clients[i];
-    if (c->fd < 0) return;
+    if (c->fd == RFX_INVALID_SOCKET) return;
     bool notify = c->authenticated && !seat_owned(ctx, i, c->seat_id);
     bool notify_pending = c->auth_pending && !seat_owned(ctx, i, c->pending_seat);
     uint8_t seat = c->seat_id;
     uint8_t pending_seat = c->pending_seat;
-    (void)epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, c->fd, NULL);
-    (void)close(c->fd);
-    memset(c, 0, sizeof *c); c->fd = -1;
+    (void)rfx_close_socket(c->fd);
+    memset(c, 0, sizeof *c); c->fd = RFX_INVALID_SOCKET;
     if (notify) (void)enqueue(ctx, (rfx_pvp_cmd_t){.msg_type = 5, .seat_id = seat});
     if (notify_pending && (!notify || pending_seat != seat))
         (void)enqueue(ctx, (rfx_pvp_cmd_t){.msg_type = 5, .seat_id = pending_seat});
 }
 static int64_t monotonic_ms(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER counter, frequency;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter)) return -1;
+    return (counter.QuadPart / frequency.QuadPart) * 1000 +
+           (counter.QuadPart % frequency.QuadPart) * 1000 / frequency.QuadPart;
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 static void expire_unauthenticated(rfx_pvp_net_ctx_t *ctx) {
     int64_t now = monotonic_ms();
     if (now < 0) return;
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         client_t *c = &ctx->clients[i];
-        if (c->fd >= 0 && !c->authenticated && !c->http_body && now - c->connect_ms > 10000)
+        if (c->fd != RFX_INVALID_SOCKET && !c->authenticated && !c->http_body && now - c->connect_ms > 10000)
             close_client(ctx, i);
     }
 }
-static bool update_events(rfx_pvp_net_ctx_t *ctx, size_t i) {
-    client_t *c = &ctx->clients[i];
-    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP, .data.u32 = (uint32_t)i + 1U};
-    if (c->tx_off < c->tx_len || c->http_body) ev.events |= EPOLLOUT;
-    return epoll_ctl(ctx->epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) == 0;
+static bool socket_interrupted(void) {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAEINTR;
+#else
+    return errno == EINTR;
+#endif
+}
+static bool socket_would_block(void) {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+static bool prepare_socket(rfx_sock_t fd) {
+#if defined(_WIN32)
+    u_long mode = 1;
+    return ioctlsocket(fd, FIONBIO, &mode) == 0;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return false;
+#if defined(__APPLE__)
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) return false;
+#endif
+    return true;
+#endif
 }
 static bool queue_bytes(client_t *c, const void *buf, size_t len) {
     if (c->tx_off) {
@@ -117,14 +170,12 @@ static bool flush_client(rfx_pvp_net_ctx_t *ctx, size_t i) {
         } else {
             c->tx_off = c->tx_len = 0; c->http_body = false;
             if (c->closing) { close_client(ctx, i); return false; }
-            if (!update_events(ctx, i)) { close_client(ctx, i); return false; }
             return true;
         }
-        ssize_t n = send(c->fd, p, len, MSG_NOSIGNAL);
+        int n = send(c->fd, (const char *)p, (int)len, RFX_SEND_FLAGS);
         if (n > 0) { if (c->tx_off < c->tx_len) c->tx_off += (size_t)n; else c->http_body_off += (size_t)n; continue; }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!update_events(ctx, i)) { close_client(ctx, i); return false; }
+        if (n < 0 && socket_interrupted()) continue;
+        if (n < 0 && (socket_would_block())) {
             return true;
         }
         close_client(ctx, i); return false;
@@ -252,7 +303,7 @@ static void parse_ws_cmd(rfx_pvp_net_ctx_t *ctx, size_t idx, const char *p, size
         if (!(seen&2U) || pin>9999U || c->authenticated || c->auth_pending) return;
         bool busy = seat_owned(ctx,idx,(uint8_t)seat);
         for (size_t j=0;j<MAX_CLIENTS;++j)
-            if (j!=idx && ctx->clients[j].fd>=0 && ctx->clients[j].auth_pending && ctx->clients[j].pending_seat==seat) busy=true;
+            if (j!=idx && ctx->clients[j].fd!=RFX_INVALID_SOCKET && ctx->clients[j].auth_pending && ctx->clients[j].pending_seat==seat) busy=true;
         if (busy) {
             static const char error[]="{\"t\":\"ERR\",\"code\":\"SEAT_BUSY\"}";
             if (!ws_frame(c,1,error,sizeof error-1)) close_client(ctx,idx);
@@ -292,7 +343,7 @@ static bool process_rx(rfx_pvp_net_ctx_t *ctx, size_t i) {
         if (op==1) parse_ws_cmd(ctx,i,(const char *)payload,n);
         else if (op==8) { if (n==1 || !ws_frame(c,8,payload,n)) return false; c->closing=true; }
         else if (op==9 && !ws_frame(c,10,payload,n)) return false;
-        if (c->fd<0) return false;
+        if (c->fd==RFX_INVALID_SOCKET) return false;
         size_t used=h+4+n; memmove(b,b+used,c->rx_len-used); c->rx_len-=used;
     }
     return true;
@@ -301,79 +352,99 @@ static void read_client(rfx_pvp_net_ctx_t *ctx, size_t i) {
     client_t *c=&ctx->clients[i];
     for (unsigned reads=0; reads<4 && !c->closing && ctx->cmd_count<CMD_CAP-MAX_CLIENTS; ++reads) {
         if (c->rx_len==sizeof c->rx_buf) { close_client(ctx,i); return; }
-        ssize_t n=recv(c->fd,c->rx_buf+c->rx_len,sizeof c->rx_buf-c->rx_len,0);
+        int n=recv(c->fd,(char *)c->rx_buf+c->rx_len,(int)(sizeof c->rx_buf-c->rx_len),0);
         if (n>0) { c->rx_len+=(size_t)n; if (!process_rx(ctx,i)) { close_client(ctx,i); return; } continue; }
         if (n==0) { close_client(ctx,i); return; }
-        if (errno==EINTR) continue;
-        if (errno==EAGAIN || errno==EWOULDBLOCK) break;
+        if (socket_interrupted()) continue;
+        if (socket_would_block()) break;
         close_client(ctx,i); return;
     }
-    if (c->fd>=0) (void)flush_client(ctx,i);
+    if (c->fd!=RFX_INVALID_SOCKET) (void)flush_client(ctx,i);
 }
 bool rfx_pvp_net_init(rfx_pvp_net_ctx_t *ctx, uint16_t port, bool headless) {
     (void)headless; if (!ctx) return false;
-    memset(ctx,0,sizeof *ctx); ctx->listen_fd=ctx->epoll_fd=-1;
-    for (size_t i=0;i<MAX_CLIENTS;++i) ctx->clients[i].fd=-1;
-    ctx->listen_fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
-    if (ctx->listen_fd<0) goto fail;
+    memset(ctx,0,sizeof *ctx); ctx->listen_fd=RFX_INVALID_SOCKET;
+    for (size_t i=0;i<MAX_CLIENTS;++i) ctx->clients[i].fd=RFX_INVALID_SOCKET;
+#if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+#endif
+    ctx->listen_fd=socket(AF_INET,SOCK_STREAM,0);
+    if (ctx->listen_fd==RFX_INVALID_SOCKET || !prepare_socket(ctx->listen_fd)) goto fail;
     int one=1;
-    if (setsockopt(ctx->listen_fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one)<0) goto fail;
+#if defined(_WIN32)
+    if (setsockopt(ctx->listen_fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(const char *)&one,sizeof one)<0) goto fail;
+#else
+    if (setsockopt(ctx->listen_fd,SOL_SOCKET,SO_REUSEADDR,(const char *)&one,sizeof one)<0) goto fail;
+#endif
     struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(port),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
     if (bind(ctx->listen_fd,(struct sockaddr *)&addr,sizeof addr)<0 || listen(ctx->listen_fd,16)<0) goto fail;
-    ctx->epoll_fd=epoll_create1(EPOLL_CLOEXEC); if (ctx->epoll_fd<0) goto fail;
-    struct epoll_event ev={.events=EPOLLIN,.data.u32=0};
-    if (epoll_ctl(ctx->epoll_fd,EPOLL_CTL_ADD,ctx->listen_fd,&ev)<0) goto fail;
     return true;
 fail:
-    if (ctx->epoll_fd>=0) close(ctx->epoll_fd);
-    if (ctx->listen_fd>=0) close(ctx->listen_fd);
-    ctx->epoll_fd=ctx->listen_fd=-1; return false;
+    if (ctx->listen_fd!=RFX_INVALID_SOCKET) rfx_close_socket(ctx->listen_fd);
+    ctx->listen_fd=RFX_INVALID_SOCKET;
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+    return false;
 }
 static void accept_clients(rfx_pvp_net_ctx_t *ctx) {
     for (unsigned accepted=0; accepted<8;) {
-        int fd=accept(ctx->listen_fd,NULL,NULL);
-        if (fd<0) { if (errno==EINTR) continue; return; }
+        rfx_sock_t fd=accept(ctx->listen_fd,NULL,NULL);
+        if (fd==RFX_INVALID_SOCKET) { if (socket_interrupted()) continue; return; }
         ++accepted;
         int64_t connect_ms=monotonic_ms();
-        if (connect_ms<0) { close(fd); continue; }
-        size_t i=0; while (i<MAX_CLIENTS && ctx->clients[i].fd>=0) ++i;
-        if (i==MAX_CLIENTS || fcntl(fd,F_SETFL,O_NONBLOCK)<0 || fcntl(fd,F_SETFD,FD_CLOEXEC)<0) { close(fd); continue; }
+        if (connect_ms<0) { rfx_close_socket(fd); continue; }
+        size_t i=0; while (i<MAX_CLIENTS && ctx->clients[i].fd!=RFX_INVALID_SOCKET) ++i;
+        if (i==MAX_CLIENTS || !prepare_socket(fd)) { rfx_close_socket(fd); continue; }
         client_t *c=&ctx->clients[i]; memset(c,0,sizeof *c); c->fd=fd; c->connect_ms=connect_ms;
-        struct epoll_event ev={.events=EPOLLIN|EPOLLRDHUP,.data.u32=(uint32_t)i+1U};
-        if (epoll_ctl(ctx->epoll_fd,EPOLL_CTL_ADD,fd,&ev)<0) { close(fd); c->fd=-1; }
     }
 }
 bool rfx_pvp_net_poll(rfx_pvp_net_ctx_t *ctx, rfx_pvp_cmd_t *out_cmd) {
-    if (!ctx || !out_cmd || ctx->epoll_fd<0) return false;
+    if (!ctx || !out_cmd || ctx->listen_fd==RFX_INVALID_SOCKET) return false;
     expire_unauthenticated(ctx);
     if (!ctx->cmd_count) {
         for (size_t i=0;i<MAX_CLIENTS;++i) {
             client_t *c=&ctx->clients[i];
-            if (c->fd>=0 && c->websocket && c->rx_len) {
+            if (c->fd!=RFX_INVALID_SOCKET && c->websocket && c->rx_len) {
                 if (!process_rx(ctx,i)) close_client(ctx,i);
-                else if (c->fd>=0) (void)flush_client(ctx,i);
+                else if (c->fd!=RFX_INVALID_SOCKET) (void)flush_client(ctx,i);
             }
         }
     }
     if (!ctx->cmd_count) {
-        struct epoll_event events[MAX_CLIENTS+1]; int n=epoll_wait(ctx->epoll_fd,events,MAX_CLIENTS+1,0);
-        for (int j=0;j<n;++j) {
-            if (!events[j].data.u32) { accept_clients(ctx); continue; }
-            size_t i=events[j].data.u32-1U; if (i>=MAX_CLIENTS || ctx->clients[i].fd<0) continue;
-            uint32_t e=events[j].events;
-            if (e&(EPOLLERR|EPOLLHUP|EPOLLRDHUP)) { close_client(ctx,i); continue; }
-            if (e&EPOLLIN) read_client(ctx,i);
-            if (ctx->clients[i].fd>=0 && (e&EPOLLOUT)) (void)flush_client(ctx,i);
+        struct pollfd pfds[MAX_CLIENTS+1];
+        pfds[0]=(struct pollfd){.fd=ctx->listen_fd,.events=POLLIN};
+        for (size_t i=0;i<MAX_CLIENTS;++i) {
+            client_t *c=&ctx->clients[i];
+            pfds[i+1]=(struct pollfd){.fd=c->fd,.events=POLLIN};
+            if (c->tx_off<c->tx_len || c->http_body) pfds[i+1].events|=POLLOUT;
+        }
+#if defined(_WIN32)
+        int n=WSAPoll(pfds,MAX_CLIENTS+1,0);
+#else
+        int n=poll(pfds,MAX_CLIENTS+1,0);
+#endif
+        if (n>0) {
+            /* Process the snapshot before accepting sockets that could reuse a slot. */
+            for (size_t i=0;i<MAX_CLIENTS;++i) {
+                short e=pfds[i+1].revents;
+                if (ctx->clients[i].fd==RFX_INVALID_SOCKET) continue;
+                if (e&(POLLERR|POLLHUP|POLLNVAL)) { close_client(ctx,i); continue; }
+                if (e&POLLIN) read_client(ctx,i);
+                if (ctx->clients[i].fd!=RFX_INVALID_SOCKET && (e&POLLOUT)) (void)flush_client(ctx,i);
+            }
+            if (pfds[0].revents&POLLIN) accept_clients(ctx);
         }
     }
     if (!ctx->cmd_count) return false;
     *out_cmd=ctx->cmd_ring[ctx->cmd_head]; ctx->cmd_head=(ctx->cmd_head+1)%CMD_CAP; --ctx->cmd_count; return true;
 }
 void rfx_pvp_net_broadcast_state(rfx_pvp_net_ctx_t *ctx, uint8_t connected_mask) {
-    if (!ctx || ctx->epoll_fd<0) return;
+    if (!ctx || ctx->listen_fd==RFX_INVALID_SOCKET) return;
     expire_unauthenticated(ctx);
     for (size_t i=0;i<MAX_CLIENTS;++i) {
-        client_t *c=&ctx->clients[i]; if (c->fd<0) continue;
+        client_t *c=&ctx->clients[i]; if (c->fd==RFX_INVALID_SOCKET) continue;
         if (c->auth_pending) {
             if ((connected_mask & (1U<<(c->pending_seat-1U))) && !seat_owned(ctx,i,c->pending_seat)) {
                 c->authenticated=true; c->seat_id=c->pending_seat; c->auth_pending=false; c->has_last_hash=false;
@@ -396,12 +467,16 @@ void rfx_pvp_net_broadcast_state(rfx_pvp_net_ctx_t *ctx, uint8_t connected_mask)
     }
 }
 uint32_t rfx_pvp_net_active_clients(const rfx_pvp_net_ctx_t *ctx) {
-    uint32_t n=0; if (ctx) for (size_t i=0;i<MAX_CLIENTS;++i) if (ctx->clients[i].fd>=0) ++n; return n;
+    uint32_t n=0; if (ctx) for (size_t i=0;i<MAX_CLIENTS;++i) if (ctx->clients[i].fd!=RFX_INVALID_SOCKET) ++n; return n;
 }
 void rfx_pvp_net_shutdown(rfx_pvp_net_ctx_t *ctx) {
     if (!ctx) return;
     for (size_t i=0;i<MAX_CLIENTS;++i) close_client(ctx,i);
-    if (ctx->epoll_fd>=0) close(ctx->epoll_fd);
-    if (ctx->listen_fd>=0) close(ctx->listen_fd);
-    ctx->epoll_fd=ctx->listen_fd=-1; ctx->cmd_count=ctx->cmd_head=0;
+    if (ctx->listen_fd!=RFX_INVALID_SOCKET) {
+        rfx_close_socket(ctx->listen_fd);
+#if defined(_WIN32)
+        WSACleanup();
+#endif
+    }
+    ctx->listen_fd=RFX_INVALID_SOCKET; ctx->cmd_count=ctx->cmd_head=0;
 }

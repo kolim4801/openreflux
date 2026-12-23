@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates cmake make gcc gnat-14 gprbuild libsdl3-dev libavcodec-dev libavutil-dev libpng-dev zlib1g-dev libegl-dev libgles-dev pkg-config python3
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build/x86_64_rel -DRFX_BUILD_MODE=Release -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/x86_64_rel -j 2
+      - run: ctest --test-dir build/x86_64_rel --output-on-failure
+
+  linux-aarch64:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install dependencies
+        run: |
+          dpkg --add-architecture arm64
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates cmake make gcc-aarch64-linux-gnu gnat-14-aarch64-linux-gnu gprbuild pkg-config python3 binutils-aarch64-linux-gnu libdrm-dev:arm64 libgbm-dev:arm64 libsdl2-dev:arm64 libasound2-dev:arm64 libegl-dev:arm64 libgles-dev:arm64 zlib1g-dev:arm64
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build/aarch64_rel -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-aarch64.cmake -DRFX_BUILD_MODE=Release -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/aarch64_rel -j 2
+      - name: Check for FFmpeg dynamic dependencies
+        run: |
+          aarch64-linux-gnu-readelf -d build/aarch64_rel/openreflux > dynamic.txt
+          if grep -Ei 'NEEDED.*lib(avcodec|avutil|avformat|swresample|swscale)' dynamic.txt; then exit 1; fi
+
+  reflux-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: dotnet build tools/reflux_pack/RefluxPack.csproj -c Release
+      - run: dotnet run --project tools/reflux_pack/RefluxPack.csproj -c Release --no-build -- --synthetic --output "$RUNNER_TEMP/synthetic.pak"
+      - run: dotnet run --project tools/reflux_pack/RefluxPack.csproj -c Release --no-build -- --verify "$RUNNER_TEMP/synthetic.pak"
+
+  windows-x64:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl unzip cmake make gprbuild gnat-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix libz-mingw-w64-dev python3
+      - uses: actions/checkout@v4
+      - name: Fetch cross dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$RUNNER_TEMP/mingw64-deps"
+          mkdir -p "$deps/ffmpeg-win64"
+          curl -fL https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-mingw.tar.gz | tar -xz -C "$deps"
+          curl -fL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip -o "$RUNNER_TEMP/ffmpeg.zip"
+          unzip -q "$RUNNER_TEMP/ffmpeg.zip" -d "$RUNNER_TEMP/ffmpeg-unpack"
+          cp -a "$RUNNER_TEMP"/ffmpeg-unpack/*/. "$deps/ffmpeg-win64/"
+      - run: cmake -S . -B build/win64_rel -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-win64.cmake -DRFX_WIN64_DEPS="$RUNNER_TEMP/mingw64-deps" -DRFX_BUILD_MODE=Release -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build/win64_rel -j 2
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install sdl3 ffmpeg libpng zlib cmake pkg-config
+      - name: Install GNAT and GPRbuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ada"
+          for package in gnat-aarch64-darwin-15.3.0-1 gprbuild-aarch64-darwin-26.0.0-1; do
+            url=$(curl -fsSL 'https://api.github.com/repos/alire-project/GNAT-FSF-builds/releases?per_page=100' | jq -r --arg name "$package.tar.gz" '.[].assets[] | select(.name == $name) | .browser_download_url' | head -n 1)
+            test -n "$url"
+            curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/ada"
+          done
+          find "$RUNNER_TEMP/ada" -type f \( -name gprbuild -o -name gcc \) -perm -111 -exec dirname {} \; | sort -u >> "$GITHUB_PATH"
+      - run: cmake -S . -B build/macos_arm64_rel -DRFX_ARCH=macos_arm64 -DRFX_BUILD_MODE=Release -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc
+      - run: cmake --build build/macos_arm64_rel -j 3
+      - run: ctest --test-dir build/macos_arm64_rel --output-on-failure

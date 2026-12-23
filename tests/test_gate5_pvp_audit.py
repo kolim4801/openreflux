@@ -10,6 +10,7 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -20,7 +21,17 @@ raw_frames = []
 
 
 def fd_count(proc):
-    return len(list(Path(f'/proc/{proc.pid}/fd').iterdir()))
+    fd_dir = Path(f'/proc/{proc.pid}/fd')
+    if fd_dir.exists():
+        return len(list(fd_dir.iterdir()))
+    if sys.platform == 'darwin':
+        try:
+            output = subprocess.check_output(['lsof', '-p', str(proc.pid), '-Fn'],
+                                             stderr=subprocess.DEVNULL, text=True)
+            return sum(line.startswith('f') for line in output.splitlines())
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return None
 
 
 def http_get(port):
@@ -183,9 +194,12 @@ def main():
         client.sock.close()
         client = None
         deadline = time.monotonic() + 1
-        while fd_count(proc) > baseline and time.monotonic() < deadline:
+        current = fd_count(proc)
+        while baseline is not None and current is not None and current > baseline and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert fd_count(proc) <= baseline, 'server leaked a client file descriptor'
+            current = fd_count(proc)
+        if baseline is not None and current is not None:
+            assert current <= baseline, 'server leaked a client file descriptor'
         assert proc.poll() is None, 'server crashed after TCP RST'
         client = WebSocket(port)
         client.send({'t': 'JOIN', 'pin': '2345', 'seat': 1})

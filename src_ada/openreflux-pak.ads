@@ -130,6 +130,23 @@ package OpenReflux.Pak is
    function Bar_Motion_Clip (State : Pak_State; Line : Interfaces.Unsigned_8) return U32;
    function Result_Clip (State : Pak_State; Level, Alcohol : U32;
                          Strong, Tenth_Round : Boolean) return U32;
+
+   type Fam_Anim_Kind is
+     (Fam_Idle, Fam_Cheers, Fam_Drink_Weak, Fam_Drink_Strong,
+      Fam_Suggest, Fam_Suggest_Yes);
+   type Fam_Clip_Ref is record
+      Reel : Interfaces.Unsigned_8 := 0;
+      Clip : U32 := 0;
+   end record;
+   type Fam_Special_Clips is record
+      Final_Cheers, Final_Drink, Final_Result : Fam_Clip_Ref;
+      Win_A, Win_B, Overkill_Low, Overkill_High : Fam_Clip_Ref;
+   end record;
+   function Select_Fam_Clip
+     (State : Pak_State; Kind : Fam_Anim_Kind;
+      Level, Alcohol : U32; Tenth_Round : Boolean) return Fam_Clip_Ref;
+   function Read_Fam_Specials (State : Pak_State) return Fam_Special_Clips;
+
    type Ground_Bounds is array (Natural range 0 .. 3) of Float;
    type Prologue_Walk is record
       Enabled : Boolean := False;

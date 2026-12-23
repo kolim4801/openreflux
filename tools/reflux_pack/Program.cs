@@ -8,7 +8,9 @@ internal static class Program
         Usage:
           reflux_pack --synthetic --output <pak> [--profile vim1s|1080p] [--video-codec h264|av1]
           reflux_pack --steam-dir <path> --output <pak> [--profile vim1s|1080p] [--video-codec h264|av1] [--usmap <file>] [--dump-toml <path>]
+          reflux_pack --auto-steam --output <pak> [--profile vim1s|1080p] [--video-codec h264|av1] [--usmap <file>] [--dump-toml <path>]
           reflux_pack --steam-dir <path> --usmap <file> --base-pak <pak> --output <pak>
+          reflux_pack --auto-steam --usmap <file> --base-pak <pak> --output <pak>
           reflux_pack --verify <pak>
           reflux_pack --inspect-search-save <GameData.sav> [--steam-dir <path> --usmap <file> [--reference-out <newfile>]]
           reflux_pack --help
@@ -18,7 +20,7 @@ internal static class Program
     {
         try
         {
-            bool synthetic = false;
+            bool synthetic = false, autoSteam = false;
             string? steamDir = null, verify = null, output = null, profileName = null, usmap = null, dumpToml = null, basePak = null, videoCodec = null, searchSave = null, referenceOut = null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < args.Length; i++)
@@ -36,6 +38,11 @@ internal static class Program
                 if (option == "--synthetic")
                 {
                     synthetic = true;
+                    continue;
+                }
+                if (option == "--auto-steam")
+                {
+                    autoSteam = true;
                     continue;
                 }
                 if (option is not ("--steam-dir" or "--verify" or "--output" or "--profile" or "--usmap" or "--dump-toml" or "--base-pak" or "--video-codec" or "--inspect-search-save" or "--reference-out"))
@@ -59,7 +66,7 @@ internal static class Program
 
             if (searchSave != null)
             {
-                if (synthetic || verify != null || output != null || profileName != null || basePak != null ||
+                if (synthetic || autoSteam || verify != null || output != null || profileName != null || basePak != null ||
                     dumpToml != null || videoCodec != null || (steamDir is null) != (usmap is null))
                     throw new ArgumentException("Inspect a search save on its own or with both --steam-dir and --usmap.");
                 var save = OriginalSearchSave.Read(searchSave);
@@ -76,8 +83,13 @@ internal static class Program
 
             if (referenceOut != null)
                 throw new ArgumentException("--reference-out requires --inspect-search-save.");
-            if ((synthetic ? 1 : 0) + (steamDir != null ? 1 : 0) + (verify != null ? 1 : 0) != 1)
-                throw new ArgumentException("Specify exactly one mode: --synthetic, --steam-dir, or --verify.");
+            if ((synthetic ? 1 : 0) + (autoSteam ? 1 : 0) + (steamDir != null ? 1 : 0) + (verify != null ? 1 : 0) != 1)
+                throw new ArgumentException("Specify exactly one mode: --synthetic, --auto-steam, --steam-dir, or --verify.");
+            if (autoSteam)
+            {
+                steamDir = SteamDiscovery.FindGameDirectory();
+                Console.WriteLine($"Discovered Steam install: {steamDir}");
+            }
             if (basePak != null && (steamDir == null || usmap == null || profileName != null || dumpToml != null || videoCodec != null))
                 throw new ArgumentException("--base-pak requires --steam-dir and --usmap and uses the existing pack's profile and codec.");
             if (verify != null)

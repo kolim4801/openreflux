@@ -83,6 +83,9 @@ package OpenReflux.Match is
       Femme_Picks_Remaining      : Natural range 0 .. 2 := 1;
       Rim_Glow_Warn              : Boolean := False;
       Active_Clip_Id             : Interfaces.Unsigned_32 := 0;
+      Femme_Defeat_Sealed        : Boolean := False;
+      Femme_Pre_Drink_Intox      : Natural := 0;
+      Femme_Drink_Strong         : Boolean := False;
       Femme_Drink_Clip            : Interfaces.Unsigned_32 := 0;
       Femme_Drink_Serial          : Interfaces.Unsigned_32 := 0;
       Femme_Drink_ABV             : Integer := 0;
@@ -122,6 +125,13 @@ package OpenReflux.Match is
      (State : in out Match_State; RNG : in out OpenReflux.RNG.RNG_State;
       Slot : Hand_Slot; Target_Tray : Tray_Slot; Played : out Boolean);
    procedure Enter_Glass_Pick (State : in out Match_State);
+   function Femme_Cheers_Cue (State : Match_State) return Interfaces.Unsigned_32;
+   function Predict_Femme_Defeat_Sealed (State : Match_State) return Boolean;
+   function Femme_Drink_Cue
+     (Stage : Positive; Round_Index, Intox : Natural; Strong, Defeat_Sealed : Boolean)
+      return Interfaces.Unsigned_32;
+   function Femme_Drink_Cue (State : Match_State; Strong : Boolean)
+                            return Interfaces.Unsigned_32;
    procedure Pick_Player_Glass
      (State : in out Match_State; RNG : in out OpenReflux.RNG.RNG_State; Slot : Tray_Slot);
    procedure Step_Femme_Turn

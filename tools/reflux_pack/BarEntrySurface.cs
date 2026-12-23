@@ -14,7 +14,7 @@ internal static class BarEntrySurface
     private const int VertexBytes = 8;
     private const int LayoutMaxBytes = 8 * 1024 * 1024;
 
-    internal readonly record struct SurfaceVertex(Vector3 Position, Vector3 Normal, string? Texture, float Strength);
+    internal readonly record struct SurfaceVertex(Vector3 Position, Vector3 Normal, string? Texture, float Strength, bool ContactShadow = false);
 
     public static PackAsset? Import(DefaultFileProvider provider, string work, PackAsset geometry,
         string?[] paths, (Vector3 Position, Vector3 Normal)[][] batches, BarLighting lighting, bool mobile)
@@ -71,7 +71,7 @@ internal static class BarEntrySurface
     {
         var maps = batches.SelectMany(batch => batch).Where(vertex => vertex.Texture is not null)
             .Select(vertex => (vertex.Texture!, vertex.Strength)).Distinct().ToArray();
-        if (maps.Length == 0) return null;
+        if (maps.Length == 0 && batches.All(batch => batch.Length == 0)) return null;
         try
         {
             if (maps.Length > MaxLayers || batches.Length > 256)
@@ -84,7 +84,7 @@ internal static class BarEntrySurface
             writer.Write("BNS2"u8);
             writer.Write(crc);
             writer.Write(batches.Length);
-            writer.Write(maps.Length);
+            writer.Write(Math.Max(1, maps.Length));
             writer.Write(side);
             var slots = maps.Select((map, index) => (map, index)).ToDictionary(x => x.map, x => x.index + 1);
             foreach (var batch in batches)
@@ -93,13 +93,18 @@ internal static class BarEntrySurface
                 foreach (var vertex in batch)
                 {
                     byte layer = vertex.Texture is null ? (byte)0 : checked((byte)slots[(vertex.Texture, vertex.Strength)]);
-                    byte occlusion = layer == 0 ? (byte)0 : occluders?.ContactOcclusion(vertex.Position, vertex.Normal) ?? 0;
+                    byte occlusion = layer != 0 || vertex.ContactShadow ? occluders?.ContactOcclusion(vertex.Position, vertex.Normal) ?? 0 : (byte)0;
                     WriteDirection(writer, vertex.Normal, layer);
                     WriteDirection(writer, lighting.DominantDirection(vertex.Position), occlusion);
                 }
             }
 
             var pixels = new byte[side * side * 2];
+            if (maps.Length == 0)
+            {
+                Array.Fill(pixels, (byte)128);
+                writer.Write(pixels);
+            }
             foreach (var (texture, strength) in maps)
             {
                 DecodeLayer(provider, texture, pixels, side);

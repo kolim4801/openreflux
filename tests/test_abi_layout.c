@@ -33,18 +33,25 @@ SIZE(rfx_game_menu_state_t, 6);
 OFF(rfx_game_menu_state_t, menu_page, 0); OFF(rfx_game_menu_state_t, menu_cursor, 1);
 OFF(rfx_game_menu_state_t, camera_speed, 2); OFF(rfx_game_menu_state_t, walking_speed, 3);
 OFF(rfx_game_menu_state_t, invert_camera_y, 4); OFF(rfx_game_menu_state_t, render_resolution, 5);
+SIZE(rfx_host_settings_t, 12);
+OFF(rfx_host_settings_t, master_volume, 0); OFF(rfx_host_settings_t, bgm_volume, 1);
+OFF(rfx_host_settings_t, sfx_volume, 2); OFF(rfx_host_settings_t, voice_volume, 3);
+OFF(rfx_host_settings_t, fullscreen, 4); OFF(rfx_host_settings_t, bloom_enabled, 5);
+OFF(rfx_host_settings_t, rumble_enabled, 6); OFF(rfx_host_settings_t, show_fps, 7);
+OFF(rfx_host_settings_t, language_index, 8);
 
-/* Compile with -std=c23 -Wall -Wextra -Werror and link with -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free. */
+static size_t g_post_boot_allocs;
+static int g_armed;
+#if defined(__linux__)
 void *__real_malloc(size_t);
 void *__real_calloc(size_t, size_t);
 void *__real_realloc(void *, size_t);
 void __real_free(void *);
-static size_t g_post_boot_allocs;
-static int g_armed;
 void *__wrap_malloc(size_t n) { if (g_armed) ++g_post_boot_allocs; return __real_malloc(n); }
 void *__wrap_calloc(size_t n, size_t s) { if (g_armed) ++g_post_boot_allocs; return __real_calloc(n, s); }
 void *__wrap_realloc(void *p, size_t n) { if (g_armed) ++g_post_boot_allocs; return __real_realloc(p, n); }
 void __wrap_free(void *p) { if (g_armed) ++g_post_boot_allocs; __real_free(p); }
+#endif
 
 /* The standalone GNAT library uses binder prefix openreflux_. */
 extern void openreflux_init(void);
@@ -504,6 +511,28 @@ int main(int argc, char **argv)
     CHECK(memcmp(save_blob, "ORFX", 4) == 0 && save_blob[RFX_SAVE_BYTES] == 0xa5);
     CHECK(openreflux_ada_init(arena, sizeof arena, RFX_RULESET_CLASSIC_101, 1234, save_blob, RFX_SAVE_BYTES) == RFX_OK);
     CHECK(openreflux_ada_query_hud(&hud, sizeof hud) == RFX_OK);
+    rfx_host_settings_t settings = {0}, defaults;
+    CHECK(openreflux_ada_query_host_settings(&settings) == RFX_OK);
+    CHECK(settings.master_volume == 100 && settings.bgm_volume == 100 &&
+          settings.sfx_volume == 100 && settings.voice_volume == 100);
+    CHECK(settings.fullscreen == 0 && settings.bloom_enabled == 1 &&
+          settings.rumble_enabled == 1 && settings.show_fps == 0);
+    defaults = settings;
+    settings.master_volume = 150; settings.bgm_volume = 40;
+    settings.sfx_volume = 30; settings.voice_volume = 20;
+    settings.fullscreen = 1; settings.bloom_enabled = 0;
+    settings.rumble_enabled = 0; settings.show_fps = 1; settings.language_index = 7;
+    CHECK(openreflux_ada_set_host_settings(&settings) == RFX_OK);
+    CHECK(openreflux_ada_query_host_settings(&settings) == RFX_OK);
+    CHECK(settings.master_volume == 100 && settings.bgm_volume == 40 &&
+          settings.sfx_volume == 30 && settings.voice_volume == 20);
+    CHECK(settings.fullscreen == 1 && settings.bloom_enabled == 0 &&
+          settings.rumble_enabled == 0 && settings.show_fps == 1 && settings.language_index == 7);
+    settings.language_index = 16;
+    CHECK(openreflux_ada_set_host_settings(&settings) == RFX_OK);
+    CHECK(openreflux_ada_query_host_settings(&settings) == RFX_OK);
+    CHECK(settings.language_index == 7);
+    CHECK(openreflux_ada_set_host_settings(&defaults) == RFX_OK);
     save_blob[RFX_SAVE_BYTES - 1] ^= 1;
     CHECK(openreflux_ada_init(arena, sizeof arena, RFX_RULESET_CLASSIC_101, 1234, save_blob, RFX_SAVE_BYTES) == RFX_INVALID_DATA);
     CHECK(g_post_boot_allocs == 0);

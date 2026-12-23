@@ -1,4 +1,6 @@
-#ifndef _POSIX_C_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#elif !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -18,6 +20,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 extern void openreflux_init(void);
 
@@ -379,6 +384,12 @@ static void check_pause_menu(void)
     }
     CHECK(openreflux_ada_menu_pointer(4, RFX_POINTER_ACTIVATE) == RFX_OK);
     tick((rfx_input_frame_t){0});
+    CHECK(query_menu().menu_page == RFX_MENU_AUDIO_VIDEO && query_menu().menu_cursor == 0);
+    CHECK(openreflux_ada_menu_pointer(8, RFX_POINTER_ACTIVATE) == RFX_OK);
+    tick((rfx_input_frame_t){0});
+    CHECK(query_menu().menu_page == RFX_MENU_SETTINGS && query_menu().menu_cursor == 4);
+    CHECK(openreflux_ada_menu_pointer(5, RFX_POINTER_ACTIVATE) == RFX_OK);
+    tick((rfx_input_frame_t){0});
     CHECK(query_menu().menu_page == RFX_MENU_CLOSED && render.scene_mode == RFX_SCENE_TITLE);
 
     init(NULL, seed);
@@ -632,7 +643,14 @@ static void phase2(const char *path)
 
 static bool run_child(char *phase, char *path)
 {
+#if defined(__APPLE__)
+    char exe[PATH_MAX];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return false;
+    char *args[] = {exe, phase, path, NULL};
+#else
     char *args[] = {"/proc/self/exe", phase, path, NULL};
+#endif
     pid_t pid = fork();
     if (pid == 0) {
         execv(args[0], args);

@@ -91,6 +91,12 @@ package OpenReflux.FFI is
       Camera_Speed, Walking_Speed, Invert_Camera_Y, Render_Resolution : Unsigned_8;
    end record with Convention => C;
 
+   type Host_Settings is record
+      Master_Volume, Bgm_Volume, Sfx_Volume, Voice_Volume : Unsigned_8;
+      Fullscreen, Bloom_Enabled, Rumble_Enabled, Show_Fps : Unsigned_8;
+      Language_Index, Pad0, Pad1, Pad2 : Unsigned_8;
+   end record with Convention => C;
+
    type Ending_Scene_State is record
       Active, Ending_Id, UE_Ending_Idx, Heading_Kind : Unsigned_8;
       Flags, Fade_Alpha, Caption_Y_Pct, Sfx_Id : Unsigned_8;
@@ -162,6 +168,10 @@ package OpenReflux.FFI is
      with Export, Convention => C, External_Name => "openreflux_ada_menu_pointer";
    function Set_Render_Resolution (Resolution : Unsigned_8) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_set_render_resolution";
+   function Query_Host_Settings (Out_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_query_host_settings";
+   function Set_Host_Settings (In_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_set_host_settings";
    function Load_Snapshot (Slot : Unsigned_8) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_load_snapshot";
    function Resolve_Video_Slice (Cue_Ptr, Slice_Ptr : System.Address) return Unsigned_8

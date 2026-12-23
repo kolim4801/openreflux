@@ -24,6 +24,9 @@ package body OpenReflux.Pak is
       return Bytes.To_Pointer (Addr (Base, Offset)).all;
    end Byte_At;
 
+   function Read_16 (Base : System.Address; Offset : U64) return U32 is
+     (U32 (Byte_At (Base, Offset)) + 256 * U32 (Byte_At (Base, Offset + 1)));
+
    function Read_32 (Base : System.Address; Offset : U64) return U32 is
       V : U32 := 0;
    begin
@@ -201,7 +204,7 @@ package body OpenReflux.Pak is
            Id => Read_32 (Base_Addr, Pos + 4), Offset => Read_64 (Base_Addr, Pos + 8),
            Size => Read_64 (Base_Addr, Pos + 16), P0 => Read_32 (Base_Addr, Pos + 24),
            P1 => Read_32 (Base_Addr, Pos + 28), CRC => Read_32 (Base_Addr, Pos + 32));
-         if State.Entries (I).Kind not in 1 .. 66 or else State.Entries (I).Size = 0
+         if State.Entries (I).Kind not in 1 .. 67 or else State.Entries (I).Size = 0
            or else not Valid_Range (State.Entries (I).Offset, State.Entries (I).Size, Byte_Len)
            or else Overlap (State.Entries (I).Offset, State.Entries (I).Size, T_Off, T_Size)
            or else Overlap (State.Entries (I).Offset, State.Entries (I).Size, C_Off, C_Size)
@@ -963,6 +966,89 @@ package body OpenReflux.Pak is
       end loop;
       return 0;
    end Result_Clip;
+
+   procedure Read_Fam_Header (State : Pak_State; Start, Count : out U64) is
+      Size : U64;
+      P0, P1 : U32;
+      Found : Boolean;
+   begin
+      Count := 0;
+      Lookup_Asset (State, 67, 0, Found, Start, Size, P0, P1);
+      if not Found or else P0 /= 0 or else P1 /= 0 or else Size < 40
+        or else Read_32 (State.Base, Start) /= 16#3143_4146#
+        or else Read_32 (State.Base, Start + 36) /= 0
+      then
+         return;
+      end if;
+      Count := U64 (Read_32 (State.Base, Start + 4));
+      if Count not in 1 .. 128 or else Size /= 40 + Count * 12 then
+         Count := 0;
+      end if;
+   end Read_Fam_Header;
+
+   function Select_Fam_Clip
+     (State : Pak_State; Kind : Fam_Anim_Kind;
+      Level, Alcohol : U32; Tenth_Round : Boolean) return Fam_Clip_Ref
+   is
+      Start, Count : U64;
+      Table_Kind : constant Interfaces.Unsigned_8 :=
+        Interfaces.Unsigned_8 (Fam_Anim_Kind'Pos (Kind) + 1);
+      Clamped : constant U32 := U32'Max (1, U32'Min (5, Level));
+      Tenth : constant Interfaces.Unsigned_8 := (if Tenth_Round then 2 else 1);
+      Found : Boolean;
+      Cue : Video_Cue;
+   begin
+      Read_Fam_Header (State, Start, Count);
+      for I in U64 range 1 .. Count loop
+         declare
+            Pos : constant U64 := Start + 40 + (I - 1) * 12;
+            Reel : constant Interfaces.Unsigned_8 := Byte_At (State.Base, Pos + 3);
+         begin
+            if Byte_At (State.Base, Pos) = Table_Kind
+              and then U32 (Byte_At (State.Base, Pos + 1)) = Clamped
+              and then Byte_At (State.Base, Pos + 2) in 0 | Tenth
+              and then Reel in 0 | 7
+              and then Alcohol in Read_16 (State.Base, Pos + 4) ..
+                                  Read_16 (State.Base, Pos + 6)
+            then
+               Lookup_Cue (State, U32 (Reel), Read_32 (State.Base, Pos + 8), Found, Cue);
+               if Found and then (Kind /= Fam_Idle or else (Cue.Flags and 1) /= 0) then
+                  return (Reel => Reel, Clip => Cue.Clip_Id);
+               end if;
+               return (others => <>);
+            end if;
+         end;
+      end loop;
+      return (others => <>);
+   end Select_Fam_Clip;
+
+   function Read_Fam_Specials (State : Pak_State) return Fam_Special_Clips is
+      Start, Count : U64;
+
+      function Read_Special (Offset : U64) return Fam_Clip_Ref is
+         Pos : constant U64 := Start + Offset;
+         Reel : constant Interfaces.Unsigned_8 := Byte_At (State.Base, Pos);
+         Loop_Flag : constant U32 := U32 (Byte_At (State.Base, Pos + 1));
+         Clip : constant U32 := Read_16 (State.Base, Pos + 2);
+         Found : Boolean;
+         Cue : Video_Cue;
+      begin
+         Lookup_Cue (State, U32 (Reel), Clip, Found, Cue);
+         if Found and then Loop_Flag <= 1 and then (Cue.Flags and 1) = Loop_Flag then
+            return (Reel => Reel, Clip => Clip);
+         end if;
+         return (others => <>);
+      end Read_Special;
+   begin
+      Read_Fam_Header (State, Start, Count);
+      if Count = 0 then
+         return (others => <>);
+      end if;
+      return (Final_Cheers => Read_Special (8), Final_Drink => Read_Special (12),
+              Final_Result => Read_Special (16), Win_A => Read_Special (20),
+              Win_B => Read_Special (24), Overkill_Low => Read_Special (28),
+              Overkill_High => Read_Special (32));
+   end Read_Fam_Specials;
 
    function Read_Victory (State : Pak_State; Chapter, Alcohol : U32; Tenth_Round : Boolean)
                           return Victory_Cues is
