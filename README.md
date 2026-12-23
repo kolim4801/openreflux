@@ -11,10 +11,10 @@
 
 ## Watch OpenReflux in Action
 
-The live v5 videos feature real in-game audio: the BGM beat, original SFX, and Femme's voice.
+The live v0.1.5 videos feature real in-game audio: the BGM beat, original SFX, and Femme's voice.
 
-- [Deep-Dive](https://youtu.be/IgI2Rx5wncU) · 1080p
-- [Companion Short](https://www.youtube.com/shorts/tUbgX3hf4gg)
+- [Deep-Dive](https://youtu.be/0vWRq25WI3g) · 1080p
+- [Companion Short](https://www.youtube.com/shorts/XHVwmgUoCwY)
 
 ## Why OpenReflux? — Performance vs. Original UE5
 
