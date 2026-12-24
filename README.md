@@ -13,7 +13,7 @@
 
 The live v0.1.6 videos feature real in-game audio, UE5 overlay filters, cel outlines, bloom, continuous Femme presence, and original fanned tarot cards.
 
-- [Deep-Dive](https://youtu.be/_s6JOBnkxIA) · 1080p
+- [Deep-Dive](https://youtu.be/_s6JOBnkxlA) · 1080p
 - [Companion Short](https://www.youtube.com/shorts/hbyPT3IwpXY)
 
 ## Why OpenReflux? — Performance vs. Original UE5
