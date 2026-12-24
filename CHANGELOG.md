@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.6
+
+- Upgraded bar bloom to a 4-level Dual-Kawase pyramid (3 levels on KMSDRM) with tighter neon highlight thresholds and soft magenta spill preservation, plus ACES filmic tonemapping, desktop 4x MSAA, trilinear mipmaps, and 8x anisotropic filtering (disabled on KMSDRM).
+- Added 2-pass shallow-DoF bokeh on cached duel backdrops, comic black cel ink outlines (`MI_PP_SRSOutline`) on non-emissive 3D bar props, and a warmer 3-octave smoky volumetric spotlight cone with dust motes and top lamp flare.
+- Added exact UE5 overlay filter parity across all duel phases (`u_backdrop_only` unified `M_PostProcess_Drunk` + `DA_PPDark_MainGame` grain/vignette, `MI_PP_LevelLook_L2` swirling crimson smoke + S-curve LUT, `MI_PP_LevelLook_L3` `T_LevelLook_Screen_L3` pink veil + marbled edge + cool moonlit `LUT_L3_Fam`, and `MI_PP_LevelLook_L4` `Blobs_L4` + monochrome `LUT_L4_Fam` + swirl-free color-blended elliptical 20x20 mosaic honoring `MosaicOffStates`).
+- Kept Femme continuously present during clip seeks via held DMA-BUF fallback, added warm-pink backlight hair light-wrap and cleaner green-screen despill, reset stale video uniforms in `begin_room_sprites()` (fixing the Restroom skull candle red box), upgraded dual-layer glass reflections, glowing `?` halos, sculpted plum-charcoal horned ram skull crest, 60 px / 34 px serif scoreboard numerals, and moonlit Restroom gnarled window branches, wall shadows, Fresnel ink silhouettes, and tighter frost vignette.
+- Zero `.pak` format changes (compatible with existing `h264_v11.pak` and `av1_v11.pak`).
+
 ## v0.1.5
 
 - Accumulate mouse and touch look deltas across zero-tick frames above 60 Hz and interpolate 3D camera movement (`cam_pos`, `cam_yaw_rad`, `cam_pitch_rad`, `drunk_shader_pct`) on VSync displays above 65 Hz.

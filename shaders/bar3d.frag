@@ -92,17 +92,21 @@ vec3 spotlight(vec3 base, vec3 albedo) {
     float distance_squared = height_squared + radial;
     float incidence = abs(dot(surface, ray)) * inversesqrt(max(1e-14, dot(surface, surface)) * distance_squared);
     float intensity = u_spot_cone.z * 0.001 * incidence / max(0.1, distance_squared);
-    vec3 tint = mix(u_spot_color, vec3(1.0), 0.65);
-    vec3 exposed = albedo * (1.0 + 1.65 * intensity);
+    vec3 tint = mix(u_spot_color, vec3(1.0, 0.94, 0.86), 0.72);
+    vec3 exposed = albedo * (1.0 + 1.95 * intensity);
     float reflection = 0.50 * smoothstep(1.25, 1.85, intensity);
     vec3 highlight = mix(clamp(exposed, 0.0, 1.0), vec3(1.0), reflection) * tint;
     return mix(base, max(base, highlight), min(1.0, intensity) * cone);
 }
 
+vec3 aces_filmic(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
 vec3 duel_light() {
     vec3 surface = cross(dFdx(v_pos),dFdy(v_pos));
     vec3 normal = surface * inversesqrt(max(1e-14,dot(surface,surface)));
-    vec3 sum = vec3(0.052,0.018,0.030);
+    vec3 sum = vec3(0.036, 0.011, 0.022);
     sum += u_duel_sun_color.rgb * abs(dot(normal,u_duel_sun_direction.xyz));
     for (int i = 0; i < u_duel_spot_count; ++i) {
         vec4 spot = u_duel_spots[3*i];
@@ -119,7 +123,7 @@ vec3 duel_light() {
         if (spot.w > 0.0) amount /= max(.25,d2);
         sum += power.rgb * amount;
     }
-    return pow(sum / (vec3(1.0) + sum),vec3(1.0 / 2.2));
+    return pow(aces_filmic(sum * 1.16), vec3(1.0 / 2.2));
 }
 
 vec3 entry_surface(vec3 lit, vec3 albedo) {
@@ -173,21 +177,45 @@ vec3 bar_finish(vec3 rgb, bool emissive) {
     if (u_bar_look == 0) return rgb;
     vec2 centered = 2.0 * (gl_FragCoord.xy - u_bar_viewport.xy) * u_bar_viewport.zw - 1.0;
     bool entry = u_bar_look == 2;
-    vec3 tint = entry ? (emissive ? vec3(0.67, 0.27, 0.61) : vec3(1.18, 1.04, 1.12))
-                      : (emissive ? vec3(1.08, 0.94, 1.06) : vec3(1.16, 0.84, 1.02));
-    float falloff = 1.0 - (entry ? 0.34 : 0.20) * smoothstep(0.35, 1.65, dot(centered, centered));
+    vec3 tint = entry ? (emissive ? vec3(0.76, 0.28, 0.66) : vec3(1.20, 0.98, 1.06))
+                      : (emissive ? vec3(1.06, 0.86, 1.04) : vec3(1.16, 0.84, 1.02));
+    float falloff = entry ? 1.0 - 0.46 * smoothstep(0.32, 1.60, dot(centered, centered))
+                          : 1.0 - 0.22 * smoothstep(0.35, 1.65, dot(centered, centered));
     vec3 graded = clamp(rgb * tint * falloff, 0.0, 1.0);
     if (entry && !emissive) {
-        float peak = max(graded.r, max(graded.g, graded.b));
-        graded += vec3(0.009, 0.006, 0.012) * (1.0 - smoothstep(0.0, 0.14, peak));
+        graded = pow(max(graded, vec3(0.0)), vec3(1.12));
     } else if (!entry && !emissive) {
         // Keep the darkest occlusion and highlights while restoring the warm fill on dim surfaces.
         float peak = max(graded.r, max(graded.g, graded.b));
         float fill = clamp(min((peak - 0.01) * 25.0, (0.25 - peak) * 8.333333), 0.0, 1.0);
-        graded += vec3(0.022, 0.012, 0.018) * fill;
+        graded += vec3(0.014, 0.008, 0.012) * fill;
+        graded = mix(graded, graded * graded * (3.0 - 2.0 * graded), 0.18);
     }
     return graded;
 }
+
+#ifndef RFX_FREE_MOBILE_BAR
+float branch_distance(vec2 p, vec2 a, vec2 b, vec2 widths) {
+    vec2 axis = b - a;
+    float t = clamp(dot(p - a, axis) / dot(axis, axis), 0.0, 1.0);
+    return length(p - mix(a, b, t)) - mix(widths.x, widths.y, t);
+}
+
+float restroom_branches(vec2 p, float softness) {
+    p += 0.018 * sin(p.yx * vec2(17.0, 13.0) + vec2(0.4, 1.3));
+    float d = branch_distance(p, vec2(-1.10, -0.79), vec2(-0.55, -0.36), vec2(0.085, 0.061));
+    d = min(d, branch_distance(p, vec2(-0.55, -0.36), vec2(-0.22, 0.23), vec2(0.061, 0.040)));
+    d = min(d, branch_distance(p, vec2(-0.22, 0.23), vec2(0.47, 0.47), vec2(0.040, 0.023)));
+    d = min(d, branch_distance(p, vec2(0.47, 0.47), vec2(0.87, 0.80), vec2(0.023, 0.004)));
+    d = min(d, branch_distance(p, vec2(-0.22, 0.23), vec2(-0.35, 0.68), vec2(0.034, 0.020)));
+    d = min(d, branch_distance(p, vec2(-0.35, 0.68), vec2(-0.18, 1.04), vec2(0.020, 0.004)));
+    d = min(d, branch_distance(p, vec2(-0.55, -0.36), vec2(0.14, -0.25), vec2(0.038, 0.023)));
+    d = min(d, branch_distance(p, vec2(0.14, -0.25), vec2(0.56, 0.05), vec2(0.023, 0.004)));
+    d = min(d, branch_distance(p, vec2(0.14, -0.25), vec2(0.59, -0.39), vec2(0.016, 0.003)));
+    d = min(d, branch_distance(p, vec2(0.47, 0.47), vec2(0.51, 0.83), vec2(0.018, 0.004)));
+    return 1.0 - smoothstep(-softness, softness, d);
+}
+#endif
 
 void main() {
 #ifndef RFX_FREE_MOBILE_BAR
@@ -201,7 +229,7 @@ void main() {
                          clamp((1.0 - height) * u_shaft_fades.y, 0.0, 1.0);
             float edge = pow(clamp(abs(dot(normalize(v_norm), normalize(u_shaft_eye - v_pos))), 0.0, 1.0),
                              u_shaft_profile.w);
-            frag_color = vec4(u_spot_color * (0.18 * u_shaft_profile.z * fade * edge) * room_transmittance(v_pos), 1.0);
+            frag_color = vec4(u_spot_color * (0.26 * u_shaft_profile.z * fade * edge) * room_transmittance(v_pos), 1.0);
         } else {
             frag_color = vec4(u_shaft_lamp / (1.0 + u_shaft_lamp) * 0.6 * room_transmittance(v_pos), 1.0);
         }
@@ -220,7 +248,7 @@ void main() {
         if ((flags & 1) != 0 && diffuse.a < 0.5) discard;
 #endif
         if ((flags & 4) != 0) {
-            vec3 radiance = base_tint * diffuse.rgb * 0.32;
+            vec3 radiance = base_tint * diffuse.rgb * (u_duel_spot_count > 0 ? 0.20 : 0.30);
             vec3 compression = radiance;
             if (u_bar_look == 1) {
                 // A shared highlight limit preserves the tint of the installed light planes.
@@ -287,6 +315,18 @@ void main() {
             lit = entry_surface(lit, albedo);
         if (u_use_prologue_spot) lit = spotlight(lit, albedo);
         vec3 ambient = u_has_room_fog ? room_atmosphere(lit, v_pos) : mix(lit, fog_color, fog);
+#ifndef RFX_FREE_MOBILE_BAR
+        if (u_room_id == 1) {
+            vec3 view = u_view_eye - v_pos;
+            float view_length2 = dot(view, view);
+            float normal_length2 = dot(v_norm, v_norm);
+            if (dot(u_view_eye, u_view_eye) > 1e-10 && view_length2 > 1e-10 && normal_length2 > 1e-10) {
+                vec3 n = v_norm * inversesqrt(normal_length2);
+                float ink = 1.0 - 0.72 * smoothstep(0.55, 0.92, 1.0 - abs(dot(n, view * inversesqrt(view_length2))));
+                ambient *= ink;
+            }
+        }
+#endif
         float coverage = 1.0;
         int hint_slot = (flags >> 8) & 3;
         if ((u_soul_hint_slots & (1 << hint_slot)) != 0 && (flags & 128) != 0) {
@@ -297,6 +337,24 @@ void main() {
                 float far_bit = distance(u_view_eye, v_pos) > u_soul_focus_reach ? 0.125 : 0.0;
                 coverage = slot + far_bit;
             }
+        }
+        if ((u_bar_look != 0 || u_duel_spot_count > 0) && (flags & 48) == 0) {
+            vec3 gsurf = cross(dFdx(v_pos), dFdy(v_pos));
+            float glen2 = dot(gsurf, gsurf);
+            float sil = 0.0;
+            if (dot(u_view_eye, u_view_eye) > 1e-10 && glen2 > 1e-14) {
+                vec3 vd = u_view_eye - v_pos;
+                float vd2 = dot(vd, vd);
+                if (vd2 > 1e-10) {
+                    float ndv = abs(dot(gsurf * inversesqrt(glen2), vd * inversesqrt(vd2)));
+                    sil = 1.0 - smoothstep(0.08, 0.24, ndv);
+                }
+            }
+            float edge_c = smoothstep(0.18, 0.42, length(fwidth(albedo)));
+            float a_peak = max(albedo.r, max(albedo.g, albedo.b));
+            float vis = smoothstep(0.04, 0.16, a_peak) * (1.0 - fog);
+            float outline = max(sil * 0.72, edge_c * 0.55) * vis;
+            ambient *= (1.0 - 0.58 * outline);
         }
         frag_color = vec4(bar_finish(ambient, false), coverage);
         return;
@@ -325,7 +383,13 @@ void main() {
             float rbox = max(abs(rpane.x), abs(rpane.y));
             float rmull = smoothstep(0.04, 0.075, min(abs(rpane.x), abs(rpane.y + 0.06)));
             float rglass = (1.0 - smoothstep(0.84, 1.0, rbox)) * rmull;
-            lighting += vec3(0.16, 0.18, 0.36) * rglass;
+            if (rglass > 0.0) {
+                float branches = restroom_branches(rpane, 0.075);
+                float noise = 0.5 + 0.5 * sin(v_pos.z * 57.0 + sin(v_pos.y * 39.0)) *
+                                          sin(v_pos.y * 69.0 - v_pos.z * 23.0);
+                rglass *= (1.0 - 0.72 * branches) * (0.88 + 0.22 * noise);
+                lighting += vec3(0.16, 0.18, 0.36) * rglass;
+            }
         }
         if (back_wall) lighting += vec3(0.03, 0.035, 0.08) * (1.0 - smoothstep(-2.0, 2.0, v_pos.x));
         if (moonlit_floor) lighting += vec3(0.06, 0.08, 0.16) * (1.0 - smoothstep(-1.8, 1.6, v_pos.x));
@@ -347,7 +411,12 @@ void main() {
             float outline = 1.0 - smoothstep(0.96, 1.0, edge_d);
             float glass = (1.0 - smoothstep(0.84, 0.90, edge_d)) * smoothstep(0.045, 0.08, min(abs(pane.x), abs(pane.y + 0.06)));
             vec3 pane_color = mix(vec3(0.56, 0.72, 0.94), vec3(0.84, 0.92, 1.0), 0.5 + 0.5 * smoothstep(-0.7, 0.7, pane.y));
-            lit = mix(lit, mix(vec3(0.022, 0.026, 0.052), pane_color, glass), outline);
+            float branches = restroom_branches(pane, max(0.006, 0.5 * length(fwidth(pane))));
+            pane_color = mix(pane_color, vec3(0.013, 0.012, 0.026), branches);
+            lit = mix(lit, mix(vec3(0.012, 0.013, 0.030), pane_color, glass), outline);
+            float sill = (1.0 - smoothstep(0.075, 0.105, abs(pane.y + 0.94))) *
+                         (1.0 - smoothstep(1.04, 1.10, abs(pane.x)));
+            lit = mix(lit, vec3(0.008, 0.008, 0.018), sill);
         }
         frag_color = vec4(mix(lit, vec3(0.04, 0.04, 0.09), fog * 0.18), 1.0);
         return;

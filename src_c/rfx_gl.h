@@ -133,6 +133,7 @@ static inline bool rfx_gl_load(void) { return true; }
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D) \
     X(PFNGLGENBUFFERSPROC, glGenBuffers) \
     X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) \
+    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap) \
     X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) \
     X(PFNGLGETATTRIBLOCATIONPROC, glGetAttribLocation) \
@@ -145,6 +146,7 @@ static inline bool rfx_gl_load(void) { return true; }
     X(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange) \
     X(PFNGLUNMAPBUFFERPROC, glUnmapBuffer) \
     X(PFNGLRENDERBUFFERSTORAGEPROC, glRenderbufferStorage) \
+    X(PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC, glRenderbufferStorageMultisample) \
     X(PFNGLSHADERSOURCEPROC, glShaderSource) \
     X(PFNGLTEXIMAGE3DPROC, glTexImage3D) \
     X(PFNGLTEXSUBIMAGE3DPROC, glTexSubImage3D) \
@@ -186,7 +188,9 @@ bool rfx_gl_load(void)
     if (!proc && strcmp(#name, "glTexStorage2D") != 0 && \
         strcmp(#name, "glTexStorage3D") != 0 && \
         strcmp(#name, "glMapBufferRange") != 0 && \
-        strcmp(#name, "glUnmapBuffer") != 0) loaded = false; \
+        strcmp(#name, "glUnmapBuffer") != 0 && \
+        strcmp(#name, "glGenerateMipmap") != 0 && \
+        strcmp(#name, "glRenderbufferStorageMultisample") != 0) loaded = false; \
 } while (0);
     RFX_GL_FUNCTIONS(RFX_GL_LOAD)
 #undef RFX_GL_LOAD
@@ -257,6 +261,22 @@ bool rfx_gl_load(void)
 #define glVertexAttribPointer rfx_p_glVertexAttribPointer
 #define glTexStorage2D rfx_p_glTexStorage2D
 #define glTexStorage3D rfx_p_glTexStorage3D
+#define glGenerateMipmap rfx_p_glGenerateMipmap
+#define glRenderbufferStorageMultisample rfx_p_glRenderbufferStorageMultisample
 
 #endif /* !__linux__ */
+
+#ifndef GL_MAX_SAMPLES
+#define GL_MAX_SAMPLES 0x8D57
+#endif
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+#ifndef GL_LINEAR_MIPMAP_LINEAR
+#define GL_LINEAR_MIPMAP_LINEAR 0x2703
+#endif
+
 #endif /* RFX_GL_H */

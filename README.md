@@ -1,6 +1,6 @@
-# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.1.5)
+# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.1.6)
 
-> **Status — Still in Active Development (`v0.1.5` Early Preview)**
+> **Status — Still in Active Development (`v0.1.6` Early Preview)**
 > The release includes native Linux `x86_64`, Linux `ARM64` (`aarch64`), Windows `x64`, and macOS `arm64` engines, plus RefluxPack for all three desktop OSes. Scene work, polish, and platform support are ongoing.
 >
 > **Clean-Room Release (Zero Game Data)**  
@@ -11,22 +11,22 @@
 
 ## Watch OpenReflux in Action
 
-The live v0.1.5 videos feature real in-game audio: the BGM beat, original SFX, and Femme's voice.
+The live v0.1.6 videos feature real in-game audio, UE5 overlay filters, cel outlines, bloom, continuous Femme presence, and original fanned tarot cards.
 
-- [Deep-Dive](https://youtu.be/0vWRq25WI3g) · 1080p
-- [Companion Short](https://www.youtube.com/shorts/XHVwmgUoCwY)
+- [Deep-Dive](https://youtu.be/_s6JOBnkxIA) · 1080p
+- [Companion Short](https://www.youtube.com/shorts/hbyPT3IwpXY)
 
 ## Why OpenReflux? — Performance vs. Original UE5
 
 | Measure | Original UE5 | OpenReflux |
 | --- | --- | --- |
-| Engine binary | 144.4 MiB (`PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe`, Unreal Engine 5.8) | Linux `x86_64`: ~607 KiB (`622,048 B`); Linux `aarch64`: ~648 KiB (`663,128 B`); Windows `x64`: ~660 KiB (`675,840 B`); macOS `arm64`: ~534 KiB (`547,288 B`). |
+| Engine binary | 144.4 MiB (`PUKEY_GODDESS_SHOT_TRICK-Win64-Shipping.exe`, Unreal Engine 5.8) | Linux `x86_64`: ~619 KiB (`634,336 B`); Linux `aarch64`: ~648 KiB (`663,160 B`); Windows `x64`: ~675 KiB (`691,200 B`); macOS `arm64`: ~535 KiB (`547,912 B`). |
 | Runtime stack | Windows x64 UE5 requires Proton/Wine on Linux and cannot run on ARM64 SBCs. | Native C23 + Ada 2022, GLES 3.0+ or Desktop OpenGL Core, SDL3 Audio on desktop and ALSA on ARM64 KMSDRM, zero garbage collection, a fixed 64 KiB static Ada core arena, and memory-mapped RPK1 packs. |
-| Linux x86_64 | Windows x64 only (requires Proton/Wine on Linux). | Zero ALSA; CTest `6/6` synthetic and `6/6` real `h264_v11.pak`; headless soak-99: `52.37 fps`, `0.004 ms` average / `0.030 ms` maximum switch, `265.12 MiB` RSS, `99/99` switches, `extra_sfx=42/42`. |
-| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw (`x86_64`), prior `19bdc64` run (Claw offline for v0.1.5): `59.99 fps`, `0.003 ms` average / `0.021 ms` maximum switch, `239.07 MiB` RSS (−57.4% vs prior build), `99/99` switches, `extra_sfx=42/42`. |
-| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S (`aarch64`, Mali-G31 Panfrost, zero FFmpeg): rapid-cut soak `13.41 fps` (`262` decoded frames), `0.008 ms` average / `0.029 ms` maximum switch, `hw_active=1`, hardware `AV1`, `212.30 MiB` RSS (−10.7% vs `v0.1.4`), `99/99` switches. |
-| Windows x64 | Native Windows build. | `openreflux.exe`, Wine soak-99: `53.69 fps`, `0.003 ms` average / `0.023 ms` maximum switch, `99/99` switches, `extra_sfx=42/42`. |
-| macOS arm64 | Not available. | Apple Silicon native Mach-O, `6/6` CTests PASS (`2.87s`). |
+| Linux x86_64 | Windows x64 only (requires Proton/Wine on Linux). | Zero ALSA; CTest `6/6` synthetic and `6/6` real `h264_v11.pak`; headless soak-99: `57.47 fps`, `0.004 ms` average switch, `263.93 MiB` RSS, `99/99` switches, `extra_sfx=42/42`. |
+| Linux handheld | Windows x64 only (requires Proton/Wine on Linux). | MSI Claw (`x86_64`), prior `19bdc64` run (Claw offline for v0.1.6): `59.99 fps`, `0.003 ms` average / `0.021 ms` maximum switch, `239.07 MiB` RSS (−57.4% vs prior build), `99/99` switches, `extra_sfx=42/42`. |
+| Single-board ARM64 | Not available (no ARM64 UE5 build). | Khadas VIM1S (`aarch64`, Mali-G31 Panfrost, zero FFmpeg): `213.54 MiB` RSS, `hw_active=1`, hardware `AV1`, `99/99` switches. |
+| Windows x64 | Native Windows build. | `openreflux.exe`, Wine soak-99: `55.31 fps`, `0.003 ms` average switch, `99/99` switches, `extra_sfx=42/42`. |
+| macOS arm64 | Not available. | Apple Silicon native Mach-O, `6/6` CTests PASS (`3.03s`). |
 | Saves and determinism | Unreal Engine save format. | Deterministic 2,560-byte atomic saves (`v1`–`v4`) with reproducible PRNG duel seeds. |
 
 ## What Makes OpenReflux Unique (Beyond 1:1 Parity)
@@ -34,6 +34,7 @@ The live v0.1.5 videos feature real in-game audio: the BGM beat, original SFX, a
 - **Smooth motion and playback.** High-refresh input accumulation and camera interpolation, cached GPU state and rendering, queued hardware video decoding and PBO uploads, and non-blocking display and audio pacing reduce stalls.
 
 - **Original game loop and visual parity.** The prologue and 3D entrance walk lead into 3D bar exploration and spotlight lighting. Stage 1–5 duels feature crimson vortex, violet smoke, and abyss backdrops, plus the bottle lineup, the 40-rank Drunken Deception trick card guide, high-alcohol Femme poses, and One_Shot reactions. The campaign includes Wall Mirror Silver and Gold keys, 3D Restroom revives, triptych painting stories, Bad Endings, and 99 Showdowns in Hell.
+- **v0.1.6 visual and overlay filter parity.** Original UE5 overlay filters include drunk ripple wave distortion, Level 2 swirling crimson smoke, Level 3 moonlit shadow veil, Level 4 monochrome pixel mosaic, and Restroom frost. Comic cel ink outlines, Dual-Kawase neon bloom, shallow-DoF bokeh windows, continuous Femme presence when picking cups and drinking, and original giant fanned tarot cards with a `112×198` tarot catalog aspect ratio complete the visuals.
 - **Bar visuals.** Lady is always visible behind the hanging bottle shelf and glowing pink shot glasses, with beat-synced idle loops.
 - **Full original UE5 SFX bank.** All 42/42 extended cues play through 8 mixer voices, with zero synthetic beeps.
 - **Reflux Extended Mode (`--ruleset extended`).** Enables the extended duel and campaign rules. The installer defaults to classic.
@@ -42,24 +43,24 @@ The live v0.1.5 videos feature real in-game audio: the BGM beat, original SFX, a
 - **616 original voiced Femme lines and 15-language subtitle parity.** The voice bank includes 297 banter lines/triggers in 11 languages, 211 bar, 67 endings, 19 reactions, 14 prologue, and 8 first-victory lines. Subtitles cover duels, the bar, the prologue, Wall Mirror keys, the first victory, and all 11 endings. Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
 - **Selectable 3D render resolution scaling.** Choose Native, 720p, 540p, 360p, or 216p under Settings. The interface and video stay at output resolution.
 
-## Downloads (`v0.1.5`)
+## Downloads (`v0.1.6`)
 
 | Target | Packages |
 | --- | --- |
-| Linux x86_64 engine | `openreflux-0.1.5-linux-x86_64.run`, `openreflux-0.1.5-linux-x86_64.tar.gz` |
-| Linux ARM64 engine | `openreflux-0.1.5-linux-aarch64.run`, `openreflux-0.1.5-linux-aarch64.tar.gz` |
-| Windows x64 engine | `openreflux-0.1.5-win-x64.zip` |
-| macOS arm64 engine | `openreflux-0.1.5-macos-arm64.tar.gz` |
-| RefluxPack for Linux x64 | `reflux-pack-0.1.5-linux-x64.tar.gz` |
-| RefluxPack for Windows x64 | `reflux-pack-0.1.5-win-x64.zip` |
-| RefluxPack for macOS arm64 | `reflux-pack-0.1.5-osx-arm64.tar.gz` |
-| Source archive | `openreflux-0.1.5-src.tar.gz` |
+| Linux x86_64 engine | `openreflux-0.1.6-linux-x86_64.run`, `openreflux-0.1.6-linux-x86_64.tar.gz` |
+| Linux ARM64 engine | `openreflux-0.1.6-linux-aarch64.run`, `openreflux-0.1.6-linux-aarch64.tar.gz` |
+| Windows x64 engine | `openreflux-0.1.6-win-x64.zip` |
+| macOS arm64 engine | `openreflux-0.1.6-macos-arm64.tar.gz` |
+| RefluxPack for Linux x64 | `reflux-pack-0.1.5-linux-x64.tar.gz` (compatible with v0.1.6 packs) |
+| RefluxPack for Windows x64 | `reflux-pack-0.1.5-win-x64.zip` (compatible with v0.1.6 packs) |
+| RefluxPack for macOS arm64 | `reflux-pack-0.1.5-osx-arm64.tar.gz` (compatible with v0.1.6 packs) |
+| Source archive | `openreflux-0.1.6-src.tar.gz` |
 
-Find the packages and the combined `openreflux-0.1.5-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.1.5-SHA256SUMS-x86_64.txt`, `openreflux-0.1.5-SHA256SUMS-aarch64.txt`, or `openreflux-0.1.5-SHA256SUMS-src.txt`.
+Find the packages and the combined `openreflux-0.1.6-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.1.6-SHA256SUMS-x86_64.txt`, `openreflux-0.1.6-SHA256SUMS-aarch64.txt`, or `openreflux-0.1.6-SHA256SUMS-src.txt`.
 
 ## Quickstart (Installer & Packing Your Steam Copy)
 
-1. Download the engine package for your platform and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.1.5-SHA256SUMS.txt`.
+1. Download the engine package for your platform and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.1.6-SHA256SUMS.txt`.
 2. Unpack RefluxPack and generate a local pack from your Steam installation. Use `--auto-steam` for one-click Steam game discovery, or set `STEAM_GAME_DIR` to the installed game directory. Set `GAME_USMAP` to the mapping file for that build. On Windows, use `RefluxPack.exe`. Use `--profile vim1s --video-codec av1` for hardware AV1 playback on Khadas VIM1S.
 
    ```sh
@@ -71,7 +72,7 @@ Find the packages and the combined `openreflux-0.1.5-SHA256SUMS.txt` covering al
 3. Run the installer for the target architecture with your pack. For the extracted engine archive, run `sh ./install` with the same options.
 
    ```sh
-   sh ./openreflux-0.1.5-linux-x86_64.run --pak reflux_assets.pak
+   sh ./openreflux-0.1.6-linux-x86_64.run --pak reflux_assets.pak
    "$HOME/.local/bin/openreflux"
    ```
 

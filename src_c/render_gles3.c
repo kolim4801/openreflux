@@ -138,6 +138,7 @@ static const char *const card_names[] = {
 };
 struct bloom_target {
     GLuint fbo, texture;
+    GLint width, height;
 };
 
 struct bar_bloom {
@@ -155,18 +156,18 @@ struct bar_bloom {
     GLint hint_params;
     GLint hint_motion;
     GLuint program;
-    GLint source, room, filter, radius;
+    GLint source, room, pass, radius;
     GLint width, height;
     bool ready, mask_failed, blit_checked;
     unsigned hint_slots;
     float hint_bounds[4];
-    struct bloom_target capture, filtered, mask;
+    struct bloom_target capture, mips[4], mask, dof_scratch;
 };
 
 struct bar_framebuffer {
     GLuint fbo, color, depth;
-    GLint width, height;
-    GLenum depth_fmt;
+    GLint width, height, samples;
+    GLenum color_fmt, depth_fmt;
 };
 
 struct bar_view_cache {
@@ -218,6 +219,7 @@ struct fog_uniforms {
 };
 
 struct video_uniforms {
+    GLint backdrop_only, has_stage_screen_tex, stage_screen_tex, mosaic_off;
     GLint backdrop_baseline_wave;
     GLint backdrop_vignette;
     GLint backdrop_wave;
@@ -324,6 +326,8 @@ struct rfx_render_ctx {
     bool gl_ready, is_gles, has_etc2;
     int default_depth_bits, default_alpha_bits;
     GLint default_samples;
+    float max_aniso;
+    GLint max_msaa_samples;
     GLuint cur_draw_fbo, cur_read_fbo;
     GLint cur_viewport[4];
     bool bloom_enabled, show_fps, duel_tex_bloom;
@@ -421,7 +425,7 @@ struct rfx_render_ctx {
     GLuint duel_table_backdrop, duel_lineup_backdrop;
     GLuint duel_pick_backdrop, duel_fg_table, duel_pick_fg, duel_table_fg;
     bool duel_fg_pass;
-    struct bar_framebuffer scene_target;
+    struct bar_framebuffer scene_target, msaa_target;
     struct bar_bloom bloom;
     float soul_hint_profile[8], soul_focus_profile[8];
     float soul_hint_motion[7], soul_focus_motion[7];
@@ -584,11 +588,11 @@ static const uint8_t font5x7[96][5] = {
     {0,0,127,0,0},{0,65,54,8,0},{8,4,8,16,8},{0}
 };
 
-static void texture_setup(GLenum target, GLuint tex, GLint filter)
+static void texture_setup(GLenum target, GLuint tex, GLint sampling)
 {
     glBindTexture(target,tex);
-    glTexParameteri(target,GL_TEXTURE_MIN_FILTER,filter);
-    glTexParameteri(target,GL_TEXTURE_MAG_FILTER,filter);
+    glTexParameteri(target,GL_TEXTURE_MIN_FILTER,sampling);
+    glTexParameteri(target,GL_TEXTURE_MAG_FILTER,sampling);
     glTexParameteri(target,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
     glTexParameteri(target,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
 }
@@ -693,6 +697,10 @@ static struct bar_uniforms cache_bar_uniforms(GLuint program)
 static struct video_uniforms cache_video_uniforms(GLuint program)
 {
     return (struct video_uniforms){
+        .backdrop_only = glGetUniformLocation(program, "u_backdrop_only"),
+        .has_stage_screen_tex = glGetUniformLocation(program, "u_has_stage_screen_tex"),
+        .stage_screen_tex = glGetUniformLocation(program, "u_stage_screen_tex"),
+        .mosaic_off = glGetUniformLocation(program, "u_mosaic_off"),
         .backdrop_baseline_wave = glGetUniformLocation(program, "u_backdrop_baseline_wave"),
         .backdrop_vignette = glGetUniformLocation(program, "u_backdrop_vignette"),
         .backdrop_wave = glGetUniformLocation(program, "u_backdrop_wave"),
@@ -765,6 +773,16 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     rfx_display_get_fb_bits(display, &c->default_depth_bits, &c->default_alpha_bits);
     c->default_samples = 0;
     glGetIntegerv(GL_SAMPLES, &c->default_samples);
+    while (glGetError() != GL_NO_ERROR) {}
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &c->max_aniso);
+    if (glGetError() != GL_NO_ERROR || c->max_aniso < 2.0f) c->max_aniso = 0.0f;
+    else c->max_aniso = fminf(c->max_aniso, 8.0f);
+#if defined(RFX_BACKEND_KMSDRM)
+    c->max_msaa_samples = 0;
+#else
+    glGetIntegerv(GL_MAX_SAMPLES, &c->max_msaa_samples);
+    c->max_msaa_samples = (glGetError() == GL_NO_ERROR && c->max_msaa_samples >= 4) ? 4 : 0;
+#endif
     const char *ver = (const char *)glGetString(GL_VERSION);
     c->is_gles = ver && strncmp(ver, "OpenGL ES", 9) == 0;
     c->has_etc2 = c->is_gles;
@@ -802,7 +820,7 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     if (c->bloom.program) {
         c->bloom.source = glGetUniformLocation(c->bloom.program, "u_source");
         c->bloom.room = glGetUniformLocation(c->bloom.program, "u_room");
-        c->bloom.filter = glGetUniformLocation(c->bloom.program, "u_filter");
+        c->bloom.pass = glGetUniformLocation(c->bloom.program, "u_pass");
         c->bloom.radius = glGetUniformLocation(c->bloom.program, "u_radius");
         c->bloom.soul_hints = glGetUniformLocation(c->bloom.program, "u_soul_hints");
         c->bloom.hint_overlay = glGetUniformLocation(c->bloom.program, "u_hint_overlay");
@@ -1123,20 +1141,46 @@ static uint8_t *decode_etc2(GLsizei width, GLsizei height, GLsizei size, const u
     return rgba;
 }
 
-static bool upload_etc2(const rfx_render_ctx_t *c, GLuint *texture, GLsizei width, GLsizei height, GLsizei size, const uint8_t *data)
+#if !defined(RFX_BACKEND_KMSDRM)
+static void apply_mipmaps_and_aniso(const rfx_render_ctx_t *c, GLenum target)
 {
-    uint8_t *rgba = c->has_etc2 ? NULL : decode_etc2(width, height, size, data);
-    if (!c->has_etc2 && !rgba) return false;
+    if (c->max_aniso >= 2.0f) {
+        glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, c->max_aniso);
+        (void)glGetError();
+    }
+    PFNGLGENERATEMIPMAPPROC generate_mipmap = glGenerateMipmap;
+    if (generate_mipmap) {
+        generate_mipmap(target);
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    }
+}
+#endif
+
+static bool upload_etc2(const rfx_render_ctx_t *c, GLuint *texture, GLsizei width, GLsizei height,
+                        GLsizei size, const uint8_t *data, bool mipmaps)
+{
+#if defined(RFX_BACKEND_KMSDRM)
+    mipmaps = false;
+#endif
+    const bool compressed = c->has_etc2 && !mipmaps;
+    uint8_t *rgba = compressed ? NULL : decode_etc2(width, height, size, data);
+    if (!compressed && !rgba) return false;
     if (*texture) glDeleteTextures(1, texture);
     glGenTextures(1, texture);
     glBindTexture(GL_TEXTURE_2D, *texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    if (c->has_etc2)
+    if (compressed)
         glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA8_ETC2_EAC, width, height, 0, size, data);
     else
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     free(rgba);
+#if !defined(RFX_BACKEND_KMSDRM)
+    if (mipmaps) {
+        if (glGetError() != GL_NO_ERROR) return false;
+        apply_mipmaps_and_aniso(c, GL_TEXTURE_2D);
+    }
+#endif
     return *texture != 0;
 }
 
@@ -1161,7 +1205,7 @@ static bool upload_flipbook_frame(rfx_render_ctx_t *c, struct flipbook_bank *ban
             free(rgba);
         }
     } else {
-        if (!upload_etc2(c, &bank->tex, item->w, item->h, (GLsizei)item->frame_bytes, src)) return false;
+        if (!upload_etc2(c, &bank->tex, item->w, item->h, (GLsizei)item->frame_bytes, src, false)) return false;
         bank->tex_w = item->w;
         bank->tex_h = item->h;
     }
@@ -1193,7 +1237,7 @@ static bool mount_tray_art(rfx_render_ctx_t *c, const uint8_t *data, uint64_t si
     if (next != tiles) return false;
     memcpy(c->tray_clips,clips,sizeof clips);
     if (c->gl_ready &&
-        !upload_etc2(c, &c->tray_texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header)) return false;
+        !upload_etc2(c, &c->tray_texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header,true)) return false;
     fprintf(stderr,"render: tray_bottles=%u tray_glass_frames=%u\n",TRAY_BOTTLES,tiles - TRAY_BOTTLES);
     return true;
 }
@@ -1225,9 +1269,15 @@ static void release_bar_framebuffer(struct bar_framebuffer *target)
     *target = (struct bar_framebuffer){0};
 }
 
+static void release_bar_bloom_targets(struct bar_bloom *bloom);
+
 static void release_bar_layout(rfx_render_ctx_t *c)
 {
-    if (c->gl_ready) release_bar_framebuffer(&c->bar_cache.target);
+    if (c->gl_ready) {
+        release_bar_framebuffer(&c->bar_cache.target);
+        release_bar_framebuffer(&c->msaa_target);
+        release_bar_bloom_targets(&c->bloom);
+    }
     c->bar_cache = (struct bar_view_cache){0};
     release_bar_geometry(&c->bar_layout, c->gl_ready);
     release_bar_geometry(&c->bar_entry, c->gl_ready);
@@ -1371,9 +1421,11 @@ static bool mount_bar_geometry(rfx_render_ctx_t *c, struct bar_geometry *geometr
     uint64_t texture_count = read_le(data + 8, 4);
     if (!texture_count || texture_count > BAR_LAYOUT_BATCHES) return false;
 
-    bool compressed_array = c->has_etc2;
-#if !defined(__linux__)
-    if (!c->is_gles && !glTexStorage3D) compressed_array = false;
+    const bool compressed_array =
+#if defined(RFX_BACKEND_KMSDRM)
+        c->has_etc2;
+#else
+        false;
 #endif
     if (c->gl_ready && mobile) {
         glGenTextures(1, &geometry->texture_array);
@@ -1412,13 +1464,19 @@ static bool mount_bar_geometry(rfx_render_ctx_t *c, struct bar_geometry *geometr
                     free(rgba);
                 }
             } else {
-                if (!upload_etc2(c, &geometry->textures[i], (GLsizei)w, (GLsizei)h, (GLsizei)bytes, data + off)) goto invalid;
+                if (!upload_etc2(c, &geometry->textures[i], (GLsizei)w, (GLsizei)h, (GLsizei)bytes, data + off, true)) goto invalid;
                 ++geometry->uploaded_textures;
             }
             if (glGetError() != GL_NO_ERROR) goto invalid;
         }
         off += (size_t)bytes;
     }
+#if !defined(RFX_BACKEND_KMSDRM)
+    if (c->gl_ready && mobile) {
+        apply_mipmaps_and_aniso(c, GL_TEXTURE_2D_ARRAY);
+        if (glGetError() != GL_NO_ERROR) goto invalid;
+    }
+#endif
 
     for (unsigned i = 0; i < BAR_HINT_COUNT; ++i)
         for (unsigned k = 0; k < 3; ++k) {
@@ -1791,7 +1849,7 @@ static bool mount_bar_rabbits(rfx_render_ctx_t *c,const uint8_t *data,uint64_t s
     }
     c->rabbits.mask = 0x9f;
     if (c->gl_ready &&
-        !upload_etc2(c, &c->rabbits.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header)) return false;
+        !upload_etc2(c, &c->rabbits.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header,false)) return false;
     return true;
 }
 
@@ -1838,7 +1896,7 @@ static bool mount_bar_flames(rfx_render_ctx_t *c, const uint8_t *data, uint64_t 
         c->flames.item[i].phase = phase;
     }
     if (c->gl_ready) {
-        if (!upload_etc2(c, &c->flames.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(width * height),data + off)) return false;
+        if (!upload_etc2(c, &c->flames.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(width * height),data + off,false)) return false;
         if (glGetError() != GL_NO_ERROR) return false;
     }
     c->flames.height = (unsigned)height;
@@ -1871,7 +1929,7 @@ static bool mount_standing_actor(rfx_render_ctx_t *c, const uint8_t *data, size_
           actor->alpha_clip > 0 && actor->alpha_clip < 1.0f))
         return false;
     if (c->gl_ready) {
-        if (!upload_etc2(c, &actor->texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 28)) return false;
+        if (!upload_etc2(c, &actor->texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 28, false)) return false;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (glGetError() != GL_NO_ERROR) return false;
@@ -1903,7 +1961,7 @@ static bool mount_prologue_wave(rfx_render_ctx_t *c, const uint8_t *data, uint64
         c->wave.up[i] = up;
     }
     if (c->gl_ready) {
-        if (!upload_etc2(c, &c->wave.texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 104)) return false;
+        if (!upload_etc2(c, &c->wave.texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 104, false)) return false;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (glGetError() != GL_NO_ERROR) return false;
@@ -1957,7 +2015,7 @@ static bool mount_ui_font(rfx_render_ctx_t *c, unsigned id, const uint8_t *data,
 
 static bool mount_etc2_table(rfx_render_ctx_t *c, const char magic[4], const uint8_t *data,
                              size_t size, GLuint *tex_out, uint16_t *w_out, uint16_t *h_out,
-                             unsigned max_slots)
+                             unsigned max_slots, bool mipmaps)
 {
     if (size < 8 || memcmp(data, magic, 4)) return false;
     unsigned count = (unsigned)read_le(data + 4, 4);
@@ -1976,7 +2034,7 @@ static bool mount_etc2_table(rfx_render_ctx_t *c, const char magic[4], const uin
             return false;
         w_out[slot] = tw;
         h_out[slot] = th;
-        if (c->gl_ready && !upload_etc2(c, &tex_out[slot], tw, th, (GLsizei)tsize, data + off)) return false;
+        if (c->gl_ready && !upload_etc2(c, &tex_out[slot], tw, th, (GLsizei)tsize, data + off, mipmaps)) return false;
     }
     return true;
 }
@@ -2094,7 +2152,7 @@ static bool mount_soul_ghosts(rfx_render_ctx_t *c, const uint8_t *data, uint64_t
     const uint8_t *frame = data + 12;
     for (unsigned i = 0; i < UI_GHOST_COUNT; ++i)
         for (unsigned j = 0; j < UI_GHOST_FRAMES; ++j, frame += frame_bytes)
-            if (!upload_etc2(c, &c->ghost_tex[i][j], UI_GHOST_SIZE, UI_GHOST_SIZE, frame_bytes, frame)) return false;
+            if (!upload_etc2(c, &c->ghost_tex[i][j], UI_GHOST_SIZE, UI_GHOST_SIZE, frame_bytes, frame, false)) return false;
     return true;
 }
 
@@ -2261,13 +2319,13 @@ bool rfx_render_mount_pak(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak)
         }
         if (kind == 52) {
             if (!range(pos, size, pak->size) || !mount_etc2_table(c, "UIC1", pak->data + pos, size,
-                c->ui_chrome, c->ui_chrome_w, c->ui_chrome_h, UI_CHROME_SLOTS))
+                c->ui_chrome, c->ui_chrome_w, c->ui_chrome_h, UI_CHROME_SLOTS, true))
                 return false;
             continue;
         }
         if (kind == 53) {
             if (!range(pos, size, pak->size) || !mount_etc2_table(c, "END1", pak->data + pos, size,
-                c->ending_thumbs, c->ending_thumb_w, c->ending_thumb_h, ENDING_THUMB_SLOTS))
+                c->ending_thumbs, c->ending_thumb_w, c->ending_thumb_h, ENDING_THUMB_SLOTS, false))
                 return false;
             continue;
         }
@@ -2506,7 +2564,8 @@ bool rfx_render_mount_pak(rfx_render_ctx_t *c, const rfx_mapped_file_t *pak)
             if (id >= TEXTURE_SLOTS) continue;
             if (!a || !b || a > INT_MAX || b > INT_MAX || size > INT_MAX || size != ((a+3)/4)*((b+3)/4)*16) return false;
             if (!c->gl_ready) continue;
-            if (!upload_etc2(c, &c->textures[id], (GLsizei)a, (GLsizei)b, (GLsizei)size, pak->data + pos)) return false;
+            bool card_mips = (id >= TRICK_BACK_TEXTURE && id < KEY_REVEAL_TEXTURE);
+            if (!upload_etc2(c, &c->textures[id], (GLsizei)a, (GLsizei)b, (GLsizei)size, pak->data + pos, card_mips)) return false;
         } else {
             if (id >= MESH_SLOTS) continue;
             if (size < 8 || !a || !b || a > 65536 || b > INT_MAX || read_le(pak->data+pos,4)!=a || read_le(pak->data+pos+4,4)!=b || size != 8+a*40+b*2) return false;
@@ -2747,7 +2806,7 @@ static bool upload_ending_panel(rfx_render_ctx_t *c, uint16_t panel_id)
         return false;
 
     glActiveTexture(GL_TEXTURE0);
-    if (!upload_etc2(c, &c->ending_panel_tex, w, h, (GLsizei)size, c->ending_panels_base + off)) return false;
+    if (!upload_etc2(c, &c->ending_panel_tex, w, h, (GLsizei)size, c->ending_panels_base + off, false)) return false;
     c->uploaded_ending_panel = panel_id;
     c->ending_panel_w = w;
     c->ending_panel_h = h;
@@ -3083,7 +3142,7 @@ static void set_bar_lighting(const rfx_render_ctx_t *c, const rfx_render_state_t
     glUniform1i(u->bar_look,bar_look);
     if (bar_look) {
         const GLint *viewport = c->cur_viewport;
-        if (bar_look == 1) {
+        {
             GLint eye_field = u->view_eye;
             if (duel) {
                 glUniform3fv(eye_field, 1, c->duel.eye);
@@ -3246,6 +3305,8 @@ static void scene3d(rfx_render_ctx_t *c,const rfx_render_state_t *s,float aspect
     glUniform1i(u->use_model,0);
     glUniform1i(u->has_restroom_tex,walls || tiles);
     if (restroom) {
+        glUniform3f(u->view_eye, s->cam_pos[0],
+                    s->cam_pos[1] + (c->bar_navigation ? c->bar_eye_height : 1.45f), s->cam_pos[2]);
         glUniform1i(u->restroom_candles,active_candles < 3 ? active_candles : 3);
         glUniform1i(u->restroom_tiles,6);
         glActiveTexture(GL_TEXTURE6);
@@ -3322,6 +3383,67 @@ static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, flo
                           const GLint viewport[4]);
 static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s,
                                const float room[16], float time);
+static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GLint height,
+                                 GLenum color_fmt, GLenum depth_fmt, GLint samples);
+#if !defined(RFX_BACKEND_KMSDRM)
+static void soften_duel_backdrop(rfx_render_ctx_t *c, GLuint texture);
+#endif
+
+static void draw_scene3d(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect, float time_sec,
+                         bool duel, uint8_t active_candles, struct bar_framebuffer *msaa)
+{
+#if !defined(RFX_BACKEND_KMSDRM)
+    const GLuint draw = c->cur_draw_fbo, read = c->cur_read_fbo;
+    if (msaa && msaa->samples >= 0 && c->max_msaa_samples >= 4 &&
+        (draw || !c->default_samples)) {
+        const GLint *vp = c->cur_viewport;
+        const GLint right = vp[0] + vp[2], top = vp[1] + vp[3];
+        // GLES MSAA resolves require the same rectangle coordinates on both FBOs.
+        const GLenum color_fmt = !draw && c->is_gles && !c->default_alpha_bits ? GL_RGB8 : GL_RGBA8;
+        const GLenum depth_fmt = duel ? GL_DEPTH_COMPONENT24 :
+            draw == c->scene_target.fbo && draw ? c->scene_target.depth_fmt :
+            draw == c->bar_cache.target.fbo && draw ? c->bar_cache.target.depth_fmt :
+            c->default_depth_bits == 16 ? GL_DEPTH_COMPONENT16 : GL_DEPTH_COMPONENT24;
+        const bool resolve_depth = !duel || c->duel_fg_pass;
+        bool ready = bind_bar_framebuffer(msaa, right, top, color_fmt, depth_fmt, c->max_msaa_samples);
+        bool depth_ready = false;
+        if (ready) {
+            c->cur_draw_fbo = c->cur_read_fbo = msaa->fbo;
+            glDepthMask(GL_TRUE);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            scene3d(c, s, aspect, time_sec, duel, active_candles);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+            c->cur_draw_fbo = draw;
+            glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            ready = glGetError() == GL_NO_ERROR;
+            if (ready && resolve_depth) {
+                glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top,
+                                  GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                depth_ready = glGetError() == GL_NO_ERROR;
+            }
+        } else {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+        c->cur_draw_fbo = draw;
+        c->cur_read_fbo = read;
+        if (ready) {
+            if (resolve_depth && !depth_ready) {
+                // Sprites still need scene depth when the destination depth format differs.
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                scene3d(c, s, aspect, time_sec, duel, active_candles);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            }
+            return;
+        }
+        release_bar_framebuffer(msaa);
+        msaa->samples = -1;
+    }
+#else
+    (void)msaa;
+#endif
+    scene3d(c, s, aspect, time_sec, duel, active_candles);
+}
 
 static const struct {
     unsigned width;
@@ -3341,7 +3463,7 @@ static enum rfx_render_resolution selected_resolution(const rfx_game_menu_state_
 
 
 static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, bool fg_only,
-                            int width, int height, GLuint *out_tex)
+                            int width, int height, GLuint *out_tex, struct bar_framebuffer *msaa)
 {
     GLuint texture = 0;
     glGenTextures(1,&texture);
@@ -3358,13 +3480,12 @@ static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, boo
         c->duel = *dv;
         c->soul_hints_active = false;
         c->duel_fg_pass = fg_only;
-        glViewport(0,0,width,height);
         if (fg_only) glClearColor(0,0,0,0);
         else glClearColor(.01f,.005f,.01f,1);
         glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
         glDepthMask(GL_TRUE);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        scene3d(c,&view,aspect,0,true,0);
+        draw_scene3d(c, &view, aspect, 0, true, 0, msaa);
         c->duel_fg_pass = false;
         const bool scene_ok = glGetError() == GL_NO_ERROR;
         if (fg_only) {
@@ -3374,6 +3495,9 @@ static void render_duel_tex(rfx_render_ctx_t *c, const struct duel_view *dv, boo
         } else if (scene_ok && c->bloom.program && c->bloom_enabled) {
             draw_bar_bloom(c,&view,aspect,(const GLint[4]){0,0,width,height});
         }
+#if !defined(RFX_BACKEND_KMSDRM)
+        if (!fg_only && scene_ok && c->bloom.program) soften_duel_backdrop(c, texture);
+#endif
         glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
         glDisable(GL_BLEND);
         c->soul_hints_active = soul_hints;
@@ -3396,12 +3520,16 @@ static bool bake_duel_pair(rfx_render_ctx_t *c, const struct duel_view *view,
     if (fbo && depth) {
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);
         c->cur_draw_fbo = c->cur_read_fbo = fbo;
+        glViewport(0, 0, width, height);
         memcpy(c->cur_viewport, (GLint[4]){0, 0, width, height}, sizeof c->cur_viewport);
         glBindRenderbuffer(GL_RENDERBUFFER,depth);
-        glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT16,width,height);
+        const GLenum depth_fmt = c->max_msaa_samples >= 4 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16;
+        glRenderbufferStorage(GL_RENDERBUFFER,depth_fmt,width,height);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth);
-        render_duel_tex(c,view,false,width,height,bg);
-        if (*bg) render_duel_tex(c,view,true,width,height,fg);
+        struct bar_framebuffer msaa = {0};
+        render_duel_tex(c,view,false,width,height,bg,&msaa);
+        if (*bg) render_duel_tex(c,view,true,width,height,fg,&msaa);
+        release_bar_framebuffer(&msaa);
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,(GLuint)draw);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,(GLuint)read);
@@ -3422,9 +3550,15 @@ static bool bake_duel_pair(rfx_render_ctx_t *c, const struct duel_view *view,
 static void cache_duel_backdrop(rfx_render_ctx_t *c, uint8_t match_phase, const rfx_game_menu_state_t *menu, bool prewarm_one)
 {
     enum { EYE_FAILED = 1, TABLE_FAILED = 2, PICK_FAILED = 4 };
-    int w = (int)render_resolutions[selected_resolution(menu)].width;
+    const enum rfx_render_resolution resolution = selected_resolution(menu);
+    int w = (int)render_resolutions[resolution].width;
     if (w <= 0 || w > 1280) w = 1280;
+#if !defined(RFX_BACKEND_KMSDRM)
+    if (resolution == RFX_RES_NATIVE && c->cur_viewport[2] > 0)
+        w = c->cur_viewport[2] > 1920 ? 1920 : c->cur_viewport[2];
+#endif
     const int h = w * 9 / 16;
+    if (h <= 0) return;
     if (c->duel_tex_w != w || c->duel_tex_h != h || c->duel_tex_bloom != c->bloom_enabled) {
         GLuint *textures[] = {&c->duel_backdrop, &c->duel_table_backdrop, &c->duel_pick_backdrop,
                               &c->duel_fg_table, &c->duel_table_fg, &c->duel_pick_fg};
@@ -3534,8 +3668,12 @@ static void upload_video_plane(GLenum internal, GLenum format, uint32_t width, u
 static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                        const rfx_video_frame_t *f, float time_sec, bool use_drunk_profiles,
                        const float *placement, float foreground_scale, float off_x, float off_y,
-                       bool plain, bool keyed_overlay, int story_stage)
+                       bool plain, bool keyed_overlay, int story_stage,
+                       GLuint custom_backdrop, bool backdrop_only, bool mosaic_off)
 {
+    GLuint p = backdrop_only ? c->video : c->video_nv12;
+    const struct video_uniforms *u = backdrop_only ? &c->video_u : &c->video_nv12_u;
+    if (backdrop_only) goto video_setup;
     const bool valid = f && f->valid;
 #if defined(__linux__)
     const bool dmabuf = valid && f->is_dmabuf;
@@ -3543,15 +3681,24 @@ static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
 #else
     const bool dmabuf = false;
 #endif
-    if (!valid && !c->has_sw_video) return;
+    if (!valid && !c->has_sw_video) {
+#if defined(__linux__)
+        if (c->held_vaapi_image != EGL_NO_IMAGE_KHR && c->external) {
+            p = c->external;
+            u = &c->external_u;
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_EXTERNAL_OES, c->oes_tex);
+            goto video_setup;
+        }
+#endif
+        return;
+    }
     if (valid && (!f->width || !f->height ||
         f->width > INT_MAX || f->height > INT_MAX || f->stride_y < f->width ||
         f->stride_uv < ((f->width + 1u) / 2u) * (f->is_yuv420p && !dmabuf ? 1u : 2u) ||
         f->stride_y > INT_MAX || f->stride_uv > INT_MAX))
         return;
 
-    GLuint p = c->video_nv12;
-    const struct video_uniforms *u = &c->video_nv12_u;
     glActiveTexture(GL_TEXTURE0);
 #if defined(__linux__)
     if (dmabuf) {
@@ -3668,7 +3815,15 @@ static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         glActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D,c->video_v_tex ? c->video_v_tex : c->white);
     }
+video_setup:
     glUseProgram(p);
+    glUniform1i(u->backdrop_only, backdrop_only);
+    glUniform1i(u->mosaic_off, backdrop_only ? 0 : mosaic_off);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, story_stage == 3 && c->ui_chrome[72] ? c->ui_chrome[72] : c->white);
+    glUniform1i(u->has_stage_screen_tex, story_stage == 3 && c->ui_chrome[72] != 0);
+    glUniform1i(u->stage_screen_tex, 5);
+    glActiveTexture(GL_TEXTURE0);
     glUniform1f(u->sprite_alpha_clip, -1.0f);
     glUniform1i(u->fog.has_room_fog,0);
     glUniform1f(u->foreground_scale, foreground_scale);
@@ -3694,17 +3849,20 @@ static void video_pass(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         glDisable(GL_DEPTH_TEST);
     }
     glUniform1i(u->video,0);
-    if (!dmabuf) {
+    if (p != c->video_nv12 || backdrop_only) {
+        glUniform1i(u->video_planar,0);
+    } else {
         glUniform1i(u->video_uv,1);
         glUniform1i(u->video_v,4);
         glUniform1i(u->video_planar,c->video_planar ? 1 : 0);
     }
-    const bool duel_backdrop = use_drunk_profiles && c->duel_backdrop;
+    GLuint bd = custom_backdrop ? custom_backdrop : c->duel_backdrop;
+    const bool duel_backdrop = backdrop_only ? custom_backdrop != 0 : use_drunk_profiles && bd;
     glUniform1i(u->use_duel_backdrop,duel_backdrop);
     glUniform1i(u->duel_backdrop,2);
-    if (duel_backdrop) {
+    if (duel_backdrop || backdrop_only) {
         glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D,c->duel_backdrop);
+        glBindTexture(GL_TEXTURE_2D,bd);
     }
     GLuint stage_tex = story_stage == 2 ? c->ui_chrome[70] : story_stage == 3 ? c->ui_chrome[71] :
                        story_stage >= 4 ? c->ui_chrome[73] : 0;
@@ -3738,7 +3896,7 @@ static void bar_actor(rfx_render_ctx_t *c, const rfx_render_state_t *s,
     float room[16], placement[16];
     room_projection(c, room, s, aspect);
     matrix_mul(placement, room, world);
-    video_pass(c, s, frame, time_sec, false, placement, 1.0f, 0, 0, false, false, 0);
+    video_pass(c, s, frame, time_sec, false, placement, 1.0f, 0, 0, false, false, 0, 0, false, false);
 }
 
 static void draw_prologue_spotlight(rfx_render_ctx_t *c, const rfx_render_state_t *view)
@@ -3772,6 +3930,13 @@ static void begin_room_sprites(rfx_render_ctx_t *c, const rfx_render_state_t *s,
 {
     const struct video_uniforms *u = &c->video_u;
     glUseProgram(c->video);
+    glUniform1i(u->backdrop_only, 0);
+    glUniform1i(u->story_stage, 0);
+    glUniform1i(u->mosaic_off, 1);
+    glUniform1i(u->has_stage_screen_tex, 0);
+    glUniform1i(u->use_duel_backdrop, 0);
+    glUniform1i(u->use_backdrop_profile, 0);
+    glUniform1f(u->rim_glow, 0.0f);
     glUniform1i(u->place_in_room, GL_TRUE);
     glUniform1f(u->sprite_alpha_clip, alpha);
     glUniform1i(u->sprite_flame,0);
@@ -4525,8 +4690,8 @@ static void ui_shape(float x,float y,float w,float h,float r,float g,float b,flo
 static void restroom_wake_vignette(rfx_render_ctx_t *c)
 {
     if (c->ui_chrome[96]) {
-        draw_tex_mode(c, c->ui_chrome[96], 0, 0, 1280, 720, .008f, .008f, .016f, .99f, .34f, .84f, 0, 15.0f);
-        ui_shape(0, 0, 1280, 720, 0, 0, .015f, .36f, 0, 2, 42);
+        draw_tex_mode(c, c->ui_chrome[96], 0, 0, 1280, 720, .008f, .008f, .016f, .99f, .20f, .74f, 0, 15.0f);
+        ui_shape(0, 0, 1280, 720, 0, 0, .015f, .44f, 0, 2, 42);
         return;
     }
     ui_shape(0,0,1280,720,.44f,.24f,.72f,.55f,0,2,47);
@@ -4579,7 +4744,7 @@ static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned 
         }
         if (c->ui_chrome[62]) draw_chrome(c,62,sx,422,shelf_w,16,.88f,.82f,.86f,1);
         else rect(sx,424,shelf_w,12,.12f,.075f,.08f,.98f);
-        rect(sx+16,422,shelf_w-32,2.5f,.92f,.86f,.88f,.88f);
+        rect(sx+16,422,shelf_w-32,3.0f,.98f,.90f,.94f,.95f);
     }
     if (glass_pick || prep || toast_mode) {
         GLuint table = toast_mode ? c->duel_fg_table : glass_pick ? c->duel_pick_backdrop : c->duel_table_backdrop;
@@ -4588,7 +4753,8 @@ static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned 
         for (unsigned i = 0; i < count; ++i) {
             if (h->tray_consumed_mask & (1u << i)) continue;
             float cx = tray_slot_x(h->match_phase,count,i);
-            draw_tex_mode(c,c->white,cx-52,base_y-10,104,26,1.0f,.72f,.84f,.14f,2.6f,0,2.0f,14.0f);
+            draw_tex_mode(c,c->white,cx-63,base_y-14,126,34,1.0f,.52f,.78f,.26f,2.4f,0,2.0f,14.0f);
+            draw_tex_mode(c,c->white,cx-38,base_y-6,76,18,1.0f,.78f,.92f,.34f,2.8f,0,2.0f,14.0f);
             if (h->tray_revealed_mask & (1u << i)) {
                 float cy = base_y + 2.f;
                 if (c->ui_chrome[95]) {
@@ -4601,7 +4767,7 @@ static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned 
                 }
                 else draw_rune_coaster(cx,cy);
             }
-            ui_shape(cx-34,base_y-4,68,12,0,0,0,.38f,6,0,0);
+            ui_shape(cx-29,base_y-4,58,10,0,0,0,.52f,5,0,0);
         }
     }
     if (!c->tray_texture) return;
@@ -4617,7 +4783,7 @@ static void draw_tray_art(rfx_render_ctx_t *c,const rfx_hud_state_t *h,unsigned 
         tray_tile(tile,cx-size/2,y,size,size,light_mode);
     }
     if (ui_count) flush_ui(c,1280,720,c->tray_texture);
-    if (lineup) draw_tex_mode(c, c->white, 430, 0, 420, 438, .96f, .82f, .86f, .12f, .16f, .33f, 1.0f, 14.0f);
+    if (lineup) draw_tex_mode(c, c->white, 420, 0, 440, 448, .98f, .84f, .88f, .15f, .16f, .33f, 1.35f, 14.0f);
 }
 
 static void draw_trick_texture(rfx_render_ctx_t *c, unsigned id,
@@ -4672,24 +4838,30 @@ static void duel_help_badge(rfx_render_ctx_t *c, float cx, float cy)
 
 static void draw_rule_crest(unsigned gauge)
 {
+    ui_shape(1082,92,68,26,0,0,0,.44f,10,0,0);
     for (unsigned i = 0; i < 2; ++i) {
-        static const float segments[6][4] = {
-            {1090,60,10,10}, {1082,58,10,9}, {1074,60,10,9},
-            {1068,65,9,10}, {1066,73,8,10}, {1069,81,7,11}
+        static const float segments[8][4] = {
+            {1091,59,15,13}, {1082,55,14,13}, {1073,55,13,13},
+            {1067,59,12,13}, {1064,66,11,13}, {1065,74,10,12},
+            {1069,81,9,10}, {1075,85,7,8}
         };
-        for (unsigned j = 0; j < 6; ++j) {
+        for (unsigned j = 0; j < 8; ++j) {
             float x = i == 0 ? segments[j][0] : 2232 - segments[j][0] - segments[j][2];
             float y = segments[j][1], w = segments[j][2], h = segments[j][3];
-            ui_shape(x,y,w,h,.12f,.09f,.12f,1,h/2,0,0);
-            ui_shape(x+2,y+2,w-4,2,.25f,.20f,.24f,1,1,0,0);
+            ui_shape(x,y,w,h,.11f,.085f,.12f,1,h/2,0,0);
+            ui_shape(x+1.5f,y+2,w-3,2.5f,.24f,.19f,.24f,.80f,1,0,0);
         }
     }
-    ui_shape(1098,64,36,24,.15f,.11f,.15f,1,10,0,0);
-    ui_shape(1101,67,30,10,.22f,.17f,.22f,1,5,0,0);
-    ui_shape(1101,79,30,16,.13f,.09f,.13f,1,8,0,0);
-    ui_shape(1107,89,18,22,.11f,.08f,.12f,1,7,0,0);
-    ui_shape(1110,105,12,8,.08f,.06f,.09f,1,4,0,0);
-    rect(1115,96,2,10,.03f,.02f,.04f,1);
+    ui_shape(1097,62,38,27,.18f,.14f,.18f,1,11,0,0);
+    ui_shape(1101,64,30,14,.26f,.21f,.26f,1,7,0,0);
+    ui_shape(1098,77,36,9,.22f,.17f,.22f,1,4,0,0);
+    ui_shape(1100,84,12,13,.16f,.12f,.17f,1,5,0,0);
+    ui_shape(1120,84,12,13,.16f,.12f,.17f,1,5,0,0);
+    ui_shape(1105,89,22,18,.20f,.15f,.20f,1,7,0,0);
+    ui_shape(1109,102,14,10,.14f,.10f,.15f,1,4,0,0);
+    rect(1112,95,8,3,.035f,.025f,.035f,1);
+    rect(1113,98,6,3,.035f,.025f,.035f,1);
+    rect(1115,101,2,3,.035f,.025f,.035f,1);
     for (unsigned i = 0; i < 2; ++i) {
         float ex = 1107 + 18*i, ey = 84;
         ui_shape(ex-5,ey-4,10,8,.02f,.01f,.03f,1,4,0,0);
@@ -4748,12 +4920,16 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         tabletop_text(c,0,1118,63,19,1,1,1,text);
     }
 
+    ui_shape(ox+980,oy+80,272,248,0,0,0,.52f,10,0,0);
     rect(ox+986,oy+82,260,236,.08f,.035f,.030f,1);
     rect(ox+990,oy+86,252,228,.23f,.10f,.08f,1);
     rect(ox+994,oy+90,244,220,.14f,.06f,.05f,1);
     rect(ox+998,oy+92,236,216,.20f,.085f,.07f,1);
+    rect(ox+991,oy+87,250,2,.36f,.18f,.14f,.48f);
+    rect(ox+991,oy+87,2,226,.32f,.15f,.12f,.42f);
     rect(ox+1022,oy+96,188,178,.08f,.035f,.032f,1);
     rect(ox+1024,oy+98,184,174,.030f,.025f,.032f,1);
+    rect(ox+1024,oy+98,184,14,0,0,0,.28f);
     if (c->ui_chrome[46]) draw_chrome(c,46,ox+1112,oy+103,4,162,1,1,1,1);
     else rect(ox+1113,oy+103,2,162,.52f,.35f,.31f,.70f);
     for (unsigned i=0;i<2;i++) {
@@ -4764,17 +4940,17 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         rect(x,oy+106,14,180,.34f,.23f,.24f,1);
         rect(x+2,oy+108,10,176,.035f,.018f,.024f,1);
         if (fill > 0) {
-            ui_shape(x-2,oy+284-fill-2,14,fill+4,i==0 ? .98f : .24f,i==0 ? .16f : 1.0f,i==0 ? .84f : .28f,.38f,4,0,0);
+            ui_shape(x-3,oy+284-fill-3,16,fill+6,i==0 ? .98f : .24f,i==0 ? .16f : 1.0f,i==0 ? .84f : .28f,.52f,4,0,0);
             rect(x+2,oy+284-fill,10,fill,i == 0 ? .96f : .18f,i == 0 ? .12f : .94f,i == 0 ? .82f : .24f,1);
         }
         rect(x+3,oy+111,1,170,1,.9f,.93f,.22f);
         tabletop_text(c,0,cx,oy+111,20,1,.9f,.85f,i == 0 ? "FEMME" : (c->trick_german ? "DU" : "YOU"));
         snprintf(text,sizeof text,"%d",value);
-        tabletop_text(c,1,cx,oy+139,48,1,.94f,.84f,text);
+        tabletop_text(c,1,cx,oy+131,60,1,.94f,.84f,text);
         if (c->ui_chrome[16]) draw_chrome(c,16,cx-33,oy+197,66,4,1,1,1,1);
         else rect(cx-33,oy+198,66,1,.90f,.70f,.55f,.80f);
         snprintf(text,sizeof text,"%d",max);
-        tabletop_text(c,1,cx,oy+205,26,1,.94f,.84f,text);
+        tabletop_text(c,1,cx,oy+204,34,1,.94f,.84f,text);
     }
     if (!prep_table_view) {
         size_t crest_start = ui_count;
@@ -4784,7 +4960,8 @@ static void tabletop_scores(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
             ui_verts[i*12+1] += oy;
         }
     }
-    draw_rotated_rect_tinted(c,c->ui_chrome[47],ox+1054,oy+270,46,46,-.14f,1,1,1,1);
+    ui_shape(ox+1056,oy+272,52,52,0,0,0,.38f,6,0,0);
+    draw_rotated_rect_tinted(c,c->ui_chrome[47],ox+1054,oy+270,52,52,-.14f,1,1,1,1);
     int icon = rule_icon_slot(h->active_rule_id);
     if (h->active_rule_id != RFX_RULE_NONE) {
         bool has_icon = icon && c->ui_chrome[icon];
@@ -4829,11 +5006,18 @@ static void tray_slot_label(rfx_render_ctx_t *c, const rfx_hud_state_t *h, unsig
         draw_stylized_int(c,h->tray_intox_delta[i],cx,cy,height,focus);
     } else if (!seen && (lineup || glass_pick || prep || toast_mode) && c->ui_chrome[98]) {
         unsigned slot = focus && c->ui_chrome[99] ? 99 : 98;
-        float halo_w = height * 1.5f, halo_h = height * 1.85f;
-        draw_tex_mode(c,c->white,cx-halo_w*0.5f,cy-halo_h*0.5f,halo_w,halo_h,
-                      focus ? .98f : .96f,focus ? .10f : .98f,focus ? .46f : .58f,
-                      focus ? .26f : .18f,2.1f,0,2.0f,14.0f);
-        draw_chrome_fit(c,slot,cx,cy,1280,height,focus ? 1.12f : 1.0f,focus ? .96f : .99f,focus ? 1.04f : .78f,1.0f);
+        if (focus && slot == 99) {
+            float qy = cy - 10.f, qh = height * 1.16f;
+            float w = qh * 2.1f, h = qh * 2.3f;
+            draw_tex_mode(c,c->white,cx-w*.5f,qy-h*.5f,w,h,.98f,.06f,.38f,.30f,2.1f,0,2.0f,14.0f);
+            w = qh * 1.35f; h = qh * 1.6f;
+            draw_tex_mode(c,c->white,cx-w*.5f,qy-h*.5f,w,h,1.0f,.24f,.52f,.48f,2.1f,0,2.0f,14.0f);
+            draw_chrome_fit(c,slot,cx,qy,1280,qh,1.18f,.96f,1.06f,1.0f);
+        } else {
+            float w = height * 1.65f, h = height * 1.95f;
+            draw_tex_mode(c,c->white,cx-w*.5f,cy-h*.5f,w,h,.98f,.98f,.58f,.26f,2.1f,0,2.0f,14.0f);
+            draw_chrome_fit(c,slot,cx,cy,1280,height,1.0f,.99f,.78f,1.0f);
+        }
     } else {
         if (seen) snprintf(text,sizeof text,"%d",h->tray_intox_delta[i]);
         else snprintf(text,sizeof text,"?");
@@ -5162,9 +5346,6 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                     if ((i == sel) != (pass == 1)) continue;
                     float x = cards == 1 ? 434.f : fmaxf(332.f,640.f-span*0.5f)+108.f*(float)i;
                     float w = i == sel ? 96.f : 88.f, hpx = i == sel ? 140.f : 128.f;
-                    float y = i == sel ? 394.f : 406.f;
-                    float angle = ((float)i - (float)(cards - 1) * 0.5f) * 0.065f;
-                    float arc_y = fabsf((float)i - (float)(cards - 1) * 0.5f) * 7.0f;
                     unsigned cid = h->hand_card_ids[i];
                     unsigned ccat = 0;
                     while (ccat < TRICK_CARD_COUNT && trick_order[ccat] != cid) ++ccat;
@@ -5175,40 +5356,62 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
                     if (!c->trick_catalog) {
                         choice(x, 424, w, 99, i == sel);
                         tabletop_text(c, 0, x + w * 0.5f, 468, 13, 1, .94f, .84f, cid <= RFX_CARD_PUKEY_KISS ? card_names[cid] : "?");
-                    } else if (c->textures[ctex]) {
-                        if (i == sel && cards > 1)
-                            draw_rotated_rect_tinted(c,c->white,x+w*0.5f,y+arc_y+hpx*0.5f,w+6,hpx+6,angle,1,.78f,.25f,1);
-                        draw_rotated_rect_tinted(c,c->textures[ctex],x+w*0.5f,y+arc_y+hpx*0.5f,w,hpx,angle,1,1,1,1);
-                    } else panel(x,y,w,hpx);
-                    if (cards > 1 || !c->trick_catalog) {
                         char idx_str[8];
-                        float badge_y = c->trick_catalog ? y + arc_y : 424.f;
                         snprintf(idx_str,sizeof idx_str,"%u",(i+1)%10);
-                        rect(x+4,badge_y+4,22,22,.03f,.02f,.03f,.90f);
-                        tabletop_text(c,0,x+15,badge_y+5,16,1,.94f,.84f,idx_str);
+                        rect(x+4,428,22,22,.03f,.02f,.03f,.90f);
+                        tabletop_text(c,0,x+15,429,16,1,.94f,.84f,idx_str);
+                    } else {
+                        float t = (float)i - (float)(cards - 1) * 0.5f;
+                        float step_x = cards <= 1 ? 0.f : fminf(152.f, 592.f / (float)(cards - 1));
+                        float cx = 518.f + t * step_x;
+                        float angle = cards == 1 ? -0.025f : t * fminf(0.115f, 0.54f / (float)(cards - 1)) - 0.02f;
+                        float cy;
+                        if (cards == 1) cy = 548.f;
+                        else if (cards == 2) cy = 590.f - (i == sel ? 20.f : 0.f);
+                        else {
+                            float norm_t = t / ((float)(cards - 1) * 0.5f);
+                            cy = 612.f + norm_t * norm_t * 22.f - (i == sel ? 24.f : 0.f);
+                        }
+                        float scale = i == sel && cards > 1 ? 1.04f : 1.f;
+                        w = 148.f * scale;
+                        hpx = 262.f * scale;
+                        if (c->textures[ctex]) {
+                            draw_rotated_rect_tinted(c,c->white,cx+5.f,cy+7.f,w+2.f,hpx+2.f,angle,0.f,0.f,0.f,.45f);
+                            if (i == sel && cards > 1)
+                                draw_rotated_rect_tinted(c,c->white,cx,cy,w+4.f,hpx+4.f,angle,.95f,.90f,.76f,.38f);
+                            if (i == sel)
+                                draw_rotated_rect_tinted(c,c->textures[ctex],cx,cy,w,hpx,angle,1.08f,1.05f,1.05f,1.f);
+                            else
+                                draw_rotated_rect_tinted(c,c->textures[ctex],cx,cy,w,hpx,angle,.94f,.93f,.95f,1.f);
+                        } else panel(cx-w*.5f,cy-hpx*.5f,w,hpx);
                     }
                 }
 
-                if (c->ui_chrome[19]) draw_chrome(c,19,312,536,656,132,1,1,1,1);
-                else panel(312,536,656,132);
+                /* Intentional Z-order parity with original UE5: the description panel sits on top
+                 * of the lower half of the fanned cards (their upper art stays visible above y=556). */
+                if (c->ui_chrome[19]) draw_chrome(c,19,312,556,656,152,1,1,1,.95f);
+                else panel(312,556,656,152);
                 const bool german = rfx_render_has_ui_extras(c) ? c->menu_german : c->trick_german;
-                draw_centered_text(c,0,640,549,16,1,1,1,german ? "Rauschtricks" : "Drunken Deception");
+                draw_centered_text(c,0,640,571,15,1,1,1,german ? "Rauschtricks" : "Drunken Deception");
                 unsigned ribbon = c->ui_chrome[20] ? 20 : 45;
-                if (c->ui_chrome[ribbon]) draw_chrome(c,ribbon,424,562,432,32,.02f,.94f,.48f,1);
-                else rect(424,562,432,32,.02f,.94f,.48f,1);
+                if (c->ui_chrome[ribbon]) draw_chrome(c,ribbon,446,584,388,28,.04f,.96f,.52f,1);
+                else rect(446,584,388,28,.04f,.96f,.52f,1);
                 char text[64];
                 snprintf(text,sizeof text,"%s Lv. %u",id <= RFX_CARD_PUKEY_KISS && card_display_names[id] ? card_display_names[id] : "?",level);
-                draw_centered_text(c,0,640,578,23,.06f,.03f,.05f,text);
+                draw_centered_text(c,0,640,598,22,.04f,.02f,.04f,text);
                 const char *description = id <= RFX_CARD_PUKEY_KISS ? descriptions[id] : NULL;
-                draw_centered_text(c,0,640,614,19,.04f,.96f,.52f,
-                                   description ? description : "Use a Drunken Deception card.");
+                const char *desc_text = description ? description : "Use a Drunken Deception card.";
+                if (c->ui_fonts[0].ready && c->ui_fonts[0].tex)
+                    draw_prop_text(c,0,336,628,21,.04f,.96f,.52f,1,desc_text);
+                else
+                    draw_centered_text(c,0,640,640,21,.04f,.96f,.52f,desc_text);
                 int required = c->trick_catalog && cat < TRICK_CARD_COUNT ?
                     (int8_t)c->trick_catalog[8 + cat * (1 + TRICK_RANK_COUNT) + level] : 1;
                 if (required < 0) required = s->player_max_intox + required;
                 if (h->active_rule_id == RFX_RULE_BRAIN_FOG) required += 20;
                 snprintf(text,sizeof text,german ? "Erforderliche Trunkenheit : %d" : "Required Intoxication : %d",required);
-                draw_centered_text(c,0,640,646,17,1,1,1,text);
-                duel_help_badge(c,938,584);
+                draw_centered_text(c,0,640,686,16,1,1,1,text);
+                duel_help_badge(c,930,594);
             }
         }
         draw_duel_phase_controls(c,h,n);
@@ -5670,16 +5873,15 @@ static void trick_library(rfx_render_ctx_t *c, const rfx_hud_state_t *hud, const
         draw_gothic_frame(c,c->trick_german ? "RAUSCHTRICKS" : "DRUNKEN DECEPTION");
         unsigned focus=menu->menu_cursor < TRICK_CARD_COUNT ? menu->menu_cursor : 0;
         for (unsigned i=0;i<TRICK_CARD_COUNT;i++) {
-            float x=176+(i%5)*190, y=128+(i/5)*220;
+            float x=188+(i%5)*192, y=128+(i/5)*220;
             unsigned rank=hud->earned_card_levels[trick_order[i]-1];
             if (rank>TRICK_RANK_COUNT) rank=TRICK_RANK_COUNT;
             unsigned id=rank ? TRICK_FIRST_TEXTURE+i*TRICK_RANK_COUNT+rank-1 : TRICK_BACK_TEXTURE;
-            if (i==focus) rect(x-4,y-4,154,210,1,.76f,.2f,1);
-            else rect(x-2,y-2,150,206,.08f,.48f,.32f,1);
-            rect(x,y,146,202,.08f,.05f,.08f,1);
-            if (c->trick_catalog && c->textures[id]) draw_trick_texture(c,id,x+3,y+3,140,196);
+            if (i==focus) rect(x-4,y-4,120,206,.74f,.86f,.80f,.52f);
+            rect(x,y,112,198,.08f,.05f,.08f,1);
+            if (c->trick_catalog && c->textures[id]) draw_trick_texture(c,id,x,y,112,198);
             else LABEL(x+9,y+91,1.35f,"%s",rank ? card_names[trick_order[i]] : "???");
-            menu_region(c,x,y,146,202,i,RFX_POINTER_ACTIVATE);
+            menu_region(c,x,y,112,198,i,RFX_POINTER_ACTIVATE);
         }
         draw_torn_button(c,930,588,196,48,false,c->trick_german ? "ZURUECK" : "BACK",22);
         menu_region(c,930,588,196,48,RFX_POINTER_NO_ROW,RFX_POINTER_BACK);
@@ -5733,8 +5935,8 @@ static void trick_details(rfx_render_ctx_t *c, const rfx_hud_state_t *hud, const
     }
     if (known) {
         unsigned preview = TRICK_PREVIEW_TEXTURE + card;
-        if (c->trick_catalog && c->textures[preview]) draw_trick_texture(c,preview,113,216,176,262);
-        else draw_trick_texture(c,TRICK_FIRST_TEXTURE + card * TRICK_RANK_COUNT + known - 1,114,194,163,293);
+        if (c->trick_catalog && c->textures[preview]) draw_trick_texture(c,preview,118,256,160,160);
+        else draw_trick_texture(c,TRICK_FIRST_TEXTURE + card * TRICK_RANK_COUNT + known - 1,116,198,160,283);
     }
     load_trick_captions(c, card);
     for (unsigned i = 0; i < TRICK_RANK_COUNT; ++i) {
@@ -6166,8 +6368,6 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
             [RFX_RULE_LAST_CALL] = {"Last Call", "Femme revives once at -6 from KO."},
         };
         const unsigned id = h->active_rule_id <= RFX_RULE_LAST_CALL ? h->active_rule_id : RFX_RULE_NONE;
-        draw_tex_mode(c,c->ui_chrome[70] ? c->ui_chrome[70] : c->white,0,0,1280,720,
-                      .78f,.04f,.14f,h->story_level >= 2 ? 0.42f : 0.0f,(float)c->ui_frame*.016f,0,0.0f,14.0f);
         menu_badge(c);
         if (c->ui_chrome[11]) draw_chrome(c,11,0,154,256,64,1,1,1,1);
         else panel(0,154,256,64);
@@ -6461,16 +6661,98 @@ static void release_bloom_target(struct bloom_target *target)
     *target = (struct bloom_target){0};
 }
 
-static bool allocate_bloom_target(struct bloom_target *target, GLint width, GLint height, GLenum filter)
+static void release_bar_bloom_targets(struct bar_bloom *bloom)
+{
+    release_bloom_target(&bloom->capture);
+    for (unsigned i = 0; i < sizeof bloom->mips / sizeof bloom->mips[0]; ++i)
+        release_bloom_target(&bloom->mips[i]);
+    release_bloom_target(&bloom->mask);
+    release_bloom_target(&bloom->dof_scratch);
+    bloom->width = bloom->height = 0;
+    bloom->ready = bloom->mask_failed = bloom->blit_checked = false;
+    bloom->hint_slots = 0;
+}
+
+static bool allocate_bloom_target(struct bloom_target *target, GLint width, GLint height, GLenum sampling)
 {
     glGenTextures(1, &target->texture);
-    texture_setup(GL_TEXTURE_2D, target->texture, filter);
+    texture_setup(GL_TEXTURE_2D, target->texture, sampling);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glGenFramebuffers(1, &target->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target->fbo);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->texture, 0);
-    return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    const GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (glGetError() != GL_NO_ERROR || !target->texture || !target->fbo ||
+        status != GL_FRAMEBUFFER_COMPLETE) {
+        release_bloom_target(target);
+        return false;
+    }
+    target->width = width;
+    target->height = height;
+    return true;
 }
+
+static void begin_bloom_passes(rfx_render_ctx_t *c)
+{
+    const struct bar_bloom *bloom = &c->bloom;
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(bloom->program);
+    glUniform1i(bloom->source, 0);
+    glUniform1i(bloom->encoded_hint_mask, false);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(c->screen_vao);
+}
+
+static void draw_bloom_pass(rfx_render_ctx_t *c, const struct bloom_target *target,
+                            GLuint source, GLint pass, float radius_x, float radius_y)
+{
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target->fbo);
+    c->cur_draw_fbo = target->fbo;
+    glViewport(0, 0, target->width, target->height);
+    memcpy(c->cur_viewport, (GLint[4]){0, 0, target->width, target->height}, sizeof c->cur_viewport);
+    glUniform1i(c->bloom.pass, pass);
+    glUniform2f(c->bloom.radius, radius_x, radius_y);
+    glBindTexture(GL_TEXTURE_2D, source);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+#if !defined(RFX_BACKEND_KMSDRM)
+static void soften_duel_backdrop(rfx_render_ctx_t *c, GLuint texture)
+{
+    struct bloom_target *scratch = &c->bloom.dof_scratch;
+    const GLuint draw = c->cur_draw_fbo, read = c->cur_read_fbo;
+    GLint viewport[4];
+    memcpy(viewport, c->cur_viewport, sizeof viewport);
+    const GLint width = viewport[2], height = viewport[3];
+    if (scratch->width != width || scratch->height != height) {
+        glActiveTexture(GL_TEXTURE0);
+        release_bloom_target(scratch);
+        if (!allocate_bloom_target(scratch, width, height, GL_LINEAR)) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+            c->cur_draw_fbo = draw;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+            c->cur_read_fbo = read;
+            glViewport(viewport[0], viewport[1], width, height);
+            memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
+            return;
+        }
+    }
+    begin_bloom_passes(c);
+    draw_bloom_pass(c, scratch, texture, 4, 1.6f / width, 1.6f / height);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    c->cur_draw_fbo = draw;
+    glViewport(viewport[0], viewport[1], width, height);
+    memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
+    glUniform1i(c->bloom.pass, 4);
+    glUniform2f(c->bloom.radius, 2.6f / width, 2.6f / height);
+    glBindTexture(GL_TEXTURE_2D, scratch->texture);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    c->cur_read_fbo = read;
+    glEnable(GL_DEPTH_TEST);
+}
+#endif
 
 static unsigned project_bar_hints(const rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect,
                               const GLint viewport[4], float bounds[4])
@@ -6544,7 +6826,9 @@ static void composite_bar_bloom(rfx_render_ctx_t *c, const GLint viewport[4], bo
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
-    glUniform1i(bloom->filter, false);
+    glUniform1i(bloom->pass, 0);
+    glUniform1i(bloom->source, 0);
+    glUniform1i(bloom->room, 1);
     glUniform1i(bloom->soul_hints, hints);
     glUniform1i(bloom->hint_overlay, overlay);
     glUniform1i(bloom->encoded_hint_mask, hints && bloom->hint_slots);
@@ -6578,7 +6862,7 @@ static void composite_bar_bloom(rfx_render_ctx_t *c, const GLint viewport[4], bo
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, bloom->capture.texture);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, bloom->filtered.texture);
+    glBindTexture(GL_TEXTURE_2D, bloom->mips[0].texture);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
@@ -6593,29 +6877,36 @@ static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, flo
         return;
     if (!c->bloom_enabled && !c->soul_hints_active) return;
 
-    GLuint draw = c->cur_draw_fbo, read = c->cur_read_fbo;
-    GLint samples = draw == 0 ? c->default_samples : 0;
-    if (samples > 0) return;
+    const GLuint draw = c->cur_draw_fbo, read = c->cur_read_fbo;
+    if (!draw && c->default_samples > 0) return;
 
+    const int levels =
+#if defined(RFX_BACKEND_KMSDRM)
+        3;
+#else
+        4;
+#endif
     const GLint half_width = viewport[2] / 2, half_height = viewport[3] / 2;
-    const GLint blur_width = viewport[2] / 8, blur_height = viewport[3] / 8;
-    glActiveTexture(GL_TEXTURE0);
     if (bloom->width != viewport[2] || bloom->height != viewport[3]) {
-        release_bloom_target(&bloom->capture);
-        release_bloom_target(&bloom->filtered);
-        release_bloom_target(&bloom->mask);
-        bloom->mask_failed = false;
-        bloom->blit_checked = false;
+        glActiveTexture(GL_TEXTURE0);
+        release_bar_bloom_targets(bloom);
+        bool allocated = allocate_bloom_target(&bloom->capture, half_width, half_height, GL_LINEAR);
+        for (int i = 0; allocated && i < levels; ++i) {
+            const GLint width = half_width >> i, height = half_height >> i;
+            allocated = allocate_bloom_target(&bloom->mips[i], width < 2 ? 2 : width,
+                                              height < 2 ? 2 : height, GL_LINEAR);
+        }
+        if (!allocated) release_bar_bloom_targets(bloom);
         bloom->width = viewport[2];
         bloom->height = viewport[3];
-        bool allocated = allocate_bloom_target(&bloom->capture, half_width, half_height, GL_LINEAR) &&
-                         allocate_bloom_target(&bloom->filtered, blur_width, blur_height, GL_LINEAR);
-        bloom->ready = glGetError() == GL_NO_ERROR && allocated;
+        bloom->ready = allocated;
     }
     const bool focus = c->soul_hints_active && c->soul_focus_reach > 0;
     if (bloom->ready) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)draw);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, draw);
+        c->cur_read_fbo = draw;
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bloom->capture.fbo);
+        c->cur_draw_fbo = bloom->capture.fbo;
         glBlitFramebuffer(viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
                           0, 0, half_width, half_height, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         if (!bloom->blit_checked) bloom->ready = glGetError() == GL_NO_ERROR;
@@ -6625,11 +6916,13 @@ static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, flo
     const unsigned visible = bloom->ready && focus && !bloom->mask_failed
         ? project_bar_hints(c, s, aspect, viewport, bloom->hint_bounds) : 0;
     if (visible) {
+        glActiveTexture(GL_TEXTURE0);
         if (!bloom->mask.fbo) bloom->blit_checked = false;
         bool allocated = bloom->mask.fbo || allocate_bloom_target(&bloom->mask, viewport[2], viewport[3], GL_NEAREST);
         if (allocated) {
             // Preserve the discrete IDs independently from the linearly downsampled window bloom.
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bloom->mask.fbo);
+            c->cur_draw_fbo = bloom->mask.fbo;
             glBlitFramebuffer(viewport[0], viewport[1], viewport[0] + viewport[2], viewport[1] + viewport[3],
                               0, 0, viewport[2], viewport[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
@@ -6641,29 +6934,32 @@ static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, flo
         }
     }
     bloom->blit_checked = true;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    c->cur_read_fbo = read;
     if (!bloom->ready) {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+        c->cur_draw_fbo = draw;
         return;
     }
 
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bloom->filtered.fbo);
-    glViewport(0, 0, blur_width, blur_height);
-    glDisable(GL_DEPTH_TEST);
+    begin_bloom_passes(c);
+    const struct bloom_target *mips = bloom->mips;
+    draw_bloom_pass(c, &mips[0], bloom->capture.texture, 1, 1.0f / mips[0].width, 1.0f / mips[0].height);
+    for (int i = 1; i < levels; ++i)
+        draw_bloom_pass(c, &mips[i], mips[i - 1].texture, 2, 1.0f / mips[i].width, 1.0f / mips[i].height);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+    for (int i = levels - 1; i > 0; --i)
+        draw_bloom_pass(c, &mips[i - 1], mips[i].texture, 3, 1.35f / mips[i].width, 1.35f / mips[i].height);
     glDisable(GL_BLEND);
-    glUseProgram(bloom->program);
-    glUniform1i(bloom->source, 0);
-    glUniform1i(bloom->room, 1);
-    glUniform1i(bloom->filter, true);
-    glUniform2f(bloom->radius, 0.008f, 0.014f);
-    glBindTexture(GL_TEXTURE_2D, bloom->capture.texture);
-    glBindVertexArray(c->screen_vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    c->cur_draw_fbo = draw;
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
     const bool hints = c->soul_hints_active && c->soul_hint_motion[1] == 0 && (!focus || mask_ready);
     if (c->bloom_enabled || hints) composite_bar_bloom(c, viewport, hints, false, 0.f);
+    else glEnable(GL_DEPTH_TEST);
 }
 
 static void finish_static_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect,
@@ -6678,9 +6974,14 @@ static void finish_static_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, 
     }
 }
 
-static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GLint height, GLenum depth_fmt)
+static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GLint height,
+                                 GLenum color_fmt, GLenum depth_fmt, GLint samples)
 {
-    if (target->fbo && target->width == width && target->height == height && target->depth_fmt == depth_fmt) {
+#if !defined(__linux__)
+    if (samples > 0 && !glRenderbufferStorageMultisample) return false;
+#endif
+    if (target->fbo && target->width == width && target->height == height &&
+        target->color_fmt == color_fmt && target->depth_fmt == depth_fmt && target->samples == samples) {
         glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
         return true;
     }
@@ -6689,17 +6990,25 @@ static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GL
     glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
     glGenRenderbuffers(1, &target->color);
     glBindRenderbuffer(GL_RENDERBUFFER, target->color);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+    if (samples > 0)
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_fmt, width, height);
+    else
+        glRenderbufferStorage(GL_RENDERBUFFER, color_fmt, width, height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target->color);
     glGenRenderbuffers(1, &target->depth);
     glBindRenderbuffer(GL_RENDERBUFFER, target->depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, depth_fmt, width, height);
+    if (samples > 0)
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, depth_fmt, width, height);
+    else
+        glRenderbufferStorage(GL_RENDERBUFFER, depth_fmt, width, height);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, target->depth);
     const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (glGetError() == GL_NO_ERROR && status == GL_FRAMEBUFFER_COMPLETE) {
+    if (glGetError() == GL_NO_ERROR && target->fbo && status == GL_FRAMEBUFFER_COMPLETE) {
         target->width = width;
         target->height = height;
+        target->color_fmt = color_fmt;
         target->depth_fmt = depth_fmt;
+        target->samples = samples;
         return true;
     }
     release_bar_framebuffer(target);
@@ -6729,7 +7038,7 @@ static bool begin_scene_resolution(rfx_render_ctx_t *c, const GLint viewport[4],
         (c->scene_failed_width == (GLint)width && c->scene_failed_height == height)) return false;
     previous[0] = (GLint)c->cur_draw_fbo;
     previous[1] = (GLint)c->cur_read_fbo;
-    if (!bind_bar_framebuffer(&c->scene_target, (GLint)width, height, GL_DEPTH_COMPONENT16)) {
+    if (!bind_bar_framebuffer(&c->scene_target, (GLint)width, height, GL_RGBA8, GL_DEPTH_COMPONENT16, 0)) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previous[0]);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous[1]);
         c->scene_failed_width = (GLint)width;
@@ -6758,7 +7067,8 @@ static void end_scene_resolution(rfx_render_ctx_t *c, const GLint viewport[4], c
     memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
 }
 
-static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, const GLint viewport[4])
+static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, const GLint viewport[4],
+                            struct bar_framebuffer *msaa)
 {
     struct bar_view_cache *cache = &c->bar_cache;
     if (!c->bar_layout.uploaded_batches ||
@@ -6800,7 +7110,7 @@ static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         GLint saved_viewport[4];
         memcpy(saved_viewport, c->cur_viewport, sizeof saved_viewport);
         cache->blit_checked = false;
-        bool ready = bind_bar_framebuffer(&cache->target, viewport[2], viewport[3], depth_fmt);
+        bool ready = bind_bar_framebuffer(&cache->target, viewport[2], viewport[3], GL_RGBA8, depth_fmt, 0);
         if (ready) {
             glViewport(0, 0, viewport[2], viewport[3]);
             c->cur_draw_fbo = c->cur_read_fbo = cache->target.fbo;
@@ -6808,7 +7118,7 @@ static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
             glDepthMask(GL_TRUE);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             const float aspect = (float)viewport[2] / viewport[3];
-            scene3d(c, s, aspect, 0, false, 0);
+            draw_scene3d(c, s, aspect, 0, false, 0, msaa);
             finish_static_bar(c, s, aspect, (GLint[4]){0, 0, viewport[2], viewport[3]});
             ready = glGetError() == GL_NO_ERROR;
         }
@@ -6929,6 +7239,8 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         } else {
             c->idle_c01_active = false;
         }
+        const bool mosaic_off = (player_hand != 0) || (h && h->match_phase == RFX_PHASE_MATCH_OVER) ||
+                                (menu && (menu->menu_page == RFX_MENU_PAUSE || menu->menu_page == RFX_MENU_TRICKS || menu->menu_page == RFX_MENU_TRICK_DETAIL || menu->menu_page == RFX_MENU_PROGRESS));
         if (duel_static_bg) {
             const bool lineup = h->match_phase == RFX_PHASE_LINEUP_AND_CHANGE;
             const bool prep = h->match_phase == RFX_PHASE_PREP_CARDS;
@@ -6941,22 +7253,12 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
             }
             if (backdrop) {
                 glDisable(GL_CULL_FACE);
-                draw_tex_mode(c, backdrop, 0, 720, 1280, -720, 1.0f, 1.0f, 1.0f, 1.0f, 0, 0, 0, 9.0f);
-                ui_shape(0, 0, 1280, 720, .02f, .005f, .015f, .52f, 0, 2, 42);
-                if (h->story_level == 2 && c->ui_chrome[70]) {
-                    draw_tex_mode(c, c->ui_chrome[70], 0, 0, 1280, 720, .72f, .05f, .10f,
-                                  .58f, time_sec, 0, 0, 14.0f);
-                } else if (h->story_level == 3 && c->ui_chrome[71]) {
-                    draw_tex_mode(c, c->ui_chrome[71], 0, 0, 1280, 720, .30f, .20f, .52f,
-                                  .54f, time_sec * 0.8f, 0, 0, 14.0f);
-                } else if (h->story_level >= 4 && c->ui_chrome[73]) {
-                    draw_tex_mode(c, c->ui_chrome[73], 0, 0, 1280, 720, .48f, .03f, .11f,
-                                  .62f, time_sec * 1.1f, 0, 0, 14.0f);
-                }
+                video_pass(c, s, NULL, time_sec, true, NULL, 1.0f, 0.0f, 0.0f,
+                           false, false, (int)h->story_level, backdrop, true, false);
                 if (prep)
-                    draw_tex_mode(c, c->white, 320, 328, 640, 72, .96f, .78f, .86f, .14f, 1.9f, 0, 2.0f, 14.0f);
+                    draw_tex_mode(c, c->white, 300, 320, 680, 84, .98f, .82f, .88f, .24f, 1.8f, 0, 2.0f, 14.0f);
                 else if (glass_pick)
-                    draw_tex_mode(c, c->white, 230, 516, 820, 68, .96f, .78f, .86f, .16f, 1.9f, 0, 2.0f, 14.0f);
+                    draw_tex_mode(c, c->white, 210, 506, 860, 84, .98f, .82f, .88f, .28f, 1.8f, 0, 2.0f, 14.0f);
                 if (s->rim_glow_warn > 0.0f) {
                     float warn = fminf(1.0f, s->rim_glow_warn) * (.75f + .25f * sinf(time_sec * 5.0f));
                     ui_shape(0, 0, 1280, 720, .58f, .03f, .09f, .34f * warn, 0, 2, 42);
@@ -6970,23 +7272,26 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                     off_x = is_idle_c01 ? (c01_glide_x * fg_scale) : 0.0f;
                 }
                 video_pass(c, s, frame, time_sec, tabletop, NULL, fg_scale, off_x, off_y,
-                           false, true, (int)h->story_level);
+                           false, true, (int)h->story_level, 0, false, mosaic_off);
                 if (fg_tex) {
                     glEnable(GL_BLEND);
                     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                     glDisable(GL_DEPTH_TEST);
                     draw_tex_mode(c, fg_tex, 0, 720, 1280, -720, 1, 1, 1, 1, 0, 0, 0, 9.0f);
                 }
-                if (lineup)
-                    draw_tex_mode(c, c->white, 420, 0, 440, 448, .98f, .86f, .88f, .22f, .17f, .36f, 1.3f, 14.0f);
+                if (lineup) {
+                    float pr = .98f, pg = h->story_level == 3 ? .45f : h->story_level == 2 ? .58f : .78f,
+                          pb = h->story_level == 3 ? .62f : h->story_level == 2 ? .72f : .84f;
+                    draw_tex_mode(c, c->white, 410, 0, 460, 488, pr, pg, pb, .46f, .15f, .38f, 1.35f, 14.0f);
+                }
             } else {
                 video_pass(c, s, frame, time_sec, tabletop, NULL, scale, is_idle_c01 ? (c01_glide_x * scale) : 0.0f, 0,
-                           false, false, (int)h->story_level);
+                           false, false, (int)h->story_level, 0, false, mosaic_off);
             }
         } else {
             video_pass(c, s, frame, time_sec, tabletop, NULL, scale, is_idle_c01 ? (c01_glide_x * scale) : 0.0f, 0,
                        prologue_video || painting, false,
-                       tabletop && h ? (int)h->story_level : 0);
+                       tabletop && h ? (int)h->story_level : 0, 0, false, mosaic_off);
             if (tabletop && c->duel_fg_table) {
                 glEnable(GL_BLEND);
                 glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -7026,10 +7331,14 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
             if (c->is_gles && !scaled) alpha_bits = c->default_alpha_bits;
             c->soul_hints_active = alpha_bits > 0;
         }
-        if (!draw_cached_bar(c, s, scene))
+        struct bar_framebuffer *msaa = NULL;
+#if !defined(RFX_BACKEND_KMSDRM)
+        if (s->scene_mode == RFX_SCENE_BAR3D && !soul_hints) msaa = &c->msaa_target;
+#endif
+        if (!draw_cached_bar(c, s, scene, msaa))
         {
             c->bar_cache.valid = false;
-            scene3d(c,s,aspect,time_sec,false,active_candles);
+            draw_scene3d(c, s, aspect, time_sec, false, active_candles, msaa);
             if (s->scene_mode == RFX_SCENE_BAR3D && !s->prologue_light)
                 finish_static_bar(c, s, aspect, scene);
         }
@@ -7110,7 +7419,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     if (ui_count) flush_ui(c,1280,720,c->font);
     if (s->active_video.reel_id == RFX_SOUL_REEL && frame && frame->valid &&
         frame->pts >= s->active_video.start_idr_pts && frame->pts < s->active_video.end_pts)
-        video_pass(c,s,frame,time_sec,false,NULL,1.0f,0,0,false,true,0);
+        video_pass(c,s,frame,time_sec,false,NULL,1.0f,0,0,false,true,0,0,false,false);
     player_hand_layer(c,player_hand);
     if (c->search_offer.acquisition == RFX_SOUL_KEY_REVEAL && c->search_offer.key >= 1 &&
         c->search_offer.key <= 2 && c->search_offer.price) {
@@ -7203,9 +7512,6 @@ void rfx_render_shutdown(rfx_render_ctx_t *c)
     glDeleteTextures(1,&c->tray_texture);
     release_original_ui(c);
     release_bar_framebuffer(&c->scene_target);
-    release_bloom_target(&c->bloom.capture);
-    release_bloom_target(&c->bloom.filtered);
-    release_bloom_target(&c->bloom.mask);
     glDeleteProgram(c->bloom.program);
     glDeleteTextures(TRICK_RANK_COUNT,c->trick_captions);
     glDeleteTextures(1,&c->wave.texture);

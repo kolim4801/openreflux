@@ -35,7 +35,9 @@ void main() {
             float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
             col = pow(max(tex.rgb, vec3(0.0)), vec3(0.81)) * vec3(1.02, 0.94, 0.94);
             float top_light = mix(1.0, 0.78, v_uv.y);
-            col += vec3(0.18, 0.135, 0.145) * top_light;
+            col += vec3(0.24, 0.14, 0.19) * top_light;
+            float edge_sheen = pow(clamp(abs(v_uv.x - 0.5) * 2.0, 0.0, 1.0), 3.0) * smoothstep(0.08, 0.45, lum);
+            col += vec3(0.26, 0.06, 0.18) * edge_sheen;
             float spec = smoothstep(0.18, 0.65, lum) * (1.0 - 0.30 * v_uv.y);
             col += vec3(0.12, 0.085, 0.095) * spec;
             col = col / (vec3(1.0) + max(col - vec3(0.84), vec3(0.0)) * 0.45);
@@ -44,7 +46,9 @@ void main() {
             float pinkness = clamp(tex.r - tex.g, 0.0, 1.0);
             float rim = smoothstep(0.76, 0.95, lum) * (1.0 - 0.25 * v_uv.y);
             col = pow(max(tex.rgb, vec3(0.0)), vec3(0.84)) * vec3(1.28, 0.95, 1.10);
-            col += vec3(0.30, 0.02, 0.15) * pinkness + vec3(0.18, 0.16, 0.18) * rim;
+            col += vec3(0.36, 0.04, 0.18) * pinkness + vec3(0.24, 0.21, 0.23) * rim;
+            float meniscus = smoothstep(0.62, 0.88, lum) * (1.0 - smoothstep(0.22, 0.45, v_uv.y));
+            col += vec3(0.22, 0.14, 0.18) * meniscus;
             col = clamp(col, 0.0, 1.0);
         }
         frag_color = vec4(col, tex.a) * v_color;
@@ -91,8 +95,14 @@ void main() {
             float alpha = edge * vert * v_color.a;
             if (v_params.z > 1.15) {
                 vec2 gp = v_uv * v_size * 0.065;
-                float grain = ui_noise(gp) * 0.65 + ui_noise(gp * 2.7 + vec2(13.1, 7.4)) * 0.35;
-                alpha *= 0.80 + 0.30 * grain;
+                float n1 = ui_noise(gp);
+                float n2 = ui_noise(gp * 2.6 + vec2(13.1, 7.4));
+                float n3 = ui_noise(gp * 5.7 + vec2(-9.3, 21.7));
+                float smoke = 0.55 * n1 + 0.30 * n2 + 0.15 * n3;
+                float mote = smoothstep(0.945, 0.992, ui_noise(v_uv * v_size * 0.22 + vec2(3.7, 11.2))) * (1.0 - smoothstep(0.0, 0.9, v_uv.y));
+                float lamp_flare = exp(-v_uv.y * 8.0) * (1.0 - smoothstep(0.0, 0.42, dx));
+                alpha *= 0.72 + 0.52 * smoke;
+                alpha = clamp(alpha + (0.20 * mote + 0.18 * lamp_flare) * edge * v_color.a, 0.0, 1.0);
             }
             frag_color = vec4(v_color.rgb, alpha);
             return;
