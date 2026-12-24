@@ -40,6 +40,13 @@ package OpenReflux.Save is
       Stored_Search : Search_Reference.Stored_Reference := Search_Reference.Empty_Stored;
    end record;
    type Snapshot_Array is array (Snapshot_Slot_Index) of Run_Snapshot;
+   type Hof_Entry is record
+      Score : Unsigned_16 := 0;
+      Meta : Unsigned_8 := 0;
+      Rounds : Unsigned_8 := 0;
+      Ymd_Compact : Unsigned_16 := 0;
+   end record;
+   type Hof_Array is array (Natural range 0 .. 7) of Hof_Entry;
    type Save_State is record
       Mode : Ruleset_Mode := Classic_101;
       Strong_1_5x_Unlocked : Boolean := False;
@@ -63,6 +70,26 @@ package OpenReflux.Save is
       Label : Slot_Label := [others => 0];
       Snapshots : Snapshot_Array;
       Snapshot_Occupied_Mask : Unsigned_8 := 0;
+      -- Save v5 byte offsets.
+      Next_Round_Soul_Flags : Unsigned_8 := 0; -- 0x2D: Blessed, Drunkard, Miser, Intolerant in bits 0..3
+      Stat_Soul_Offer_Id : Unsigned_8 := 0;    -- 0x2E: none, Virtue 1..7, Lost I..III
+      Buff_Soul_Offer_Id : Unsigned_8 := 0;    -- 0x2F: none or Blessed through Intolerant (1..4)
+      Cursed_Offer_Claimed : Unsigned_8 := 0;  -- 0x30: 0 or 1
+      Virtue_Earned_Mask : Unsigned_8 := 0;    -- 0x31: bits 0..6
+      Search_Used_And_Cap : Unsigned_8 := 0;   -- 0x32: used in low nibble, capacity in high nibble
+      Shop_Seed_Offset : Unsigned_8 := 0;      -- 0x33
+      Puzzle_Solved_Mask : Unsigned_32 := 0;   -- 0x75..0x78
+      Ascension_Unlocked : Unsigned_8 := 0;    -- 0x79
+      Active_Ascension : Unsigned_8 := 0;      -- 0x7A
+      Ai_Personality : Unsigned_8 := 0;        -- 0x7B
+      Visual_Shader_Mode : Unsigned_8 := 0;    -- 0x7C
+      Mutator_Mask : Unsigned_16 := 0;         -- 0x7D..0x7E
+      Speed_Clock_Sec : Unsigned_8 := 0;       -- 0x7F
+      Endless_Best_Round : Unsigned_16 := 0;   -- 0x80..0x81
+      Daily_Last_Ymd : Unsigned_32 := 0;       -- 0x82..0x85
+      Daily_Best_Score : Unsigned_16 := 0;     -- 0x86..0x87
+      Hall_Of_Fame : Hof_Array;               -- 0x88..0xB7
+      Trophies_Mask : Unsigned_16 := 0;        -- 0xB8..0xB9
    end record;
    procedure Init_Fresh (Save : out Save_State; Mode : Ruleset_Mode);
    procedure Encode_Save (Save : in out Save_State; Blob : out Save_Blob);

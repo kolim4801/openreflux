@@ -82,7 +82,12 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then
     printf 'ERROR: Payload SHA-256 mismatch.\n' >&2
     exit 1
 fi
-tar xzf "$WORK_DIR/payload.tar.gz" -C "$WORK_DIR"
+if command -v gzip >/dev/null 2>&1; then
+    gzip -dc "$WORK_DIR/payload.tar.gz" > "$WORK_DIR/payload.tar"
+    tar -xf "$WORK_DIR/payload.tar" -C "$WORK_DIR"
+else
+    tar xzf "$WORK_DIR/payload.tar.gz" -C "$WORK_DIR"
+fi
 PKG_DIR="$WORK_DIR/openreflux-$VERSION-linux-$ARCH"
 if [ "$#" -eq 0 ]; then
     sh "$PKG_DIR/install" --help

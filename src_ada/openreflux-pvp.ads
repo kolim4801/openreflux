@@ -14,6 +14,7 @@ package OpenReflux.PvP is
       Arg_Secondary : Unsigned_8 := 0;
       Session_Token : Unsigned_32 := 0;
    end record;
+   type Crowd_Vote_Array is array (1 .. 3) of Unsigned_8;
    type PvP_State is record
       PIN : PIN_Type := 0;
       Salt : Unsigned_32 := 0;
@@ -27,7 +28,11 @@ package OpenReflux.PvP is
       Observed_Turn : Positive := 1;
       Clock_Active : Boolean := False;
       Clock_Draft : Boolean := False;
+      Crowd_Votes : Crowd_Vote_Array := [others => 0];
+      Crowd_Voted_Mask : Unsigned_8 := 0;
+      Crowd_Vote_Active : Boolean := False;
    end record;
+   function Majority_Vote (State : PvP_State) return Natural;
    function Compute_Expected_Token
      (PIN : PIN_Type; Seat : Seat_Id_Type; Salt : Unsigned_32 := 0) return Unsigned_32;
    function Get_Seat_Token (State : PvP_State; Seat : Seat_Id_Type) return Unsigned_32;

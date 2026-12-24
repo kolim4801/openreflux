@@ -315,6 +315,7 @@ static void parse_ws_cmd(rfx_pvp_net_ctx_t *ctx, size_t idx, const char *p, size
         if (same(type,type_len,"RULE") && pick>=1 && pick<=3) { cmd.msg_type=2; cmd.arg_primary=(uint8_t)pick; }
         else if (same(type,type_len,"PICK") && slot>=1 && slot<=6) { cmd.msg_type=3; cmd.arg_primary=(uint8_t)slot; }
         else if (same(type,type_len,"BLUFF") && emote>=1 && emote<=4) { cmd.msg_type=4; cmd.arg_primary=(uint8_t)emote; }
+        else if (same(type,type_len,"VOTE") && pick>=1 && pick<=3) { cmd.msg_type=6; cmd.arg_primary=(uint8_t)pick; }
         else return;
         cmd.seat_id=c->seat_id; cmd.session_token=tok; (void)enqueue(ctx,cmd);
     }

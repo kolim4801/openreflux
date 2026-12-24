@@ -22,6 +22,7 @@
 #include "rfx_bar3d_frag.h"
 #include "rfx_bar_bloom_vert.h"
 #include "rfx_bar_bloom_frag.h"
+#include "rfx_post_fx_frag.h"
 #define SHADER_LEN(name) name##_len
 
 enum {
@@ -432,6 +433,12 @@ struct rfx_render_ctx {
     float soul_focus_reach, soul_focus_radius;
     bool soul_hints_active;
     rfx_search_offer_ui_t search_offer;
+    rfx_bar_soul_ui_t bar_soul;
+    rfx_v2_state_t v2;
+    GLuint post_fx_prog;
+    GLint post_fx_tex, post_fx_mode, post_fx_time, post_fx_res;
+    GLuint post_fx_fbo, post_fx_color, post_fx_depth;
+    GLint post_fx_w, post_fx_h;
     GLint scene_failed_width, scene_failed_height;
     struct bar_view_cache bar_cache;
     struct tray_clip tray_clips[TRAY_CLIPS];
@@ -881,6 +888,25 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     const uint32_t white=UINT32_MAX;
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,&white);
     if (glGetError()!=GL_NO_ERROR) { rfx_render_shutdown(c); return false; }
+    // The screen VAO has top-origin UVs; framebuffer textures have a bottom origin.
+    static const unsigned char post_fx_vert[] =
+        "#version 300 es\n"
+        "layout(location=0) in vec2 a_pos; layout(location=1) in vec2 a_uv;"
+        "out mediump vec2 v_uv;"
+        "void main(){ v_uv=vec2(a_uv.x,1.0-a_uv.y); gl_Position=vec4(a_pos,0.0,1.0); }";
+    c->post_fx_prog = program(c, post_fx_vert, sizeof post_fx_vert - 1,
+                              rfx_post_fx_frag, SHADER_LEN(rfx_post_fx_frag), NULL, NULL, 0);
+    if (c->post_fx_prog) {
+        c->post_fx_tex = glGetUniformLocation(c->post_fx_prog, "u_tex");
+        c->post_fx_mode = glGetUniformLocation(c->post_fx_prog, "u_mode");
+        c->post_fx_time = glGetUniformLocation(c->post_fx_prog, "u_time");
+        c->post_fx_res = glGetUniformLocation(c->post_fx_prog, "u_res");
+    }
+    if (glGetError() != GL_NO_ERROR) {
+        if (c->post_fx_prog) glDeleteProgram(c->post_fx_prog);
+        c->post_fx_prog = 0;
+        while (glGetError() != GL_NO_ERROR) {}
+    }
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     fprintf(stderr, "render: gl_ready=1 renderer=%s version=%s\n",
@@ -3114,6 +3140,16 @@ void rfx_render_set_search_offer(rfx_render_ctx_t *c, rfx_search_offer_ui_t offe
     c->search_offer = offer;
 }
 
+void rfx_render_set_bar_soul(rfx_render_ctx_t *c, rfx_bar_soul_ui_t soul)
+{
+    if (c) c->bar_soul = soul;
+}
+
+void rfx_render_set_v2(rfx_render_ctx_t *c, rfx_v2_state_t v2)
+{
+    if (c) c->v2 = v2;
+}
+
 void rfx_render_set_ending_scene(rfx_render_ctx_t *c, rfx_ending_scene_t scene)
 {
     if (c) c->ending_scene = scene;
@@ -3400,7 +3436,7 @@ static void draw_scene3d(rfx_render_ctx_t *c, const rfx_render_state_t *s, float
         const GLint right = vp[0] + vp[2], top = vp[1] + vp[3];
         // GLES MSAA resolves require the same rectangle coordinates on both FBOs.
         const GLenum color_fmt = !draw && c->is_gles && !c->default_alpha_bits ? GL_RGB8 : GL_RGBA8;
-        const GLenum depth_fmt = duel ? GL_DEPTH_COMPONENT24 :
+        const GLenum depth_fmt = duel || (draw && draw == c->post_fx_fbo) ? GL_DEPTH_COMPONENT24 :
             draw == c->scene_target.fbo && draw ? c->scene_target.depth_fmt :
             draw == c->bar_cache.target.fbo && draw ? c->bar_cache.target.depth_fmt :
             c->default_depth_bits == 16 ? GL_DEPTH_COMPONENT16 : GL_DEPTH_COMPONENT24;
@@ -4131,6 +4167,53 @@ static void draw_bar_rabbits(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     }
 }
 
+static GLuint soul_texture(const rfx_render_ctx_t *c, unsigned icon)
+{
+    return c->ghost_tex[icon][(c->ui_frame / 8u) % UI_GHOST_FRAMES];
+}
+
+static const float cursed_soul_tint[] = {.60f,.84f,1.f};
+
+static void draw_soul_sprite(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect,
+                             unsigned icon, float x, float y, float z, const float *tint)
+{
+    GLuint texture = soul_texture(c, icon);
+    if (!texture) return;
+
+    const float half_size = .22f;
+    float dx = s->cam_pos[0] - x, dz = s->cam_pos[2] - z;
+    float distance = hypotf(dx,dz);
+    float right_x = distance > .001f ? half_size * dz / distance : half_size;
+    float right_z = distance > .001f ? -half_size * dx / distance : 0;
+    const float world[16] = {
+        right_x,0,right_z,0, 0,half_size,0,0, 0,0,1,0, x,y,z,1,
+    };
+    const float uv[] = {1,1,0,0};
+    draw_sprite_actor(c,s,aspect,world,texture,0,uv,tint);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
+static void draw_bar_souls(rfx_render_ctx_t *c, const rfx_render_state_t *s,
+                           float aspect, float time_sec)
+{
+    const unsigned spots = c->bar_soul.stat_spot_mask;
+    if (s->scene_mode == RFX_SCENE_BAR3D) {
+        const float gold[] = {1.f,.78f,.36f};
+        if (spots & 1u)
+            draw_soul_sprite(c,s,aspect,10,1.35f,1.55f + .08f*sinf(time_sec*2.2f),.85f,NULL);
+        if (spots & 2u)
+            draw_soul_sprite(c,s,aspect,3,-1.55f,1.55f + .08f*sinf(time_sec*2.6f + 1.f),-.25f,NULL);
+        if (spots & 4u)
+            draw_soul_sprite(c,s,aspect,11,3.95f,1.45f + .06f*sinf(time_sec*1.8f),.65f,gold);
+        const unsigned key = c->search_offer.key;
+        if (key >= 1 && key <= 2)
+            draw_soul_sprite(c,s,aspect,key - 1,-.08f,1.90f,1.20f,NULL);
+    } else if (spots & 8u) {
+        draw_soul_sprite(c,s,aspect,11,-2.5f,1.55f + .08f*sinf(time_sec*2.f),0,cursed_soul_tint);
+    }
+}
+
 static void draw_wave(rfx_render_ctx_t *c, const rfx_render_state_t *s, float aspect)
 {
     unsigned frame = s->prologue_wave_frame;
@@ -4459,7 +4542,7 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
 {
     const bool extras = rfx_render_has_ui_extras(c);
     const bool german = extras ? c->menu_german : c->trick_german;
-    const char *rows[9] = {"Enter the bar"};
+    const char *rows[10] = {"Enter the bar"};
     unsigned row_count = 1;
     if (extras) {
         rows[row_count++] = "Difficulty";
@@ -4472,7 +4555,10 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
     if (c->prologue_text_lines) rows[row_count++] = "Story prologue";
     const unsigned settings_row = row_count;
     rows[row_count++] = german ? "Einstellungen" : "Settings";
-    if (extras) rows[row_count++] = german ? "Mitwirkende" : "Credits";
+    if (extras) {
+        rows[row_count++] = german ? "Mitwirkende" : "Credits";
+        rows[row_count++] = german ? "Extras & Modi" : "Extras & Modes";
+    }
     rows[row_count++] = extras && german ? "Beenden" : "Quit";
     if (h && (h->ui_flags & RFX_UI_OPENING_PLAYING)) {
         rect(976,644,274,46,.055f,.035f,.055f,.90f);
@@ -4490,8 +4576,7 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
             const bool primary = i <= 1 || i == settings_row || i == row_count - 1;
             const bool focus = i == selected;
             const float x = primary ? 522 : 92, w = primary ? 236 : 178;
-            const float y = primary ? 414 + primary_pos++ * 48 :
-                330 + utility_pos++ * 48 + (i == row_count - 2 ? 16 : 0);
+            const float y = primary ? 414 + primary_pos++ * 48 : 330 + utility_pos++ * 48;
             if (primary) {
                 const char *label = !german && i == 0 ? "New Game" :
                     !german && i == row_count - 1 ? "Quit Game" : rows[i];
@@ -4535,8 +4620,9 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
         centered(c,690,15.f/(7.f*1.45f),"D-pad / W S  Move   ·   A / Enter  Select");
         return;
     }
-    const float row_spacing = row_count > 7 ? 41 : row_count > 6 ? 49 : row_count > 5 ? 54 : 68;
-    const float row_top = row_count > 7 ? 248 : row_count > 5 ? 251 : 264;
+    const float row_spacing = row_count == 10 ? 38 : row_count > 7 ? 41 : row_count > 6 ? 49 :
+        row_count > 5 ? 54 : 68;
+    const float row_top = row_count == 10 ? 240 : row_count > 7 ? 248 : row_count > 5 ? 251 : 264;
     rect(0,0,500,720,.055f,.035f,.055f,.96f);
     rect(500,0,2,720,.75f,.49f,.25f,.85f);
     rect(48,151,108,3,.94f,.65f,.34f,1);
@@ -4544,11 +4630,15 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
 
     for (unsigned i = 0; i < row_count; ++i) {
         const float y = row_top + row_spacing * i;
-        if (i == selected) {
-            rect(48,y,404,row_spacing - 10,.21f,.13f,.16f,1);
-            rect(48,y,4,row_spacing - 10,.98f,.7f,.36f,1);
+        if (extras && i == settings_row + 2) {
+            draw_outlined_pill(c,48,y,404,row_spacing - 10,i == selected,rows[i],19);
+        } else {
+            if (i == selected) {
+                rect(48,y,404,row_spacing - 10,.21f,.13f,.16f,1);
+                rect(48,y,4,row_spacing - 10,.98f,.7f,.36f,1);
+            }
+            LABEL(70,y+(row_count == 10 ? 6 : 16),20.f/(7.f*1.45f),"%s",rows[i]);
         }
-        LABEL(70,y+16,20.f/(7.f*1.45f),"%s",rows[i]);
         menu_region(c,48,y,404,row_spacing - 10,i,RFX_POINTER_ACTIVATE);
     }
     rect(48,624,404,1,.62f,.42f,.29f,1);
@@ -5160,6 +5250,108 @@ static bool is_femme_idle_clip(const rfx_hud_state_t *h)
          (h->active_clip_id == 14 && h->active_bluff_emote != RFX_BLUFF_FLUSTERED));
 }
 
+static void draw_v2_tabletop_hud(rfx_render_ctx_t *c, const rfx_hud_state_t *h)
+{
+    const rfx_v2_state_t *v2 = &c->v2;
+    char text[96];
+    if (v2->active_rule2_id) {
+        const unsigned id = v2->active_rule2_id;
+        if (id < 16) {
+            ui_shape(32,126,260,28,.28f,.035f,.09f,.95f,15,0,0);
+            snprintf(text,sizeof text,"2ND RULE: %s",rules[id]);
+            draw_centered_text(c,0,162,140,16,1,.94f,.84f,text);
+        }
+    }
+    if (v2->speed_clock_sec > 0) {
+        const float ratio = fminf(1.0f,(float)v2->turn_clock_ms / ((float)v2->speed_clock_sec * 1000.0f));
+        const bool urgent = v2->turn_clock_ms < 3000;
+        rect(460,10,360,22,.06f,.025f,.05f,.95f);
+        rect(460,10,360*ratio,22,urgent ? .95f : .94f,urgent ? .12f : .72f,
+             urgent ? .18f : .24f,.95f);
+        snprintf(text,sizeof text,"%.1fs",v2->turn_clock_ms / 1000.0f);
+        draw_centered_text(c,0,640,21,16,1,1,1,text);
+    }
+    if (v2->ai_tell_emote >= 1 && v2->ai_tell_emote <= 4 && h->match_phase == RFX_PHASE_GLASS_PICK) {
+        static const char *const tells[] = {"TELL: SMIRK", "TELL: BORED", "TELL: EXCITED", "TELL: FLUSTERED"};
+        ui_shape(32,162,206,28,.06f,.04f,.07f,.88f,14,0,0);
+        draw_centered_text(c,0,135,176,16,1,.94f,.84f,tells[v2->ai_tell_emote - 1]);
+    }
+    if (v2->reverse_boss_active) {
+        panel(24,612,456,40);
+        LABEL(40,623,1.55f,"YOU ARE FEMME (BOSS)  [1-4] BLUFF  [A/D] GLASS");
+        if (h->match_phase == RFX_PHASE_RESOLUTION_AND_RULES) {
+            panel(24,544,456,62);
+            snprintf(text, sizeof text, "[W/S] RULE OPTION %u/3   [ENTER] CONFIRM",
+                     (unsigned)(h->ui_cursor % 3u) + 1u);
+            draw_centered_text(c,0,252,575,20,1,.94f,.84f,text);
+        }
+    }
+    if (v2->crowd_vote_active) {
+        const uint8_t *votes = v2->crowd_vote_counts;
+        const unsigned total = (unsigned)votes[0] + votes[1] + votes[2];
+        ui_shape(988,612,268,42,.06f,.04f,.07f,.94f,21,0,0);
+        snprintf(text,sizeof text,"CROWD VOTE  V1:%u  V2:%u  V3:%u",
+                 (unsigned)votes[0],(unsigned)votes[1],(unsigned)votes[2]);
+        draw_centered_text(c,0,1122,627,14,1,.94f,.84f,text);
+        for (unsigned i = 0; i < 3; ++i) {
+            const float x = 1004 + i * 80;
+            rect(x,639,76,4,.28f,.14f,.18f,1);
+            if (total) rect(x,639,76.0f*votes[i]/total,4,.94f,.72f,.24f,1);
+        }
+    }
+    if (v2->run_kind == 1) {
+        static const struct { const char *title, *hint; } puzzles[24] = {
+            {"Water Chaser", "Take water and leave Hellquila for Femme."},
+            {"Leave the Nine", "Leave Hellspirytus on the tray."},
+            {"Splash Between Two", "Drink the center glass to splash both ways."},
+            {"Double Measure", "The weak glass is safe even when doubled."},
+            {"Read the Middle", "Check the covered glass to find safe water."},
+            {"Bless and Pass", "Bless Hellquila and leave it for Femme."},
+            {"Skip the Sip", "Use Breakthrough to pass the turn without drinking."},
+            {"Cool Enough to Splash", "Cool Off, then take the glass with two volatile edges."},
+            {"Liver Insurance", "Doping makes one Hellquila survivable."},
+            {"Two Sips, Two Splashes", "Double Fist lets you splash from both ends."},
+            {"Triple Pour", "Stay on water while Femme takes the triple pour."},
+            {"Return to Sender", "Reflect the nine-point pour with Pukey Kiss."},
+            {"Twenty Coin Toll", "Budget 20 coins to bless the doubled Hellquila."},
+            {"Break Through the Fog", "Pass the turn and let Ember Stopper cut the splash."},
+            {"Half Her Intox", "Leave Astaquila for Femme once it is worth fourteen."},
+            {"One Last Save", "Use Iron Stomach to survive your own Hellquila."},
+            {"Exactly Last Call", "The doubled nine clears the overkill threshold exactly."},
+            {"Chalice Against the Decree", "Kiss the Hellquila and let the chalice add the last point."},
+            {"Last Call Kiss", "Reflect the center pour with both Buzz stacks and splash."},
+            {"Cold Cash", "Cool Off for a refund, then spend it to bless the nine."},
+            {"Ninety-Nine Proof", "Stack Double, Triple and a blessing on Astaquila."},
+            {"Stopper and Liver", "Doping cuts your sip; the stopper cuts Femme's splash."},
+            {"Last Call Through the Fog", "Bless the second nine, then discard the first and pass."},
+            {"Tax to the Threshold", "An unpaid Check tax unlocks Pukey Kiss on Astaquila."},
+        };
+        const unsigned index = v2->puzzle_index;
+        if (index < 1 || index > 24) return;
+        const char *title = puzzles[index - 1].title;
+        const float strip_y = v2->speed_clock_sec > 0 ? 38.f : 10.f;
+        panel(290,strip_y,700,30);
+        snprintf(text,sizeof text,"PUZZLE #%02u/24 - %s   [R] RESET  [F2] HINT",index,title);
+        draw_centered_text(c,0,640,strip_y+15,18,1,.94f,.84f,text);
+        if (v2->puzzle_hint_open) {
+            rect(290,strip_y+34,700,30,.10f,.045f,.095f,.82f);
+            snprintf(text,sizeof text,"HINT: %s",puzzles[index - 1].hint);
+            draw_centered_text(c,0,640,strip_y+49,18,1,.94f,.84f,text);
+        }
+        if (v2->puzzle_status == 1 || v2->puzzle_status == 2) {
+            const bool solved = v2->puzzle_status == 1;
+            rect(0,0,1280,720,0,0,0,.72f);
+            if (c->ui_chrome[19]) draw_chrome(c,19,340,236,600,220,1,1,1,1);
+            else panel(340,236,600,220);
+            draw_centered_text(c,1,640,290,38,solved ? .06f : .95f,solved ? .96f : .22f,
+                               solved ? .56f : .28f,solved ? "PUZZLE SOLVED!" : "PUZZLE FAILED");
+            centered(c,336,2.4f,title);
+            centered(c,398,1.8f,solved ? "[ENTER] NEXT PUZZLE   [ESC] PUZZLE LIST"
+                                       : "[ENTER] RETRY   [ESC] PUZZLE LIST");
+        }
+    }
+}
+
 static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_hud_state_t *h,
                      uint8_t player_hand,float time_sec,bool rule_modal)
 {
@@ -5429,6 +5621,7 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
         }
     }
     draw_duel_vfx(c,h,n);
+    draw_v2_tabletop_hud(c,h);
 }
 
 static void minimap(rfx_render_ctx_t *c,const rfx_render_state_t *s)
@@ -5469,10 +5662,27 @@ static void zones(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_hud_
     static const char *const locations[]={"PANDEMONIUM","RESTROOM","ROOM"};
     static const char *const prompts[]={"","Sit","Wall Mirror","Armor Triptych","Talk",
         "Restroom Door","Room Door","Restroom Mirror","Restroom Triptych","Crimson Stairs",
-        "Return to Bar","Room Triptych","Bed Exit","Black Bunny"};
+        "Return to Bar","Room Triptych","Bed Exit","Black Bunny",
+        "Inspect Stat Soul","Inspect Buff Soul","Bar Tab Relic Shop"};
     static const char *const prompts_de[]={"","Hinsetzen","Wandspiegel","Ruestungstriptychon","Reden",
         "Toilettentuer","Zimmertuer","Toilettenspiegel","Toilettentryptychon","Purpurtreppe",
-        "Zurueck zur Bar","Zimmertriptychon","Bett verlassen","Schwarzer Hase"};
+        "Zurueck zur Bar","Zimmertriptychon","Bett verlassen","Schwarzer Hase",
+        "Status-Seele ansehen","Staerke-Seele ansehen","Reliquien-Laden"};
+    if (s->scene_mode == RFX_SCENE_BAR3D && c->bar_soul.next_round_buff_mask) {
+        static const char *const buffs[][4] = {
+            {"Blessed","Drunkard","Miser","Intolerant"},
+            {"Gesegnet","Trunkenbold","Geizhals","Intolerant"},
+        };
+        float x = 38;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!(c->bar_soul.next_round_buff_mask & (1u << i))) continue;
+            const char *name = buffs[c->trick_german][i];
+            float width = ui_text_width(c,16,name) + 22;
+            ui_shape(x,68,width,24,.13f,.08f,.12f,.93f,12,0,0);
+            draw_text(c,x + 11,73,16.f / 10.15f,1,.87f,.64f,1,name);
+            x += width + 6;
+        }
+    }
     const unsigned modal_flags = RFX_UI_BAR_DIALOGUE | RFX_UI_STOOL_MODAL | RFX_UI_FINAL_GLASSES;
     if (!(h->ui_flags & modal_flags) && !h->mirror_down_tuning) {
         menu_badge(c);
@@ -5482,8 +5692,13 @@ static void zones(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_hud_
             label = c->trick_german ? "Seele ansehen" : "Inspect Soul";
         else if (s->scene_mode == RFX_SCENE_BAR3D && c->search_offer.key)
             label = c->trick_german ? "Seele am Spiegel" : "Soul at Mirror";
-        else if (h->prompt_enabled && h->prompt_id && h->prompt_id < sizeof prompts / sizeof prompts[0])
-            label = c->trick_german ? prompts_de[h->prompt_id] : prompts[h->prompt_id];
+        else if (h->prompt_enabled && h->prompt_id && h->prompt_id < sizeof prompts / sizeof prompts[0]) {
+            if (s->scene_mode == RFX_SCENE_RESTROOM3D && h->prompt_id == 7 &&
+                (c->bar_soul.stat_spot_mask & 8u))
+                label = c->trick_german ? "Verfluchte Seele (10)" : "Cursed Soul (10c)";
+            else
+                label = c->trick_german ? prompts_de[h->prompt_id] : prompts[h->prompt_id];
+        }
         if (label) {
             float lw = ui_text_width(c, 22, label);
             float bw = fmaxf(252.f, lw + 128.f);
@@ -6006,12 +6221,72 @@ static void player_progress(rfx_render_ctx_t *c, const rfx_hud_state_t *h, float
     }
 }
 
-static void soul_offer_name(char *text, size_t size, bool german, const rfx_search_offer_ui_t *offer)
+struct soul_offer_details {
+    const char *name, *effect;
+    unsigned icon;
+};
+
+static struct soul_offer_details bar_soul_details(rfx_bar_soul_ui_t soul, bool german)
+{
+    static const char *const virtue[][7] = {
+        {"BENEVOLENT","HOPEFUL","FAITHFUL","JUST","PRUDENT","COURAGEOUS","DISCIPLINED"},
+        {"WOHLWOLLEND","HOFFNUNGSVOLL","GLAEUBIG","GERECHT","KLUG","MUTIG","DISZIPLINIERT"},
+    };
+    static const char *const lost[][3] = {
+        {"LOST SOUL I","LOST SOUL II","LOST SOUL III"},
+        {"VERLORENE SEELE I","VERLORENE SEELE II","VERLORENE SEELE III"},
+    };
+    static const char *const cursed[][3] = {
+        {"CURSED SOUL I","CURSED SOUL II","CURSED SOUL III"},
+        {"VERFLUCHTE SEELE I","VERFLUCHTE SEELE II","VERFLUCHTE SEELE III"},
+    };
+    static const char *const cursed_effect[][3] = {
+        {"+5 Max Intox & +1 Free Change","+8 Max Intox & +1 Free Change","+12 Max Intox & +1 Free Change"},
+        {"+5 Max. Rausch & +1 freier Tausch","+8 Max. Rausch & +1 freier Tausch",
+         "+12 Max. Rausch & +1 freier Tausch"},
+    };
+    static const char *const buff[][4] = {
+        {"BLESSED SOUL","DRUNKARD'S SOUL","MISER'S SOUL","INTOLERANT SOUL"},
+        {"GESEGNETE SEELE","SEELE DES TRUNKENBOLDS","SEELE DES GEIZHALSES","INTOLERANTE SEELE"},
+    };
+    static const char *const buff_effect[][4] = {
+        {"Next Round: +1 Card & -3 Req","Next Round: +6 Max Intox",
+         "Next Round: Coins x2","Next Round: +1 Free Change"},
+        {"Naechste Runde: +1 Karte & -3 Anforderung","Naechste Runde: +6 Max. Rausch",
+         "Naechste Runde: Muenzen x2","Naechste Runde: +1 freier Tausch"},
+    };
+    if (!soul.soul_id) return (struct soul_offer_details){0};
+    const unsigned i = soul.soul_id - 1;
+    switch (soul.active_kind) {
+    case 1:
+        if (i < 7)
+            return (struct soul_offer_details){virtue[german][i], german ?
+                "+5 Max. Rausch (dauerhaft)" : "+5 Max Intoxication (Permanent)", 10};
+        break;
+    case 2:
+        if (i < 3)
+            return (struct soul_offer_details){lost[german][i], german ?
+                "Wertet Check / Double-Fist / Cool Off auf" : "Upgrades Check / Double-Fist / Cool Off", 2};
+        break;
+    case 3:
+        if (i < 3) return (struct soul_offer_details){cursed[german][i],cursed_effect[german][i],11};
+        break;
+    case 4:
+        if (i < 4) return (struct soul_offer_details){buff[german][i],buff_effect[german][i],3};
+        break;
+    }
+    return (struct soul_offer_details){0};
+}
+
+static void soul_offer_name(char *text, size_t size, bool german, const rfx_search_offer_ui_t *offer,
+                            const char *bar_name)
 {
     static const char *const english[] = {"PRIDE", "SLOTH", "LUST", "WRATH", "GREED", "ENVY", "GLUTTONY"};
     static const char *const deutsch[] = {"HOCHMUT", "TRAEGHEIT", "WOLLUST", "ZORN", "HABGIER", "NEID", "VOELLEREI"};
     static const char *const ranks[] = {"I", "II", "III", "IV", "V"};
-    if (offer->key == 1) {
+    if (bar_name) {
+        snprintf(text,size,"%s",bar_name);
+    } else if (offer->key == 1) {
         snprintf(text,size,"%s",german ? "SILBERSCHLUESSEL" : "SILVER KEY");
     } else if (offer->key == 2) {
         snprintf(text,size,"%s",german ? "GOLDSCHLUESSEL" : "GOLD KEY");
@@ -6020,6 +6295,13 @@ static void soul_offer_name(char *text, size_t size, bool german, const rfx_sear
         const unsigned index = offer->rank >= 1 && offer->rank <= 5 ? offer->rank - 1 : 0;
         snprintf(text,size,"%s %s",german ? deutsch[drink] : english[drink],ranks[index]);
     }
+}
+
+static void draw_soul_offer_icon(rfx_render_ctx_t *c, unsigned icon, float y, float size)
+{
+    const float white[] = {1,1,1};
+    const float *tint = icon == 11 ? cursed_soul_tint : white;
+    draw_tex_tinted(c,soul_texture(c,icon),640 - size/2,y,size,size,tint[0],tint[1],tint[2],1);
 }
 
 static void soul_sequence_ui(rfx_render_ctx_t *c)
@@ -6033,7 +6315,20 @@ static void soul_sequence_ui(rfx_render_ctx_t *c)
             centered(c,645,1.45f,german ? "A / ENTER   WEITER" : "A / ENTER   CONTINUE");
     } else if (offer.acquisition == RFX_SOUL_RESULT) {
         char title[32];
-        soul_offer_name(title,sizeof title,german,&offer);
+        const struct soul_offer_details soul = bar_soul_details(c->bar_soul,german);
+        soul_offer_name(title,sizeof title,german,&offer,soul.name);
+        if (soul.name) {
+            if (c->ui_chrome[19]) draw_chrome(c,19,396,386,488,216,1,1,1,1);
+            else panel(396,386,488,216);
+            draw_soul_offer_icon(c,soul.icon,400,68);
+            centered(c,478,2.1f,title);
+            centered(c,511,1.45f,soul.effect);
+            char price[32];
+            snprintf(price,sizeof price,german ? "PREIS %u" : "PRICE %u",(unsigned)c->bar_soul.active_price);
+            centered(c,536,1.45f,price);
+            centered(c,565,1.45f,german ? "A / ENTER   WEITER" : "A / ENTER   CONTINUE");
+            return;
+        }
         if (offer.key == 1 || offer.key == 2) {
             if (c->ui_chrome[19]) draw_chrome(c,19,432,386,416,216,1,1,1,1);
             else panel(432,386,416,216);
@@ -6286,9 +6581,259 @@ static void draw_progress_panel(rfx_render_ctx_t *c, const rfx_render_state_t *s
     } else duel_help_badge(c,848,184);
 }
 
+static void v2_menu_button(rfx_render_ctx_t *c, float x, float y, float w,
+                           unsigned row, unsigned cur, const char *name)
+{
+    draw_torn_button(c,x,y,w,48,row == cur,name,22);
+    menu_region(c,x,y,w,48,row,RFX_POINTER_ACTIVATE);
+}
+
+static void v2_menu_slider(rfx_render_ctx_t *c, float y, unsigned row, unsigned cur,
+                           const char *name, const char *value)
+{
+    choice(280,y,720,44,row == cur);
+    LABEL(304,y+10,2,"%s",name);
+    draw_centered_text(c,0,810,y+22,22,1,.94f,.84f,value);
+    draw_centered_text(c,0,648,y+22,24,1,.94f,.84f,"<");
+    draw_centered_text(c,0,972,y+22,24,1,.94f,.84f,">");
+    menu_region(c,280,y,720,44,row,RFX_POINTER_ACTIVATE);
+    menu_region(c,620,y,56,44,row,RFX_POINTER_LEFT);
+    menu_region(c,944,y,56,44,row,RFX_POINTER_RIGHT);
+}
+
+static bool v2_menu_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
+                            const rfx_hud_state_t *h, const rfx_game_menu_state_t *menu)
+{
+    const bool de = c->menu_german;
+    const rfx_v2_state_t *v2 = &c->v2;
+    const unsigned cur = menu->menu_cursor;
+    unsigned back_row;
+    char clock[8];
+
+    if (v2->speed_clock_sec)
+        snprintf(clock,sizeof clock,"%us",(unsigned)v2->speed_clock_sec);
+    else snprintf(clock,sizeof clock,"%s",de ? "Aus" : "Off");
+
+    begin_pointer_menu(c);
+    switch (menu->menu_page) {
+    case RFX_MENU_EXTRAS_HUB: {
+        static const char *const modes[] = {
+            "Bar Tab Relic Shop", "1-Turn Lethal Puzzles", "Daily Challenge & HOF",
+            "Custom Run & Ascension", "Endless Last Call", "Party & Reverse Boss",
+            "Trophies & Shaders"
+        };
+        draw_gothic_frame(c,"EXTRAS & MODES");
+        for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; ++i)
+            v2_menu_button(c,200+(i%2)*450,164+(i/2)*94,430,i,cur,modes[i]);
+        back_row = 7;
+        break;
+    }
+    case RFX_MENU_RELIC_SHOP: {
+        static const struct { const char *name, *effect; } relics[] = {
+            {"Empty", ""},
+            {"Alchemist's Coaster", "+3 Kiss ABV per Bad Buzz"},
+            {"Stygian Ice Pick", "Cool Off pays 20c per max lost"},
+            {"Broken Hourglass", "Demon's Liver lasts 3 turns"},
+            {"Gilded Measure", "+5 coins per overkill"},
+            {"Echoing Chalice", "+1 reflected ABV"},
+            {"Ember Stopper", "-1 splashback"},
+            {"Iron Stomach", "+6 max and one KO save"},
+            {"Bartender's Ear", "Extra peek after shuffle"}
+        };
+        draw_gothic_frame(c,"BAR TAB RELIC SHOP");
+        char coins[32];
+        snprintf(coins,sizeof coins,de ? "Muenzen: %u" : "Coins: %u",(unsigned)s->coins);
+        centered(c,172,2.2f,coins);
+        for (unsigned i = 0; i < 3; ++i) {
+            const float x = 130+i*346;
+            const unsigned id = v2->shop_relics[i] <= 8 ? v2->shop_relics[i] : 0;
+            const unsigned equipped = v2->equipped_relics[i] <= 8 ? v2->equipped_relics[i] : 0;
+            char price[12];
+            if (v2->shop_prices[i]) snprintf(price,sizeof price,"%uc",(unsigned)v2->shop_prices[i]);
+            else snprintf(price,sizeof price,"SOLD");
+            choice(x,220,328,146,i == cur);
+            menu_region(c,x,220,328,146,i,RFX_POINTER_ACTIVATE);
+            if (id) {
+                draw_centered_text(c,0,x+164,252,23,1,.94f,.84f,relics[id].name);
+                draw_centered_text(c,0,x+164,290,18,1,.94f,.84f,relics[id].effect);
+            }
+            draw_centered_text(c,0,x+164,id ? 332 : 293,22,1,.76f,.28f,price);
+            panel(x,516,328,42);
+            LABEL(x+16,527,1.8f,"%u. %s",i+1,relics[equipped].name);
+        }
+        v2_menu_button(c,476,396,328,3,cur,"Reroll (25c)");
+        centered(c,478,1.9f,de ? "AUSGERUESTETE RELIKTE" : "EQUIPPED RELICS");
+        back_row = 4;
+        break;
+    }
+    case RFX_MENU_PUZZLE_SELECT: {
+        static const char *const tiers[] = {"WARMUP", "TACTICIAN", "HIGH-PROOF", "GRANDMASTER"};
+        draw_gothic_frame(c,"1-TURN LETHAL PUZZLES");
+        for (unsigned i = 0; i < 24; ++i) {
+            const float x = 300+(i%6)*136, y = 164+(i/6)*92;
+            if (i%6 == 0) LABEL(120,y+23,1.9f,"%s",tiers[i/6]);
+            choice(x,y,120,68,i == cur);
+            menu_region(c,x,y,120,68,i,RFX_POINTER_ACTIVATE);
+            char number[16];
+            snprintf(number,sizeof number,"#%02u",i+1);
+            const bool solved = (v2->puzzle_solved_mask & (1u << i)) != 0;
+            draw_centered_text(c,0,x+60,y+(solved ? 22 : 34),23,1,.94f,.84f,number);
+            if (solved) draw_centered_text(c,0,x+60,y+49,18,.06f,.96f,.56f,"[OK]");
+        }
+        back_row = 24;
+        break;
+    }
+    case RFX_MENU_DAILY_CHALLENGE: {
+        static const char grades[] = "-CBAS";
+        const unsigned ymd = v2->daily_ymd;
+        draw_gothic_frame(c,"DAILY CHALLENGE");
+        panel(130,164,492,324);
+        panel(646,164,504,324);
+        LABEL(158,180,2.3f,"%04u-%02u-%02u",ymd/10000,ymd/100%100,ymd%100);
+        LABEL(158,240,2,"Daily Best   %u",(unsigned)v2->daily_best_score);
+        if (v2->receipt_code[0])
+            LABEL(158,292,2,"Last Receipt   %.11s",v2->receipt_code);
+        LABEL(158,352,2,"Run Score / Grade   %u / %c",(unsigned)v2->run_score,
+              grades[v2->run_grade <= 4 ? v2->run_grade : 0]);
+        LABEL(672,176,2.2f,"HALL OF FAME");
+        LABEL(672,205,1.8f,"Rank");
+        LABEL(820,205,1.8f,"Score");
+        LABEL(996,205,1.8f,"Rounds");
+        rect(672,229,452,1,.62f,.42f,.29f,1);
+        for (unsigned i = 0; i < 8; ++i) {
+            const float y = 235+i*30;
+            LABEL(672,y,1.8f,"#%u",i+1);
+            LABEL(820,y,1.8f,"%u",(unsigned)v2->hof_scores[i]);
+            LABEL(996,y,1.8f,"%u",(unsigned)v2->hof_rounds[i]);
+        }
+        v2_menu_button(c,440,508,400,0,cur,"Start Daily Run");
+        back_row = 1;
+        break;
+    }
+    case RFX_MENU_CUSTOM_RUN: {
+        static const char *const personalities[] = {"Classic", "Calculating", "Chaotic", "Mind-Gamer"};
+        static const char *const mutators[] = {
+            "Dual Rules", "All Strong", "Glass Cannon", "No Peeks",
+            "High Roller", "Volatile Tray", "Chaos Deck", "Sudden Overkill"
+        };
+        draw_gothic_frame(c,"CUSTOM RUN & ASCENSION");
+        char ascension[24];
+        snprintf(ascension,sizeof ascension,"%u / %u",(unsigned)v2->ascension_level,
+                 (unsigned)v2->ascension_unlocked);
+        v2_menu_slider(c,164,0,cur,"Ascension",ascension);
+        v2_menu_slider(c,212,1,cur,"Femme AI",personalities[v2->ai_personality & 3u]);
+        v2_menu_slider(c,260,2,cur,"Speed Clock",clock);
+        for (unsigned i = 0; i < 8; ++i) {
+            const float x = 280+(i%2)*368, y = 316+(i/2)*46;
+            const unsigned row = i+3;
+            choice(x,y,352,42,row == cur);
+            LABEL(x+18,y+9,2,"%s  %s",(v2->mutator_mask & (1u << i)) ? "[X]" : "[ ]",mutators[i]);
+            menu_region(c,x,y,352,42,row,RFX_POINTER_ACTIVATE);
+        }
+        v2_menu_button(c,440,508,400,11,cur,"Start Custom Run");
+        back_row = 12;
+        break;
+    }
+    case RFX_MENU_ENDLESS_SETUP: {
+        draw_gothic_frame(c,"ENDLESS LAST CALL");
+        char best[32];
+        snprintf(best,sizeof best,"Best Round: %u",(unsigned)v2->endless_best_round);
+        centered(c,188,2.4f,best);
+        centered(c,247,2,c->ui_fonts[0].ready && c->ui_fonts[0].tex
+                 ? "Dual Rules from Round 4 · Restroom Pit-Stops"
+                 : "Dual Rules from Round 4 - Restroom Pit-Stops");
+        v2_menu_slider(c,352,0,cur,"Speed Clock",clock);
+        v2_menu_button(c,440,466,400,1,cur,"Start Endless");
+        back_row = 2;
+        break;
+    }
+    case RFX_MENU_PARTY_SETUP: {
+        draw_gothic_frame(c,"PARTY & REVERSE BOSS");
+        panel(320,164,640,136);
+        LABEL(352,186,2.2f,"LAN PIN   %04u",(unsigned)h->pvp_pin);
+        LABEL(640,186,2.2f,"Connected Mask   0x%02X",(unsigned)h->pvp_connected_mask);
+        centered(c,245,2,"LAN Crowd Vote enabled on :8666");
+        v2_menu_button(c,410,364,460,0,cur,"Play as Femme (vs AI)");
+        v2_menu_button(c,410,440,460,1,cur,"Couch Pass-and-Play (2P)");
+        back_row = 2;
+        break;
+    }
+    case RFX_MENU_TROPHIES: {
+        static const char *const trophies[] = {
+            "First Win", "Overkill", "Black Bunny", "Bar Soul", "Key Bearer", "Relic Hunter",
+            "Shop Spender", "Puzzle Apprentice", "Puzzle Master", "Daily Finisher", "Ascended",
+            "Endless Ten", "Boss Femme", "Mind Reader", "True Goddess", "Collector"
+        };
+        static const char *const shaders[] = {
+            "Default", "CRT Scanlines", "1-Bit Noir", "Retro 216p", "Neon Overdrive"
+        };
+        draw_gothic_frame(c,"TROPHIES & SHADERS");
+        panel(120,164,600,394);
+        panel(744,164,416,394);
+        LABEL(144,176,2.1f,"TROPHIES");
+        LABEL(768,176,2.1f,"SHADERS");
+        for (unsigned i = 0; i < 16; ++i) {
+            const float x = 144+(i%2)*288, y = 218+(i/2)*42;
+            LABEL(x,y,1.8f,"%s  %s",(v2->trophies_mask & (1u << i)) ? "[X]" : "[ ]",trophies[i]);
+        }
+        for (unsigned i = 0; i < 5; ++i) {
+            const float y = 210+i*66;
+            const char *status = v2->visual_shader_mode == i ? "ACTIVE" :
+                (v2->unlocked_shader_mask & (1u << i)) ? "SELECT" : "LOCKED";
+            choice(764,y,376,54,i == cur);
+            LABEL(782,y+16,1.9f,"%s",shaders[i]);
+            draw_centered_text(c,0,1085,y+27,17,1,.76f,.28f,status);
+            menu_region(c,764,y,376,54,i,RFX_POINTER_ACTIVATE);
+        }
+        back_row = 5;
+        break;
+    }
+    default:
+        return false;
+    }
+    v2_menu_button(c,510,576,260,back_row,cur,de ? "Zurueck" : "Back");
+    return true;
+}
+
+static void draw_v2_pass_play_curtain(rfx_render_ctx_t *c)
+{
+    if (ui_count) flush_ui(c,1280,720,c->font);
+    rect(0,0,1280,720,.03f,.01f,.025f,1);
+    draw_gothic_frame(c,"PASS THE CONTROLLER");
+    centered(c,320,2.6f,c->v2.pass_play_turn == 1 ? "HAND CONTROLS TO FEMME (PLAYER 2)"
+                                                 : "HAND CONTROLS TO CHALLENGER (PLAYER 1)");
+    centered(c,392,2,"[ENTER / A] READY");
+    flush_ui(c,1280,720,c->font);
+}
+
+static void draw_v2_pitstop_modal(rfx_render_ctx_t *c, const rfx_hud_state_t *h)
+{
+    static const char *const choices[] = {
+        "1. Recover +1 Candle", "2. Take +60 Coins", "3. Open Bar Tab Relic Shop"
+    };
+    const unsigned round = c->v2.endless_best_round ? c->v2.endless_best_round : h->round_index;
+    char subtitle[48];
+    snprintf(subtitle,sizeof subtitle,"ROUND %u CLEARED - CHOOSE ONE",round);
+    begin_pointer_menu(c);
+    panel(308,156,664,416);
+    rect(308,156,664,3,.94f,.65f,.34f,1);
+    draw_centered_text(c,1,640,192,32,1,.94f,.84f,"ENDLESS PIT-STOP");
+    centered(c,224,1.8f,subtitle);
+    for (unsigned i = 0; i < 3; ++i) {
+        const float y = 266 + i * 70;
+        choice(344,y,592,54,h->ui_cursor == i);
+        menu_region(c,344,y,592,54,i,RFX_POINTER_ACTIVATE);
+        draw_centered_text(c,0,640,y+27,23,1,.94f,.84f,choices[i]);
+    }
+    centered(c,520,1.8f,"[W/S] MOVE   [ENTER] SELECT");
+    flush_ui(c,1280,720,c->font);
+}
+
 static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
                           const rfx_hud_state_t *h, const rfx_game_menu_state_t *menu)
 {
+    if (menu->menu_page >= RFX_MENU_EXTRAS_HUB && menu->menu_page <= RFX_MENU_TROPHIES &&
+        v2_menu_overlay(c,s,h,menu)) return;
     begin_pointer_menu(c);
     if (menu->menu_page == RFX_MENU_TRICKS) { trick_library(c, h, menu); return; }
     if (menu->menu_page == RFX_MENU_TRICK_DETAIL) { trick_details(c, h, menu); return; }
@@ -6300,18 +6845,27 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
     if (menu->menu_page == RFX_MENU_LANGUAGE) { language_menu(c,menu); return; }
     if (menu->menu_page == RFX_MENU_SEARCH_OFFER) {
         const rfx_search_offer_ui_t offer = c->search_offer;
-        const bool affordable = offer.key || s->coins >= offer.price;
-        const bool key = offer.key == 1 || offer.key == 2;
-        const float top = key ? 166 : 226;
+        const struct soul_offer_details soul = bar_soul_details(c->bar_soul,german);
+        const bool key = !soul.name && (offer.key == 1 || offer.key == 2);
+        const unsigned price = soul.name ? c->bar_soul.active_price : offer.price;
+        const bool affordable = (!soul.name && offer.key) || s->coins >= price;
+        const float top = key || soul.name ? 166 : 226;
         const unsigned box = c->ui_chrome[19] ? 19 : 14;
         rect(0,0,1280,720,0,0,0,.42f);
         if (c->ui_chrome[box]) draw_chrome(c,box,396,top,488,489-top,1,1,1,1);
         else panel(396,top,488,489-top);
         char title[32];
-        soul_offer_name(title,sizeof title,german,&offer);
+        soul_offer_name(title,sizeof title,german,&offer,soul.name);
         if (key) draw_chrome_fit(c,73 + offer.key,640,211,64,64,1,1,1,1);
+        else if (soul.name) draw_soul_offer_icon(c,soul.icon,179,64);
         centered(c,249,2.4f,title);
-        if (key)
+        if (soul.name) {
+            centered(c,288,1.55f,soul.effect);
+            char value[64];
+            snprintf(value,sizeof value,german ? "PREIS %u    GUTHABEN %u" : "PRICE %u    BALANCE %u",
+                     price,(unsigned)s->coins);
+            centered(c,314,1.55f,value);
+        } else if (key)
             centered(c,298,1.6f,offer.key == 1 ? "Increases Max Hand Size by 1. Opens Level 2."
                                               : "Increases Max Hand Size by 1. Opens Level 3.");
         else if (!offer.key)
@@ -6320,7 +6874,7 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
         choice(428,397,424,45,menu->menu_cursor == 1);
         menu_region(c,428,342,424,45,0,RFX_POINTER_ACTIVATE);
         menu_region(c,428,397,424,45,1,RFX_POINTER_ACTIVATE);
-        const char *accept = offer.key ? (german ? "ANNEHMEN" : "ACCEPT") : (german ? "KAUFEN" : "BUY");
+        const char *accept = !soul.name && offer.key ? (german ? "ANNEHMEN" : "ACCEPT") : (german ? "KAUFEN" : "BUY");
         centered(c,357,1.8f,affordable ? accept : (german ? "ZU WENIG MUENZEN" : "NOT ENOUGH COINS"));
         centered(c,412,1.8f,german ? "ABBRECHEN" : "CANCEL");
         return;
@@ -7099,7 +7653,8 @@ static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
     if (cache->failed) return false;
 
     GLuint draw = c->cur_draw_fbo, read = c->cur_read_fbo;
-    GLenum depth_fmt = draw != 0 ? c->scene_target.depth_fmt :
+    GLenum depth_fmt = draw && draw == c->post_fx_fbo ? GL_DEPTH_COMPONENT24 :
+        draw != 0 ? c->scene_target.depth_fmt :
         (c->default_depth_bits >= 24 ? GL_DEPTH_COMPONENT24 : GL_DEPTH_COMPONENT16);
     if (!depth_fmt) depth_fmt = GL_DEPTH_COMPONENT16;
     GLint samples = draw == 0 ? c->default_samples : 0;
@@ -7155,6 +7710,70 @@ static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
     return true;
 }
 
+static bool begin_post_fx(rfx_render_ctx_t *c, const GLint viewport[4], GLuint *prev_fbo)
+{
+    *prev_fbo = c->cur_draw_fbo;
+    if (!c->post_fx_fbo || c->post_fx_w != viewport[2] || c->post_fx_h != viewport[3]) {
+        if (c->post_fx_fbo) glDeleteFramebuffers(1, &c->post_fx_fbo);
+        if (c->post_fx_color) glDeleteTextures(1, &c->post_fx_color);
+        if (c->post_fx_depth) glDeleteRenderbuffers(1, &c->post_fx_depth);
+        c->post_fx_fbo = c->post_fx_color = c->post_fx_depth = 0;
+        c->post_fx_w = c->post_fx_h = 0;
+        glGenFramebuffers(1, &c->post_fx_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, c->post_fx_fbo);
+        glGenTextures(1, &c->post_fx_color);
+        glBindTexture(GL_TEXTURE_2D, c->post_fx_color);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, viewport[2], viewport[3], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->post_fx_color, 0);
+        glGenRenderbuffers(1, &c->post_fx_depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, c->post_fx_depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, viewport[2], viewport[3]);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, c->post_fx_depth);
+        if (!c->post_fx_fbo || !c->post_fx_color || !c->post_fx_depth ||
+            glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glBindFramebuffer(GL_FRAMEBUFFER, *prev_fbo);
+            if (c->post_fx_fbo) glDeleteFramebuffers(1, &c->post_fx_fbo);
+            if (c->post_fx_color) glDeleteTextures(1, &c->post_fx_color);
+            if (c->post_fx_depth) glDeleteRenderbuffers(1, &c->post_fx_depth);
+            c->post_fx_fbo = c->post_fx_color = c->post_fx_depth = 0;
+            return false;
+        }
+        c->post_fx_w = viewport[2];
+        c->post_fx_h = viewport[3];
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, c->post_fx_fbo);
+    }
+    c->cur_draw_fbo = c->cur_read_fbo = c->post_fx_fbo;
+    glViewport(0, 0, viewport[2], viewport[3]);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    return true;
+}
+
+static void end_post_fx(rfx_render_ctx_t *c, const GLint viewport[4], GLuint prev_fbo, float time_sec)
+{
+    if (ui_count) flush_ui(c, 1280, 720, c->font);
+    glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+    c->cur_draw_fbo = c->cur_read_fbo = prev_fbo;
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(c->post_fx_prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, c->post_fx_color);
+    glUniform1i(c->post_fx_tex, 0);
+    glUniform1i(c->post_fx_mode, (GLint)c->v2.visual_shader_mode);
+    glUniform1f(c->post_fx_time, time_sec);
+    glUniform2f(c->post_fx_res, (float)viewport[2], (float)viewport[3]);
+    glBindVertexArray(c->screen_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glEnable(GL_DEPTH_TEST);
+}
+
 void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                       const rfx_hud_state_t *h, const rfx_game_menu_state_t *menu,
                       uint8_t player_hand, uint8_t subtitle, const rfx_video_frame_t *frame, float time_sec)
@@ -7180,6 +7799,15 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
     c->cur_draw_fbo = c->cur_read_fbo = 0;
     memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
     if (viewport[2]<=0 || viewport[3]<=0) return;
+    GLint output_viewport[4];
+    memcpy(output_viewport, viewport, sizeof output_viewport);
+    GLuint prev_fbo = 0;
+    bool post_fx = c->v2.visual_shader_mode >= 1 && c->v2.visual_shader_mode <= 4 &&
+        c->post_fx_prog && begin_post_fx(c, viewport, &prev_fbo);
+    if (post_fx) {
+        viewport[0] = viewport[1] = 0;
+        memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
+    }
     if (s->scene_mode != RFX_SCENE_TABLETOP || !h) c->tray_motion.active = false;
     bool ending=h && (h->ui_flags & RFX_UI_ENDING_OVERLAY) && h->selected_ending_id!=0;
     const bool rule_modal = !ending && h && menu && menu->menu_page == RFX_MENU_RULE_SUGGEST;
@@ -7352,9 +7980,11 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
             else
                 draw_standing_actor(c, s, aspect, beat_t);
             draw_bar_rabbits(c,s,h,aspect);
+            draw_bar_souls(c,s,aspect,time_sec);
             draw_bar_flames(c,s,aspect,time_sec);
         } else if (s->scene_mode == RFX_SCENE_RESTROOM3D) {
             draw_restroom_flames(c,s,aspect,time_sec,active_candles);
+            draw_bar_souls(c,s,aspect,time_sec);
         }
         if (scaled) end_scene_resolution(c, viewport, scene, previous);
         if (s->scene_mode == RFX_SCENE_RESTROOM3D) restroom_wake_vignette(c);
@@ -7435,7 +8065,14 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         if (ui_count) flush_ui(c,1280,720,c->font);
     }
     draw_duel_cutin(c);
-    if (!ending && h && menu && menu->menu_page != RFX_MENU_CLOSED) {
+    if (!ending && h && s->scene_mode == RFX_SCENE_TABLETOP &&
+        (c->v2.pass_play_turn == 1 || c->v2.pass_play_turn == 3) &&
+        (!menu || menu->menu_page == RFX_MENU_CLOSED)) {
+        draw_v2_pass_play_curtain(c);
+    } else if (!ending && h && c->v2.restroom_pitstop_open &&
+               (!menu || menu->menu_page == RFX_MENU_CLOSED)) {
+        draw_v2_pitstop_modal(c,h);
+    } else if (!ending && h && menu && menu->menu_page != RFX_MENU_CLOSED) {
         pause_overlay(c,s,h,menu);
         flush_ui(c,1280,720,c->font);
         if (c->banter_line) banter_subtitle(c, 642.f);
@@ -7484,6 +8121,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         draw_text(c,1012,17,1.35f,.92f,.96f,.86f,1.f,fps_buf);
         if (ui_count) flush_ui(c,1280,720,c->font);
     }
+    if (post_fx) end_post_fx(c, output_viewport, prev_fbo, time_sec);
 }
 
 void rfx_render_shutdown(rfx_render_ctx_t *c)
@@ -7493,6 +8131,10 @@ void rfx_render_shutdown(rfx_render_ctx_t *c)
     if (!c->gl_ready) { memset(c,0,sizeof *c); return; }
     /* Pbuffer swaps may leave GLES commands queued when the host exits. */
     glFinish();
+    if (c->post_fx_prog) glDeleteProgram(c->post_fx_prog);
+    if (c->post_fx_fbo) glDeleteFramebuffers(1, &c->post_fx_fbo);
+    if (c->post_fx_color) glDeleteTextures(1, &c->post_fx_color);
+    if (c->post_fx_depth) glDeleteRenderbuffers(1, &c->post_fx_depth);
 #if defined(__linux__)
     glDeleteTextures(1,&c->oes_tex);
     if (c->destroy_image) {

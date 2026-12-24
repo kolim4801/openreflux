@@ -8,6 +8,13 @@ package body OpenReflux.Bar3D is
       State := (others => <>);
    end Init;
 
+   function Cursed_Max_Bonus (Count : Natural) return Natural is
+     (case Count is
+         when 0 => 0,
+         when 1 => 5,
+         when 2 => 13,
+         when others => 25);
+
    procedure Step_Movement (State : in out Bar3D_State;
                             Move_X, Move_Y, Look_Yaw, Look_Pitch : Float; DT : Float;
                             Furniture : Furniture_Bounds := [others => (others => <>)];
@@ -21,6 +28,7 @@ package body OpenReflux.Bar3D is
       Pi : constant Float := Ada.Numerics.Pi;
       Pitch_Limit : constant Float := Pi * 4.0 / 9.0;
       Radius : constant Float := 0.18;
+      Extra_Zone_Radius_Squared : constant Float := 0.75 * 0.75;
       Time : constant Float := Float'Max (0.0, Float'Min (DT, 1.0));
       Move_Time : constant Float := (if Movement_DT < 0.0 then Time else Float'Min (Movement_DT, 0.1));
       Steps : constant Positive := Positive'Max (1, Natural (Float'Ceiling (Move_Time * 60.0)));
@@ -68,7 +76,10 @@ package body OpenReflux.Bar3D is
          DZ : constant Float := State.Pos_Z - Z;
          Distance : constant Float := DX * DX + DZ * DZ;
       begin
-         if Distance <= Best then
+         if (if Zone in Zone_Stat_Soul .. Zone_Relic_Shop
+             then Distance < Best and then Distance <= Extra_Zone_Radius_Squared
+             else Distance <= Best)
+         then
             Best := Distance;
             State.Active_Prompt := Zone_Id'Pos (Zone) + 1;
             State.Active_Bunny := Spot;
@@ -143,6 +154,15 @@ package body OpenReflux.Bar3D is
                if State.Room_Door_Unlocked then
                   Consider (Zone_Room_Door, 4.5, 2.0);
                end if;
+            end if;
+            if State.Stat_Soul_Available then
+               Consider (Zone_Stat_Soul, 1.35, 0.85);
+            end if;
+            if State.Buff_Soul_Available then
+               Consider (Zone_Buff_Soul, -1.55, -0.25);
+            end if;
+            if State.Relic_Shop_Available then
+               Consider (Zone_Relic_Shop, 3.95, 0.65);
             end if;
          when Loc_Restroom | Loc_Restroom_Overkill_Pending =>
             Consider (Zone_Restroom_Mirror, -2.5, 0.0);
@@ -250,8 +270,8 @@ package body OpenReflux.Bar3D is
 
    procedure Inspect_Bunny_Spot (State : in out Bar3D_State;
                                  Spot : Bunny_Spot_Index) is
+      Flag : constant Unsigned_8 := Interfaces.Shift_Left (Unsigned_8'(1), Spot);
    begin
-      State.Bunny_Spots_Mask := State.Bunny_Spots_Mask or
-        Interfaces.Shift_Left (Unsigned_8'(1), Spot);
+      State.Bunny_Spots_Mask := State.Bunny_Spots_Mask or Flag;
    end Inspect_Bunny_Spot;
 end OpenReflux.Bar3D;

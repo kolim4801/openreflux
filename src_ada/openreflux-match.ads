@@ -36,6 +36,16 @@ package OpenReflux.Match is
       Party_Count          : Positive range 1 .. 4;
       PvP_Femme_Controlled : Boolean;
       Starting_Cards       : Natural range 0 .. 2 := 0;
+      Next_Round_Blessed   : Boolean := False;
+      Next_Round_Drunkard  : Boolean := False;
+      Next_Round_Miser     : Boolean := False;
+      Ai_Personality      : Natural range 0 .. 3 := 0; --  Classic, Calculating, Chaotic, Mind-Gamer
+      Ascension_Level     : Natural range 0 .. 10 := 0;
+      Mutator_Mask        : Interfaces.Unsigned_16 := 0;
+      Reverse_Boss_Mode   : Boolean := False;
+      Dual_Rules_Always   : Boolean := False;
+      Endless_Mode        : Boolean := False;
+      Endless_Round       : Natural := 0;
    end record;
 
    subtype Rule_Slot_Index is Positive range 1 .. 2;
@@ -108,6 +118,10 @@ package OpenReflux.Match is
       Bonus_Checks_Pending       : Natural range 0 .. 3 := 0;
       Pukey_Kiss_Post_Checks     : Integer range -1 .. 3 := -1;
       Last_Coin_Flip_Water       : Boolean := False;
+      Iron_Stomach_Ready         : Boolean := False;
+      Player_Card_Plays          : Natural := 0;
+      Player_Strong_Picks        : Natural := 0;
+      AI_Tell_Emote              : Bluff_Emote := Bluff_None;
    end record;
 
    procedure Begin_Match
@@ -137,6 +151,11 @@ package OpenReflux.Match is
    procedure Step_Femme_Turn
      (State : in out Match_State; RNG : in out OpenReflux.RNG.RNG_State;
       Strong_Min : Positive := 4);
+   procedure Update_AI_Tell
+     (State : in out Match_State; RNG : in out OpenReflux.RNG.RNG_State);
+   procedure Step_Challenger_AI
+     (State : in out Match_State; RNG : in out OpenReflux.RNG.RNG_State;
+      Femme_Bluff : Bluff_Emote);
    procedure Buy_Rule_Swap
      (State : in out Match_State; Rule_Slot : Rule_Slot_Index;
       RNG : in out OpenReflux.RNG.RNG_State; Swapped : out Boolean);

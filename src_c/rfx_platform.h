@@ -137,6 +137,8 @@ bool rfx_render_supports_dmabuf(const rfx_render_ctx_t *ctx);
 void rfx_render_release_video(rfx_render_ctx_t *ctx);
 bool rfx_render_mount_pak(rfx_render_ctx_t *ctx, const rfx_mapped_file_t *pak);
 void rfx_render_set_search_offer(rfx_render_ctx_t *ctx, rfx_search_offer_ui_t offer);
+void rfx_render_set_bar_soul(rfx_render_ctx_t *ctx, rfx_bar_soul_ui_t soul);
+void rfx_render_set_v2(rfx_render_ctx_t *ctx, rfx_v2_state_t v2);
 void rfx_render_set_ending_scene(rfx_render_ctx_t *ctx, rfx_ending_scene_t scene);
 void rfx_render_set_ui_extra(rfx_render_ctx_t *ctx, rfx_ui_extra_state_t extra);
 void rfx_render_set_language(rfx_render_ctx_t *ctx, const rfx_mapped_file_t *pak, uint8_t lang_index);

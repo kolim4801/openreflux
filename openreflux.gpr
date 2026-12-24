@@ -23,7 +23,8 @@ library project OpenReflux is
    for Library_Interface use
      ("OpenReflux", "OpenReflux.FFI", "OpenReflux.Pak", "OpenReflux.RNG",
       "OpenReflux.Match", "OpenReflux.Bar3D", "OpenReflux.Seals",
-      "OpenReflux.PvP", "OpenReflux.Save", "OpenReflux.Search_Reference");
+      "OpenReflux.PvP", "OpenReflux.Save", "OpenReflux.Search_Reference",
+      "OpenReflux.Puzzles", "OpenReflux.Challenges");
    for Library_Auto_Init use "false";
 
    package Compiler is

@@ -52,7 +52,7 @@ procedure Test_Femme_Chooser_Ada is
       Sin_V_Boost_Mask => 0, Soul_Trick_Ranks => [others => 0],
       Intolerant_Soul => False, Max_Hand_Size => 3, Seals => 0,
       Relics => (others => <>), Party_Count => 1, PvP_Femme_Controlled => False,
-      Starting_Cards => 0);
+      Starting_Cards => 0, others => <>);
    State : M.Match_State;
    Random : OpenReflux.RNG.RNG_State;
    type Values is array (Positive range <>) of Natural;

@@ -65,7 +65,40 @@ enum rfx_menu_page : uint8_t {
     RFX_MENU_BAD_END_CHOICE = 14,
     RFX_MENU_RULE_SUGGEST = 15,
     RFX_MENU_PROLOGUE_SKIP = 16,
-    RFX_MENU_AUDIO_VIDEO = 17
+    RFX_MENU_AUDIO_VIDEO = 17,
+    RFX_MENU_EXTRAS_HUB = 18,
+    RFX_MENU_RELIC_SHOP = 19,
+    RFX_MENU_PUZZLE_SELECT = 20,
+    RFX_MENU_DAILY_CHALLENGE = 21,
+    RFX_MENU_CUSTOM_RUN = 22,
+    RFX_MENU_ENDLESS_SETUP = 23,
+    RFX_MENU_PARTY_SETUP = 24,
+    RFX_MENU_TROPHIES = 25
+};
+
+enum rfx_v2_cmd : uint8_t {
+    RFX_V2_OPEN_MENU = 1,
+    RFX_V2_SET_DATE = 2,
+    RFX_V2_START_PUZZLE = 3,
+    RFX_V2_RESET_PUZZLE = 4,
+    RFX_V2_TOGGLE_HINT = 5,
+    RFX_V2_START_DAILY = 6,
+    RFX_V2_START_CUSTOM = 7,
+    RFX_V2_START_ENDLESS = 8,
+    RFX_V2_START_REVERSE_BOSS = 9,
+    RFX_V2_START_PASS_PLAY = 10,
+    RFX_V2_BUY_RELIC = 11,
+    RFX_V2_REROLL_SHOP = 12,
+    RFX_V2_SET_SHADER = 13,
+    RFX_V2_SET_AI = 14,
+    RFX_V2_SET_ASCENSION = 15,
+    RFX_V2_TOGGLE_MUTATOR = 16,
+    RFX_V2_SET_CLOCK = 17,
+    RFX_V2_PITSTOP_CHOICE = 18,
+    RFX_V2_PASS_PLAY_READY = 19,
+    RFX_V2_REVERSE_RULE_PICK = 20,
+    RFX_V2_REVERSE_GLASS_PICK = 21,
+    RFX_V2_REVERSE_BLUFF = 22
 };
 
 enum rfx_render_resolution : uint8_t {
@@ -298,9 +331,10 @@ typedef struct {
 typedef struct {
     uint8_t master_volume, bgm_volume, sfx_volume, voice_volume;
     uint8_t fullscreen, bloom_enabled, rumble_enabled, show_fps;
-    uint8_t language_index, pad0, pad1, pad2;
+    uint8_t language_index, visual_shader_mode, pad1, pad2;
 } rfx_host_settings_t;
 static_assert(sizeof(rfx_host_settings_t) == 12, "rfx_host_settings_t size");
+static_assert(offsetof(rfx_host_settings_t, visual_shader_mode) == 9, "shader mode ABI");
 
 #define RFX_EXTRAS_REEL 7u
 typedef struct {
@@ -335,6 +369,41 @@ typedef struct {
     uint8_t sound_events, rank, key;
 } rfx_search_offer_ui_t;
 static_assert(sizeof(rfx_search_offer_ui_t) == 10, "search offer ABI");
+
+typedef struct {
+    uint8_t active_kind, soul_id, stat_spot_mask, focused_extra_spot;
+    uint8_t stat_soul_id, buff_soul_id, cursed_soul_tier, next_round_buff_mask;
+    uint16_t active_price;
+    uint8_t search_remaining, search_capacity, virtue_max_bonus, cursed_max_bonus, pad0, pad1;
+} rfx_bar_soul_ui_t;
+static_assert(sizeof(rfx_bar_soul_ui_t) == 16 &&
+              offsetof(rfx_bar_soul_ui_t, active_price) == 8, "bar soul ABI");
+
+typedef struct {
+    uint8_t run_kind, ascension_level, ascension_unlocked, ai_personality, ai_tell_emote, speed_clock_sec;
+    uint16_t turn_clock_ms, mutator_mask;
+    uint8_t active_rule2_id, visual_shader_mode, unlocked_shader_mask, puzzle_index;
+    uint8_t puzzle_total, puzzle_status, puzzle_hint_open, reverse_boss_active;
+    uint8_t pad_a[2];
+    uint32_t puzzle_solved_mask;
+    uint8_t pass_play_turn, crowd_vote_active, crowd_vote_counts[3], shop_relics[3];
+    uint8_t shop_prices[3], equipped_relics[3], restroom_pitstop_open, run_grade;
+    uint16_t run_score, endless_best_round;
+    uint32_t daily_ymd;
+    uint16_t daily_best_score, trophies_mask;
+    char receipt_code[12];
+    uint16_t hof_scores[8];
+    uint8_t hof_meta[8], hof_rounds[8];
+    uint8_t pad[32];
+} rfx_v2_state_t;
+static_assert(sizeof(rfx_v2_state_t) == 128, "v2 state size");
+static_assert(offsetof(rfx_v2_state_t, turn_clock_ms) == 6 &&
+              offsetof(rfx_v2_state_t, puzzle_solved_mask) == 20 &&
+              offsetof(rfx_v2_state_t, run_score) == 40 &&
+              offsetof(rfx_v2_state_t, daily_ymd) == 44 &&
+              offsetof(rfx_v2_state_t, receipt_code) == 52 &&
+              offsetof(rfx_v2_state_t, hof_scores) == 64 &&
+              offsetof(rfx_v2_state_t, pad) == 96, "v2 state ABI");
 
 typedef struct {
     uint8_t first, second, selected;
@@ -385,6 +454,9 @@ enum rfx_status openreflux_ada_mount_search_reference(const rfx_mmap_view_t *vie
 /* Imports the same reference into the active native save on a fresh instance. */
 enum rfx_status openreflux_ada_import_search_reference(const rfx_mmap_view_t *view);
 enum rfx_status openreflux_ada_query_search_offer(rfx_search_offer_ui_t *offer);
+enum rfx_status openreflux_ada_query_bar_soul(rfx_bar_soul_ui_t *out);
+enum rfx_status openreflux_ada_query_v2(rfx_v2_state_t *out);
+enum rfx_status openreflux_ada_v2_action(uint8_t cmd, uint8_t arg0, uint8_t arg1, uint32_t arg2);
 enum rfx_status openreflux_ada_menu_pointer(uint8_t row, uint8_t action);
 enum rfx_status openreflux_ada_set_render_resolution(uint8_t resolution);
 enum rfx_status openreflux_ada_query_host_settings(rfx_host_settings_t *out);

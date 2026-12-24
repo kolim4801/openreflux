@@ -2,9 +2,11 @@ with Ada.Numerics.Elementary_Functions;
 with System.Address_To_Access_Conversions;
 with System.Storage_Elements;
 with OpenReflux.Bar3D;
+with OpenReflux.Challenges;
 with OpenReflux.Match;
 with OpenReflux.Pak;
 with OpenReflux.PvP;
+with OpenReflux.Puzzles;
 with OpenReflux.RNG;
 with OpenReflux.Save;
 with OpenReflux.Seals;
@@ -15,6 +17,7 @@ package body OpenReflux.FFI is
    use System.Storage_Elements;
    use type System.Address, Size_T, C_Float, Match.Match_Outcome;
    subtype U8 is Unsigned_8;
+   subtype U16 is Unsigned_16;
    subtype U32 is Unsigned_32;
    subtype U64 is Unsigned_64;
    OK : constant U8 := 0;
@@ -41,7 +44,10 @@ package body OpenReflux.FFI is
    type Menu_Page is (Menu_Closed, Menu_Pause, Menu_Settings, Menu_Return_To_Title, Menu_Quit,
                        Menu_Restore_Error, Menu_Tricks, Menu_Trick_Detail, Menu_Progress, Menu_Search_Offer,
                        Menu_Difficulty, Menu_Tips, Menu_Credits, Menu_Language,
-                       Menu_Bad_End_Choice, Menu_Rule_Suggest, Menu_Prologue_Skip, Menu_Audio_Video);
+                       Menu_Bad_End_Choice, Menu_Rule_Suggest, Menu_Prologue_Skip, Menu_Audio_Video,
+                       Menu_Extras_Hub, Menu_Relic_Shop, Menu_Puzzle_Select, Menu_Daily_Challenge,
+                       Menu_Custom_Run, Menu_Endless_Setup, Menu_Party_Setup, Menu_Trophies);
+   subtype V2_Menu_Page is Menu_Page range Menu_Extras_Hub .. Menu_Trophies;
    -- Match enum rfx_pointer_action. A pointer command is used once on the next tick.
    Pointer_Focus : constant U8 := 0;
    Pointer_Activate : constant U8 := 1;
@@ -59,6 +65,7 @@ package body OpenReflux.FFI is
    Camera_Scale : constant Speed_Scale := [0.6, 1.0, 1.4];
    Walking_Scale : constant Speed_Scale := [0.75, 1.0, 1.25];
 
+   Sfx_Card : constant Unsigned_16 := 8;
    Sfx_Drink : constant Unsigned_16 := 32;
    Sfx_Cheers : constant Unsigned_16 := 2 ** 10;
    Sfx_Player_Glass : constant Unsigned_16 := 2 ** 11;
@@ -120,6 +127,10 @@ package body OpenReflux.FFI is
       Soul_Drink : Search_Reference.Drink_Index := 0;
       Soul_Grade : Search_Reference.Soul_Rank := 1;
       Soul_Sounds : U8 := 0;
+      Extra_Soul_Kind : U8 := 0;
+      Extra_Soul_Id : U8 := 0;
+      Extra_Soul_Price : Unsigned_16 := 0;
+      Extra_Soul_Offer_Open : Boolean := False;
       Scene, Previous : Scene_Mode;
       Initialized, Pak_Mounted, Mirror_Open, Bar_Dialogue_Open : Boolean;
       Bar_Dialogue_Line, Bar_Dialogue_Next : U8 := 0;
@@ -205,6 +216,37 @@ package body OpenReflux.FFI is
       One_Shot_Reel : U8 := 0;
       One_Shot_Clip : U32 := 0;
       Overkill_Pending_Ms : U32 := 0;
+      Run_Kind : U8 := 0; -- 0=Story, 1=Puzzle, 2=Daily, 3=Custom, 4=Endless, 5=Reverse Boss, 6=Pass and Play
+      Puzzle_Idx : U8 := 1;
+      Puzzle_Status : U8 := 0; -- 0=Playing, 1=Solved, 2=Failed
+      Puzzle_Hint_Open : Boolean := False;
+      Endless_Round : U16 := 0;
+      Run_Wins, Run_Overkills, Run_Turns : Natural := 0;
+      Run_Score : U16 := 0;
+      Run_Grade : U8 := 0;
+      Receipt_Code : Challenges.Receipt_Str := [others => Character'Val (0)];
+      Daily_Ymd : U32 := 20261224;
+      Daily_Seed : U64 := 0;
+      Daily_Mutators : U16 := 0;
+      Daily_AI : U8 := 0;
+      Daily_Relic : Seals.Relic_Id := Seals.Relic_None;
+      Turn_Clock_Ms : Natural := 0;
+      Turn_Clock_Sub : Natural range 0 .. 2 := 0;
+      Pass_Play_Turn : U8 := 0; -- 0=P1, 1=Curtain to Femme, 2=Femme, 3=Curtain to P1
+      Reverse_Boss_Active : Boolean := False;
+      Challenger_Timer : Natural := 0;
+      Shop_Relics, Shop_Prices : U8_Array_3 := [others => 0];
+      Restroom_Pitstop_Open : Boolean := False;
+      Prev_Hover_Slot : U8 := 0;
+      Prev_Match_Phase : Match_Phase := Phase_Lineup_And_Change;
+      V2_Menu_Back : Menu_Page := Menu_Closed;
+      Story_Mode : Ruleset_Mode := Classic_101;
+      Has_Story_Backup : Boolean := False;
+      Story_Active : OpenReflux.Save.Run_Snapshot;
+      Story_Coins : Coin_Balance := 0;
+      Story_Next_Round_Flags : U8 := 0;
+      Story_RNG : OpenReflux.RNG.RNG_State;
+      Pitstop_Return_Pending : Boolean := False;
       JSON : Bytes (0 .. 4095);
    end record;
 
@@ -228,11 +270,118 @@ package body OpenReflux.FFI is
       E.Save_Revision := E.Save_Revision + 1;
    end Bump_Save_Revision;
 
+   procedure Refresh_Shop (E : in out Engine_State) is
+      Prices : constant array (U8 range 1 .. 8) of U8 :=
+        [60, 70, 75, 65, 80, 70, 95, 85];
+      Seed : constant U32 := U32 (E.Save.Shop_Seed_Offset) + E.Save.Win_Count + U32 (E.Endless_Round);
+      Slot : Natural := E.Shop_Relics'First;
+   begin
+      -- At most three of the eight relics can already be equipped.
+      for Offset in 0 .. 7 loop
+         declare
+            Relic : constant U8 := 1 + U8 ((Seed + U32 (Offset)) mod 8);
+         begin
+            if (for all Equipped of E.Save.Active.Relics => Equipped /= Relic) then
+               E.Shop_Relics (Slot) := Relic;
+               E.Shop_Prices (Slot) := Prices (Relic);
+               exit when Slot = E.Shop_Relics'Last;
+               Slot := Slot + 1;
+            end if;
+         end;
+      end loop;
+   end Refresh_Shop;
+
+   function Apply_Relic_Buy (E : in out Engine_State; Slot_Idx : U8) return U8 is
+      S renames E.Save;
+      Slot : constant Natural := Natural (Slot_Idx);
+      Coins : constant Coin_Balance := (if E.Run_Kind = 1 then S.Persistent_Coins else E.Match.Coins);
+      Equip : Natural := S.Active.Relics'Last;
+   begin
+      if E.Run_Kind = 2 then return Not_Ready; end if;
+      if Slot not in E.Shop_Relics'Range then return Invalid_Argument; end if;
+      if E.Shop_Relics (Slot) = 0 then return Not_Found; end if;
+      if Coins < Natural (E.Shop_Prices (Slot)) then return Not_Ready; end if;
+      for I in S.Active.Relics'Range loop
+         if S.Active.Relics (I) = 0 then
+            Equip := I;
+            exit;
+         end if;
+      end loop;
+      S.Persistent_Coins := Coins - Natural (E.Shop_Prices (Slot));
+      if E.Run_Kind /= 1 then E.Match.Coins := S.Persistent_Coins; end if;
+      S.Active.Relics (Equip) := E.Shop_Relics (Slot);
+      E.Shop_Relics (Slot) := 0;
+      E.Shop_Prices (Slot) := 0;
+      S.Trophies_Mask := S.Trophies_Mask or Challenges.Trophy_Relic_Hunter or Challenges.Trophy_Shop_Spender;
+      Challenges.Evaluate_Trophies (S);
+      Bump_Save_Revision (E);
+      return OK;
+   end Apply_Relic_Buy;
+
+   procedure Leave_V2_Run (E : in out Engine_State) is
+   begin
+      if E.Has_Story_Backup then
+         E.Save.Mode := E.Story_Mode;
+         E.Save.Active := E.Story_Active;
+         E.Save.Persistent_Coins := E.Story_Coins;
+         E.Save.Next_Round_Soul_Flags := E.Story_Next_Round_Flags;
+         E.RNG := E.Story_RNG;
+         E.Match.Coins := E.Save.Persistent_Coins;
+         E.Match.Bag := E.Save.Active.Bag;
+         E.Bar3D.Active_Cursed_Count := E.Save.Active.Cursed_Count;
+         E.Bar3D.Active_Lost_Tier := E.Save.Active.Lost_Tier;
+         E.Bar3D.Active_Candles := E.Save.Active.Candles_Left;
+         E.Bar3D.Active_Virtue_Count := E.Save.Active.Virtue_Count;
+         E.Bar3D.Location := E.Save.Active.Location;
+         E.Bar3D.One_Night_Room_Visits := E.Save.Active.Room_Visits;
+         E.Bar3D.Triptych_Progress := E.Save.Active.Triptych_Progress;
+         E.Bar3D.One_Drink_Chat_Buff := E.Save.Active.Chat_Buff;
+         E.Has_Story_Backup := False;
+      end if;
+      E.Run_Kind := 0;
+      E.Reverse_Boss_Active := False;
+      E.Pass_Play_Turn := 0;
+      E.Turn_Clock_Ms := 0;
+      E.Turn_Clock_Sub := 0;
+      E.Restroom_Pitstop_Open := False;
+      E.Pitstop_Return_Pending := False;
+   end Leave_V2_Run;
+
+   procedure Clear_Extra_Soul_Offer (E : in out Engine_State) is
+   begin
+      E.Extra_Soul_Kind := 0;
+      E.Extra_Soul_Id := 0;
+      E.Extra_Soul_Price := 0;
+      E.Extra_Soul_Offer_Open := False;
+   end Clear_Extra_Soul_Offer;
+
+   procedure Sync_Bar_Extra_Spots (E : in out Engine_State) is
+      S renames E.Save;
+   begin
+      E.Bar3D.Stat_Soul_Available := not S.Active.Search_After_Loss and then S.Stat_Soul_Offer_Id in 1 .. 10;
+      E.Bar3D.Buff_Soul_Available := not S.Active.Search_After_Loss and then S.Buff_Soul_Offer_Id in 1 .. 4;
+      E.Bar3D.Relic_Shop_Available := S.Mode = Reflux_Extended and then not S.Active.Search_After_Loss;
+   end Sync_Bar_Extra_Spots;
+
+   function Cursed_Mirror_Ready (E : Engine_State) return Boolean is
+     (E.Save.Active.Search_After_Loss and then E.Bar3D.Earned_Cursed_Count < 3
+      and then E.Save.Cursed_Offer_Claimed = 0);
+
+   procedure Set_Shader_Mode (E : in out Engine_State; Mode : U8) is
+      Clamped : constant U8 := U8'Min (Mode, 4);
+   begin
+      if E.Save.Visual_Shader_Mode /= Clamped then
+         E.Save.Visual_Shader_Mode := Clamped;
+         Bump_Save_Revision (E);
+      end if;
+   end Set_Shader_Mode;
+
    procedure Sync (E : in out Engine_State) is
       B renames E.Bar3D;
       S renames E.Save;
       A renames S.Active;
    begin
+      if E.Run_Kind = 1 then return; end if;
       RNG.Get_Stream_Words (E.RNG, RNG.Stream_Bottles, A.Bottles);
       A.Bag := E.Match.Bag;
       if S.Persistent_Coins /= E.Match.Coins then
@@ -326,7 +475,7 @@ package body OpenReflux.FFI is
      (Shift_Left (U64'(1), 51 + Key));
 
    function Uses_Mirror_Key (E : Engine_State) return Boolean is
-     (E.Save.Mode = Reflux_Extended and then E.PvP.Connected_Mask = 0
+     (E.PvP.Connected_Mask = 0
       and then E.Save.Active.Story_Stage in Pak.Story_Key
       and then E.Keys (E.Save.Active.Story_Stage).Wins > 0);
 
@@ -342,7 +491,7 @@ package body OpenReflux.FFI is
       return 0;
    end Ready_Key;
 
-   function Hand_Limit (E : Engine_State; Virtue : Natural) return Hand_Slot is
+   function Hand_Limit (E : Engine_State) return Hand_Slot is
       Row : Pak.Player_Level_Row renames E.Player_Levels (E.Save.Player_Level);
       Bonus : Natural := 0;
    begin
@@ -351,7 +500,7 @@ package body OpenReflux.FFI is
             Bonus := Bonus + E.Keys (Key).Hand_Bonus;
          end if;
       end loop;
-      return Hand_Slot'Min (Hand_Slot'Last, (if Row.Alcohol_Max > 0 then Row.Hand_Limit else 3) + Virtue + Bonus);
+      return Hand_Slot'Min (Hand_Slot'Last, (if Row.Alcohol_Max > 0 then Row.Hand_Limit else 3) + Bonus);
    end Hand_Limit;
 
    function Level_Cost (E : Engine_State; Level : Player_Lvl) return U32 is
@@ -373,6 +522,14 @@ package body OpenReflux.FFI is
      (if Level >= 10 then 3 elsif Level >= 6 then 2 elsif Level >= 3 then 1 else 0);
 
    function Configuration (E : Engine_State) return Match.Match_Config;
+
+   function Effective_Player_Max (Cfg : Match.Match_Config) return Max_Cap_Value is
+     (Max_Cap_Value'Min
+        (Max_Cap_Value'Last,
+         Cfg.Player_Base_Max +
+           (if Cfg.Mode = Reflux_Extended
+              and then Seals.Has_Relic (Cfg.Relics, Seals.Iron_Stomach)
+            then 6 else 0)));
 
    procedure Award_Match_XP (E : in out Engine_State) is
       S renames E.Save;
@@ -406,7 +563,7 @@ package body OpenReflux.FFI is
       end;
       if E.Scene /= Scene_Tabletop then
          E.Match.Config := Configuration (E);
-         E.Match.Player_Max := E.Match.Config.Player_Base_Max;
+         E.Match.Player_Max := Effective_Player_Max (E.Match.Config);
       end if;
       if E.PvP.Connected_Mask = 0 and then E.Selected_Ending = 0 then
          E.Pause_Page := Menu_Progress;
@@ -419,7 +576,26 @@ package body OpenReflux.FFI is
       Held : Seals.Relic_State;
       Unlocked : U8 := 0;
       Boost : U8 := Search_Reference.Pending_Boosts (A.Stored_Search);
+      Cfg : Match.Match_Config;
    begin
+      if E.Run_Kind = 2 then
+         Cfg := (Mode => Reflux_Extended, Story_Stage => 6, Round_Index => A.Round_Index,
+                 Difficulty => Diff_Straight, Player_Base_Max => 24,
+                 Active_Candles => A.Candles_Left, Active_Lost_Tier => 1,
+                 Active_Cursed_Count => 0, Coins => S.Persistent_Coins,
+                 One_Drink_Buff => False, Fragment_Seen => True,
+                 Sin_Unlocked_Mask => 127, Sin_V_Boost_Mask => 0, Soul_Trick_Ranks => [others => 0],
+                 Intolerant_Soul => False, Next_Round_Blessed => False,
+                 Next_Round_Drunkard => False, Next_Round_Miser => False,
+                 Max_Hand_Size => 4, Seals => 0,
+                 Relics => (Held => [1 => E.Daily_Relic, others => Seals.Relic_None]),
+                 Starting_Cards => 0, Party_Count => 1, PvP_Femme_Controlled => False,
+                 Ai_Personality => Natural (E.Daily_AI), Ascension_Level => 0,
+                 Mutator_Mask => E.Daily_Mutators, Reverse_Boss_Mode => False,
+                 Dual_Rules_Always => False, Endless_Mode => False, Endless_Round => 0);
+         Challenges.Apply_Run_Modifiers (Cfg, 0, Cfg.Mutator_Mask);
+         return Cfg;
+      end if;
       for I in A.Relics'Range loop
          if A.Relics (I) <= Seals.Relic_Id'Pos (Seals.Relic_Id'Last) then
             Held.Held (I + 1) := Seals.Relic_Id'Val (A.Relics (I));
@@ -433,17 +609,37 @@ package body OpenReflux.FFI is
             Boost := Boost or Shift_Left (U8'(1), I);
          end if;
       end loop;
-      return (Mode => S.Mode, Story_Stage => A.Story_Stage, Round_Index => A.Round_Index,
+      Cfg := (Mode => S.Mode, Story_Stage => A.Story_Stage, Round_Index => A.Round_Index,
               Difficulty => A.Difficulty, Player_Base_Max => Integer'Max
-                (0, Integer'Min (500, Base_Max (E) + Integer (A.Max_Intox_Delta))),
+                (0, Integer'Min (500,
+                   Base_Max (E) + A.Virtue_Count * 5 + Bar3D.Cursed_Max_Bonus (A.Cursed_Count)
+                   + (if (S.Next_Round_Soul_Flags and 2) /= 0 then 6 else 0)
+                   + Integer (A.Max_Intox_Delta))),
               Active_Candles => A.Candles_Left, Active_Lost_Tier => A.Lost_Tier,
               Active_Cursed_Count => A.Cursed_Count, Coins => S.Persistent_Coins,
               One_Drink_Buff => A.Chat_Buff, Fragment_Seen => S.Goddess_Fragment_Ever_Seen,
               Sin_Unlocked_Mask => Unlocked, Sin_V_Boost_Mask => Boost, Soul_Trick_Ranks => S.Soul_Trick_Ranks,
-              Intolerant_Soul => (A.Souls_Swallowed and Shift_Left (U64'(1), 48)) /= 0,
-              Max_Hand_Size => Hand_Limit (E, A.Virtue_Count), Seals => A.Seal_Mask, Relics => Held,
+              Intolerant_Soul => (S.Next_Round_Soul_Flags and 8) /= 0,
+              Next_Round_Blessed => (S.Next_Round_Soul_Flags and 1) /= 0,
+              Next_Round_Drunkard => (S.Next_Round_Soul_Flags and 2) /= 0,
+              Next_Round_Miser => (S.Next_Round_Soul_Flags and 4) /= 0,
+              Max_Hand_Size => Hand_Limit (E), Seals => A.Seal_Mask, Relics => Held,
               Starting_Cards => (if S.Player_Level >= 15 then 2 elsif S.Player_Level >= 6 then 1 else 0),
-              Party_Count => Integer (E.PvP.Party_Count), PvP_Femme_Controlled => E.PvP.Connected_Mask /= 0);
+              Party_Count => Integer (E.PvP.Party_Count),
+              PvP_Femme_Controlled => E.PvP.Connected_Mask /= 0 or E.Reverse_Boss_Active or E.Run_Kind = 6,
+              Ai_Personality => (if E.Run_Kind = 2 then Natural (E.Daily_AI)
+                                 elsif S.Mode = Classic_101 and E.Run_Kind = 0 then 0
+                                 else Natural (S.Ai_Personality)),
+              Ascension_Level => (if E.Run_Kind = 3 then Natural (S.Active_Ascension) else 0),
+              Mutator_Mask => (if E.Run_Kind = 2 then E.Daily_Mutators
+                               elsif E.Run_Kind = 3 then S.Mutator_Mask else 0),
+              Reverse_Boss_Mode => E.Reverse_Boss_Active,
+              Dual_Rules_Always => E.Run_Kind = 4 and E.Endless_Round >= 4,
+              Endless_Mode => E.Run_Kind = 4, Endless_Round => Natural (E.Endless_Round));
+      if E.Run_Kind in 2 | 3 then
+         Challenges.Apply_Run_Modifiers (Cfg, U8 (Cfg.Ascension_Level), Cfg.Mutator_Mask);
+      end if;
+      return Cfg;
    end Configuration;
 
    procedure Reset_Ending_Playback (E : in out Engine_State) is
@@ -510,12 +706,18 @@ package body OpenReflux.FFI is
       B.Darling_Died_Unlocked := S.Darling_Died_Unlocked;
       B.Room_Door_Unlocked := A.Room_Visits > 0 or A.Location = Loc_Room
         or (A.Story_Stage in 3 .. 4 and (A.Key_Flags and 2) /= 0);
+      Sync_Bar_Extra_Spots (E);
+      if E.Extra_Soul_Offer_Open then
+         if E.Pause_Page = Menu_Search_Offer then E.Pause_Page := Menu_Closed; end if;
+         E.Soul_Playback := Soul_Inactive;
+         Clear_Extra_Soul_Offer (E);
+      end if;
       Visit (E, A.Location);
       if not E.Search_Preview then E.Search := Search_Reference.Read_Stored (A.Stored_Search); end if;
       Reset_Ending_Playback (E);
       E.Match := (Config => Configuration (E), Bag => A.Bag, Coins => S.Persistent_Coins,
                   Player_Intox => (if E.Search.Enabled then E.Search.Alcohol else 0), others => <>);
-      E.Match.Player_Max := E.Match.Config.Player_Base_Max;
+      E.Match.Player_Max := Effective_Player_Max (E.Match.Config);
    end Restore;
 
    procedure Read_Prologue_Row (E : in out Engine_State; Row : U8) is
@@ -565,7 +767,7 @@ package body OpenReflux.FFI is
       E.First_Win_Page := (others => <>);
       E.Bad_End_Pending_Choice := False;
       E.Rule_Modal_Pending := False;
-      if E.Prologue_Next = 2 and then E.Prologue.Total > 0 then
+      if E.Run_Kind = 0 and then E.Prologue_Next = 2 and then E.Prologue.Total > 0 then
          E.Prologue_Next := 0;
          Start_Prologue (E, Second => True, Replay => False);
          return;
@@ -573,7 +775,7 @@ package body OpenReflux.FFI is
       Sync (E);
       E.Prev_Player_Level := U8 (E.Save.Player_Level);
       E.Prev_Max_Intox := U8 (Natural'Min (255, Base_Max (E)));
-      E.Prev_Hand_Limit := U8 (Hand_Limit (E, E.Save.Active.Virtue_Count));
+      E.Prev_Hand_Limit := U8 (Hand_Limit (E));
       E.Prev_Candles := U8 (E.Save.Earned_Candles);
       Match.Begin_Match (E.Match, Configuration (E), E.RNG);
       E.Vfx_Kind := 0;
@@ -603,7 +805,214 @@ package body OpenReflux.FFI is
       E.Femme_Result_Sound_Pending := False;
       E.Victory := (others => <>);
       E.Ui_Cursor := 0;
+      E.Turn_Clock_Ms := (if E.Run_Kind not in 0 | 3 | 4 then 0 else Natural (E.Save.Speed_Clock_Sec) * 1000);
+      E.Turn_Clock_Sub := 0;
+      E.Prev_Hover_Slot := 0;
+      E.Prev_Match_Phase := E.Match.Phase;
    end Start;
+
+   procedure Start_V2_Run (E : in out Engine_State; Kind : U8) is
+      S renames E.Save;
+   begin
+      Leave_V2_Run (E);
+      Sync (E);
+      E.Story_Mode := S.Mode;
+      E.Story_Active := S.Active;
+      E.Story_Coins := S.Persistent_Coins;
+      E.Story_Next_Round_Flags := S.Next_Round_Soul_Flags;
+      E.Story_RNG := E.RNG;
+      E.Has_Story_Backup := True;
+      E.Pitstop_Return_Pending := False;
+      E.Run_Kind := Kind;
+      E.Run_Wins := 0;
+      E.Run_Overkills := 0;
+      E.Run_Turns := 0;
+      E.Run_Score := 0;
+      E.Run_Grade := 0;
+      E.Receipt_Code := [others => Character'Val (0)];
+      E.Puzzle_Status := 0;
+      E.Puzzle_Hint_Open := False;
+      E.Endless_Round := (if Kind = 4 then 1 else 0);
+      E.Reverse_Boss_Active := Kind = 5;
+      E.Pass_Play_Turn := (if Kind = 6 then 3 else 0);
+      E.Challenger_Timer := 0;
+      Clear_Extra_Soul_Offer (E);
+      Visit (E, E.Bar3D.Location);
+      E.V2_Menu_Back := Menu_Closed;
+      E.Opening_Left := 0;
+      if Kind = 1 then
+         Reset_Ending_Playback (E);
+         E.RNG.Mode := Reflux_Extended;
+         Puzzles.Load_Puzzle (Integer (E.Puzzle_Idx), E.Match, E.RNG);
+         E.Last_Rules := E.Match.Active_Rules;
+         E.Prev_Match_Clip := 0;
+         E.Prev_Femme_Drink := 0;
+         E.Scene := Scene_Tabletop;
+      else
+         S.Mode := Reflux_Extended;
+         E.RNG.Mode := S.Mode;
+         if Kind in 2 .. 4 then
+            S.Active.Story_Stage := 6;
+            S.Active.Round_Index := 0;
+         end if;
+         if Kind = 2 then
+            Challenges.Derive_Daily (E.Daily_Ymd, E.Daily_Seed, E.Daily_Mutators, E.Daily_AI, E.Daily_Relic);
+            RNG.Init (E.RNG, E.Daily_Seed, Reflux_Extended);
+            S.Persistent_Coins := 100;
+            E.Match.Coins := 100;
+            S.Active.Candles_Left := 2;
+            E.Bar3D.Active_Candles := 2;
+            S.Active.Relics := [Seals.Relic_Id'Enum_Rep (E.Daily_Relic), 0, 0];
+            S.Active.Bag := (others => <>);
+            E.Match.Bag := (others => <>);
+            S.Next_Round_Soul_Flags := 0;
+         end if;
+         if (Kind = 2 and then (E.Daily_Mutators and Challenges.Mut_High_Roller) /= 0)
+           or else (Kind = 3 and then (S.Mutator_Mask and Challenges.Mut_High_Roller) /= 0)
+         then
+            S.Persistent_Coins := Coin_Balance'Min (Coin_Balance'Last, S.Persistent_Coins + 150);
+            E.Match.Coins := S.Persistent_Coins;
+         end if;
+         Start (E);
+      end if;
+      Sync_Bar_Extra_Spots (E);
+      E.Turn_Clock_Ms := (if E.Run_Kind not in 0 | 3 | 4 then 0 else Natural (S.Speed_Clock_Sec) * 1000);
+      E.Turn_Clock_Sub := 0;
+      E.Prev_Hover_Slot := 0;
+      E.Prev_Match_Phase := E.Match.Phase;
+   end Start_V2_Run;
+
+   -- Keep this order in sync with enum rfx_v2_command (which starts at 1).
+   type V2_Command is
+     (Open_Menu, Set_Date, Start_Puzzle, Reset_Puzzle, Toggle_Hint, Start_Daily,
+      Start_Custom, Start_Endless, Start_Reverse_Boss, Start_Pass_Play, Buy_Relic,
+      Reroll_Shop, Set_Shader, Set_AI, Set_Ascension, Toggle_Mutator, Set_Clock,
+      Pitstop_Choice, Pass_Play_Ready, Reverse_Rule_Pick, Reverse_Glass_Pick, Reverse_Bluff);
+   Clock_Options : constant array (Natural range 0 .. 5) of U8 := [0, 8, 12, 15, 20, 30];
+
+   procedure Set_V2_Menu (E : in out Engine_State; Page, Back : Menu_Page) is
+   begin
+      E.Pause_Page := Page;
+      E.V2_Menu_Back := Back;
+      E.Pause_Cursor := 0;
+   end Set_V2_Menu;
+
+   function Apply_V2_Action (E : in out Engine_State; Cmd : V2_Command;
+                             Arg0 : U8 := 0; Arg2 : U32 := 0) return U8 is
+      S renames E.Save;
+      M renames E.Match;
+      Accepted : Boolean;
+   begin
+      case Cmd is
+         when Open_Menu =>
+            if Arg0 = 0 then
+               Set_V2_Menu (E, Menu_Closed, Menu_Closed);
+               if E.Pitstop_Return_Pending then
+                  E.Pitstop_Return_Pending := False;
+                  Start (E);
+               end if;
+            elsif Arg0 in Menu_Page'Pos (V2_Menu_Page'First) .. Menu_Page'Pos (V2_Menu_Page'Last) then
+               Set_V2_Menu (E, Menu_Page'Val (Arg0),
+                            (if E.Pause_Page in V2_Menu_Page then E.V2_Menu_Back else E.Pause_Page));
+            else
+               return Invalid_Argument;
+            end if;
+         when Set_Date =>
+            E.Daily_Ymd := Arg2;
+         when Start_Puzzle =>
+            if Arg0 not in 1 .. U8 (Puzzles.Puzzle_Count) then return Invalid_Argument; end if;
+            E.Puzzle_Idx := Arg0;
+            Start_V2_Run (E, 1);
+         when Reset_Puzzle =>
+            if E.Run_Kind /= 1 then return Not_Ready; end if;
+            Start_V2_Run (E, 1);
+         when Toggle_Hint =>
+            if E.Run_Kind /= 1 then return Not_Ready; end if;
+            E.Puzzle_Hint_Open := not E.Puzzle_Hint_Open;
+         when Start_Daily        => Start_V2_Run (E, 2);
+         when Start_Custom       => Start_V2_Run (E, 3);
+         when Start_Endless      => Start_V2_Run (E, 4);
+         when Start_Reverse_Boss => Start_V2_Run (E, 5);
+         when Start_Pass_Play    => Start_V2_Run (E, 6);
+         when Buy_Relic =>
+            return Apply_Relic_Buy (E, Arg0);
+         when Reroll_Shop =>
+            if E.Run_Kind = 2 then return Not_Ready; end if;
+            declare
+               Price : constant := 25;
+               Coins : constant Coin_Balance := (if E.Run_Kind = 1 then S.Persistent_Coins else M.Coins);
+            begin
+               if Coins < Price then return Not_Ready; end if;
+               S.Persistent_Coins := Coins - Price;
+               if E.Run_Kind /= 1 then M.Coins := S.Persistent_Coins; end if;
+            end;
+            S.Shop_Seed_Offset := S.Shop_Seed_Offset + 1;
+            Refresh_Shop (E);
+            Bump_Save_Revision (E);
+         when Set_Shader =>
+            if Arg0 > 4 then return Invalid_Argument; end if;
+            if Arg0 /= 0 and then
+              (Challenges.Unlocked_Shader_Mask (S.Trophies_Mask) and Shift_Left (U8'(1), Natural (Arg0))) = 0
+            then
+               return Not_Ready;
+            end if;
+            Set_Shader_Mode (E, Arg0);
+         when Set_AI =>
+            if Arg0 > 3 then return Invalid_Argument; end if;
+            S.Ai_Personality := Arg0;
+            Bump_Save_Revision (E);
+         when Set_Ascension =>
+            if Arg0 > 10 or else Arg0 > S.Ascension_Unlocked then return Invalid_Argument; end if;
+            S.Active_Ascension := Arg0;
+            Bump_Save_Revision (E);
+         when Toggle_Mutator =>
+            if Arg0 > 7 then return Invalid_Argument; end if;
+            S.Mutator_Mask := S.Mutator_Mask xor Shift_Left (U16'(1), Natural (Arg0));
+            Bump_Save_Revision (E);
+         when Set_Clock =>
+            if not (for some Option of Clock_Options => Option = Arg0) then return Invalid_Argument; end if;
+            S.Speed_Clock_Sec := Arg0;
+            Bump_Save_Revision (E);
+         when Pitstop_Choice =>
+            if not E.Restroom_Pitstop_Open then return Not_Ready; end if;
+            if Arg0 not in 1 .. 3 then return Invalid_Argument; end if;
+            E.Restroom_Pitstop_Open := False;
+            case Arg0 is
+               when 1 =>
+                  E.Bar3D.Active_Candles := Candle_Count'Min (Candle_Count'Last, E.Bar3D.Active_Candles + 1);
+                  Start (E);
+               when 2 =>
+                  M.Coins := Coin_Balance'Min (Coin_Balance'Last, M.Coins + 60);
+                  Start (E);
+               when others =>
+                  E.Pitstop_Return_Pending := True;
+                  Set_V2_Menu (E, Menu_Relic_Shop, Menu_Closed);
+            end case;
+            Bump_Save_Revision (E);
+         when Pass_Play_Ready =>
+            if E.Pass_Play_Turn = 1 then E.Pass_Play_Turn := 2;
+            elsif E.Pass_Play_Turn = 3 then E.Pass_Play_Turn := 0;
+            end if;
+         when Reverse_Rule_Pick =>
+            if Arg0 not in 1 .. 3 then return Invalid_Argument; end if;
+            Match.Apply_PvP_Rule_Choice (M, Natural (Arg0), Accepted);
+            if not Accepted then return Invalid_Data; end if;
+         when Reverse_Glass_Pick =>
+            if Arg0 not in 1 .. 5 then return Invalid_Argument; end if;
+            Match.Apply_PvP_Glass_Choice (M, Natural (Arg0), Accepted);
+            if not Accepted then return Invalid_Data; end if;
+            Match.Step_Femme_Turn (M, E.RNG, E.Hand_Timing.Strong_Min);
+         when Reverse_Bluff =>
+            if Arg0 not in 1 .. 4 then return Invalid_Argument; end if;
+            E.PvP.Active_Bluff_Emote := Bluff_Emote'Val (Arg0);
+      end case;
+      return OK;
+   end Apply_V2_Action;
+
+   procedure Try_V2_Action (E : in out Engine_State; Cmd : V2_Command; Arg0 : U8 := 0) is
+   begin
+      if Apply_V2_Action (E, Cmd, Arg0) /= OK then E.Sfx_Event_Mask := E.Sfx_Event_Mask or 4; end if;
+   end Try_V2_Action;
 
    procedure Skip_Prologue (E : in out Engine_State) is
    begin
@@ -641,6 +1050,9 @@ package body OpenReflux.FFI is
       Engine_Addr := System.Null_Address;
       for Byte of Raw loop Byte := 0; end loop;
       E.Save_Revision := 1;
+      E.Puzzle_Idx := 1;
+      E.Daily_Ymd := 20261224;
+      E.Prev_Match_Phase := Phase_Lineup_And_Change;
       E.Bar_Stem := 1;
       E.Camera_Speed := 1;
       E.Walking_Speed := 1;
@@ -671,6 +1083,8 @@ package body OpenReflux.FFI is
       end if;
       Restore (E, Valid);
       if not Valid then return Invalid_Data; end if;
+      if E.Save.Daily_Last_Ymd /= 0 then E.Daily_Ymd := E.Save.Daily_Last_Ymd; end if;
+      Refresh_Shop (E);
       if Save_Bytes = System.Null_Address then Capture (E, Save.Lv1_Fresh_Start); end if;
       if E.Bar3D.Location /= Loc_Restroom_Overkill_Pending then E.Scene := Scene_Title; end if;
       E.Initialized := True;
@@ -889,6 +1303,10 @@ package body OpenReflux.FFI is
          E.Key_Followup := Pak.Read_Key_Talk (E.Pak);
          E.Soul_Playback := Soul_Inactive;
          E.Soul_Sounds := 0;
+         if E.Extra_Soul_Offer_Open then
+            if E.Pause_Page = Menu_Search_Offer then E.Pause_Page := Menu_Closed; end if;
+            Clear_Extra_Soul_Offer (E);
+         end if;
          E.Player_Levels := Pak.Read_Player_Levels (E.Pak);
          if E.Scene = Scene_Title and then E.Fresh_Starter
            and then E.Player_Levels (Player_Lvl'First).Alcohol_Max > 0
@@ -941,7 +1359,7 @@ package body OpenReflux.FFI is
       Accepted : Boolean;
    begin
       if not Ready then return Not_Ready; end if;
-      if Pointers.To_Pointer (Engine_Addr).Search.Enabled then return Invalid_Argument; end if;
+      if Pointers.To_Pointer (Engine_Addr).Search_Preview then return Invalid_Argument; end if;
       if Cmd_Ptr = System.Null_Address or else C.Seat_Id not in PvP.Seat_Id_Type then
          return Invalid_Argument;
       end if;
@@ -1020,9 +1438,29 @@ package body OpenReflux.FFI is
       if Capacity < Blob'Length then return Too_Small; end if;
       declare
          E renames Pointers.To_Pointer (Engine_Addr).all;
+         S renames E.Save;
       begin
-         Sync (E);
-         Save.Encode_Save (E.Save, Blob);
+         if E.Has_Story_Backup then
+            declare
+               Live_Mode : constant Ruleset_Mode := S.Mode;
+               Live_Active : constant Save.Run_Snapshot := S.Active;
+               Live_Coins : constant Coin_Balance := S.Persistent_Coins;
+               Live_Next_Round_Flags : constant U8 := S.Next_Round_Soul_Flags;
+            begin
+               S.Mode := E.Story_Mode;
+               S.Active := E.Story_Active;
+               S.Persistent_Coins := E.Story_Coins;
+               S.Next_Round_Soul_Flags := E.Story_Next_Round_Flags;
+               Save.Encode_Save (E.Save, Blob);
+               S.Mode := Live_Mode;
+               S.Active := Live_Active;
+               S.Persistent_Coins := Live_Coins;
+               S.Next_Round_Soul_Flags := Live_Next_Round_Flags;
+            end;
+         else
+            Sync (E);
+            Save.Encode_Save (E.Save, Blob);
+         end if;
          return OK;
       end;
    end Export_Save;
@@ -1038,6 +1476,7 @@ package body OpenReflux.FFI is
       begin
          if not Snap.Occupied then return Not_Found; end if;
          if (for all Word of Snap.Bottles => Word = 0) then return Invalid_Data; end if;
+         Leave_V2_Run (E);
          Save.Restore_Snapshot (E.Save, Natural (Slot), Valid);
          if not Valid then return Not_Found; end if;
          Restore (E, Valid);
@@ -1071,16 +1510,113 @@ package body OpenReflux.FFI is
       end;
    end Resolve_Video_Slice;
 
+   procedure Roll_Extra_Soul_Offers (E : in out Engine_State) is
+      S renames E.Save;
+      A renames S.Active;
+      Min_Stage : constant array (1 .. 7) of Positive := [1, 2, 3, 4, 4, 5, 5];
+      Eligible : array (1 .. 8) of U8 := [others => 0];
+      Count : Natural := 0;
+      Lost_Tier : constant Natural := E.Bar3D.Earned_Lost_Tier;
+      Seed : constant U64 := A.Bottles (0) xor (U64 (S.Win_Count) * 16#9E37#);
+   begin
+      for Id in Min_Stage'Range loop
+         if A.Story_Stage >= Min_Stage (Id)
+           and then (S.Virtue_Earned_Mask and Shift_Left (U8'(1), Id - 1)) = 0
+         then
+            Count := Count + 1;
+            Eligible (Count) := U8 (Id);
+         end if;
+      end loop;
+      if Lost_Tier < 3 then
+         Count := Count + 1;
+         Eligible (Count) := U8 (8 + Lost_Tier);
+      end if;
+      S.Stat_Soul_Offer_Id := (if Count = 0 then 0 else Eligible (1 + Natural (Seed mod U64 (Count))));
+      S.Buff_Soul_Offer_Id := 1 + U8 ((A.Bottles (1) xor (U64 (S.Win_Count) * 31)) mod 4);
+   end Roll_Extra_Soul_Offers;
+
+   procedure Finish_V2_Run (E : in out Engine_State; Won : Boolean) is
+      S renames E.Save;
+      Cfg renames E.Match.Config;
+   begin
+      S.Next_Round_Soul_Flags := 0;
+      if E.Run_Kind = 4 and then Won then
+         S.Endless_Best_Round := U16'Max (S.Endless_Best_Round, E.Endless_Round);
+         if E.Endless_Round < U16'Last then E.Endless_Round := E.Endless_Round + 1; end if;
+         E.Restroom_Pitstop_Open := True;
+         Visit (E, Loc_Restroom);
+         E.Turn_Clock_Ms := 0;
+         E.Turn_Clock_Sub := 0;
+      elsif E.Run_Kind in 2 | 3 and then Won and then E.Run_Wins < 6 then
+         S.Active.Round_Index := E.Run_Wins;
+         Start (E);
+      else
+         if E.Run_Kind in 2 .. 4 then
+            Challenges.Compute_Score_And_Grade
+              (E.Run_Wins, E.Run_Overkills, S.Persistent_Coins, Cfg.Active_Candles, E.Run_Turns,
+               Cfg.Ascension_Level, Challenges.Count_Mutators (Cfg.Mutator_Mask), E.Run_Score, E.Run_Grade);
+            Challenges.Format_Receipt (E.Daily_Ymd, E.Run_Score, E.Run_Grade, E.Receipt_Code);
+            Challenges.Record_Hall_Of_Fame
+              (S, E.Run_Score, E.Run_Grade, U8 (Natural'Min (255, E.Run_Wins)), E.Daily_Ymd);
+            if E.Run_Kind = 2 then
+               if S.Daily_Last_Ymd = E.Daily_Ymd then
+                  S.Daily_Best_Score := U16'Max (S.Daily_Best_Score, E.Run_Score);
+               else
+                  S.Daily_Best_Score := E.Run_Score;
+               end if;
+               S.Daily_Last_Ymd := E.Daily_Ymd;
+            elsif E.Run_Kind = 3 and then Won and then Cfg.Ascension_Level = Natural (S.Ascension_Unlocked)
+              and then S.Ascension_Unlocked < 10
+            then
+               S.Ascension_Unlocked := S.Ascension_Unlocked + 1;
+            end if;
+         end if;
+         Leave_V2_Run (E);
+         Visit (E, E.Bar3D.Location);
+         E.Scene := Scene_Title;
+      end if;
+      Challenges.Evaluate_Trophies (S);
+      Sync_Bar_Extra_Spots (E);
+      Refresh_Shop (E);
+      Bump_Save_Revision (E);
+   end Finish_V2_Run;
+
    procedure Finish (E : in out Engine_State) is
       M renames E.Match;
       S renames E.Save;
       A renames S.Active;
       Won : constant Boolean := M.Outcome in Match.Outcome_Player_Win |
         Match.Outcome_Player_Overkill_Win;
+      Run_Won : constant Boolean := (if E.Reverse_Boss_Active then not Won else Won);
+      Run_Overkill : constant Boolean :=
+        (if E.Reverse_Boss_Active then M.Outcome = Match.Outcome_Player_Overkill_Loss
+         else M.Outcome = Match.Outcome_Player_Overkill_Win);
+      Previous_Trophies : constant U16 := S.Trophies_Mask;
+      Previous_Buffs : constant U8 := S.Next_Round_Soul_Flags;
+      Previous_Stat_Offer : constant U8 := S.Stat_Soul_Offer_Id;
+      Previous_Buff_Offer : constant U8 := S.Buff_Soul_Offer_Id;
+      Previous_Cursed_Claim : constant U8 := S.Cursed_Offer_Claimed;
       Triggered : Boolean;
       Ending : Ending_Id;
    begin
       Sync (E);
+      E.Run_Turns := E.Run_Turns + Natural'Min (M.Turn_Number, Natural'Last - E.Run_Turns);
+      if Run_Won then
+         if E.Run_Wins < Natural'Last then E.Run_Wins := E.Run_Wins + 1; end if;
+         if Run_Overkill and then E.Run_Overkills < Natural'Last then
+            E.Run_Overkills := E.Run_Overkills + 1;
+         end if;
+         if M.Config.Ai_Personality >= 1 then
+            S.Trophies_Mask := S.Trophies_Mask or Challenges.Trophy_Mind_Reader;
+         end if;
+         if E.Reverse_Boss_Active then S.Trophies_Mask := S.Trophies_Mask or Challenges.Trophy_Boss_Femme; end if;
+      end if;
+      if E.Run_Kind /= 0 then
+         if Run_Won then S.Win_Count := S.Win_Count + 1; end if;
+         if Run_Overkill then S.Overkill_Count := S.Overkill_Count + 1; end if;
+         Finish_V2_Run (E, Run_Won);
+         return;
+      end if;
       Save.Evaluate_Ending_After_Match
         (S, M.Player_Intox, M.Player_Max, M.Outcome = Match.Outcome_Self_Pollution,
          Won, Triggered, Ending);
@@ -1093,6 +1629,7 @@ package body OpenReflux.FFI is
       end if;
       Visit (E, Loc_Bar);
       if not Won then
+         S.Cursed_Offer_Claimed := 0;
          A.Has_Lost_This_Run := True;
          if E.Bar3D.Active_Candles > 0 then
             E.Bar3D.Active_Candles := E.Bar3D.Active_Candles - 1;
@@ -1137,14 +1674,15 @@ package body OpenReflux.FFI is
          elsif A.Round_Index < 98 then
             A.Round_Index := A.Round_Index + 1;
          end if;
-         if A.Story_Stage <= 5 and then E.Selected_Ending = 0 and then E.PvP.Connected_Mask = 0
-           and then E.Save.Mode = Reflux_Extended and then E.Navigation.Cells /= System.Null_Address
-         then
-            -- Derive the search draw from the duel checkpoint without advancing its bottle stream.
-            A.Stored_Search := Search_Draw.Roll
-              (E.Search_Catalog, A.Bottles (0) xor Rotate_Left (A.Bottles (2), 17),
-               E.Bar3D.Earned_Souls_Mask, A.Souls_Swallowed, M.Player_Intox, S.Lust_Tip);
-            E.Search := Search_Reference.Read_Stored (A.Stored_Search);
+         if E.Selected_Ending = 0 and then E.PvP.Connected_Mask = 0 then
+            if A.Story_Stage <= 5 and then E.Navigation.Cells /= System.Null_Address then
+               -- Derive the search draw from the duel checkpoint without advancing its bottle stream.
+               A.Stored_Search := Search_Draw.Roll
+                 (E.Search_Catalog, A.Bottles (0) xor Rotate_Left (A.Bottles (2), 17),
+                  E.Bar3D.Earned_Souls_Mask, A.Souls_Swallowed, M.Player_Intox, S.Lust_Tip);
+               E.Search := Search_Reference.Read_Stored (A.Stored_Search);
+            end if;
+            Roll_Extra_Soul_Offers (E);
          end if;
          if M.Config.Story_Stage = 3 and E.Bar3D.Room_Door_Unlocked
            and not S.Snapshots (Save.Lv3_Post_First_Overkill_Room).Occupied
@@ -1152,8 +1690,18 @@ package body OpenReflux.FFI is
             Capture (E, Save.Lv3_Post_First_Overkill_Room);
          end if;
       end if;
+      S.Next_Round_Soul_Flags := 0;
+      if Previous_Buffs /= S.Next_Round_Soul_Flags or else Previous_Stat_Offer /= S.Stat_Soul_Offer_Id
+        or else Previous_Buff_Offer /= S.Buff_Soul_Offer_Id or else Previous_Cursed_Claim /= S.Cursed_Offer_Claimed
+      then
+         Bump_Save_Revision (E);
+      end if;
       Sync (E);
+      Sync_Bar_Extra_Spots (E);
       Award_Match_XP (E);
+      Challenges.Evaluate_Trophies (S);
+      if S.Trophies_Mask /= Previous_Trophies then Bump_Save_Revision (E); end if;
+      Refresh_Shop (E);
    end Finish;
 
    procedure Sound (E : in out Engine_State; Bits : Unsigned_16);
@@ -1602,14 +2150,28 @@ package body OpenReflux.FFI is
       end if;
    end Step_Key_Talk_Fade;
 
+   procedure Open_Extra_Soul_Offer (E : in out Engine_State; Kind, Id : U8; Price : Unsigned_16) is
+   begin
+      E.Extra_Soul_Kind := Kind;
+      E.Extra_Soul_Id := Id;
+      E.Extra_Soul_Price := Price;
+      E.Extra_Soul_Offer_Open := True;
+      E.Chosen_Key := 0;
+      E.Search_Focus := 0;
+      E.Pause_Page := Menu_Search_Offer;
+      E.Pause_Cursor := 0;
+   end Open_Extra_Soul_Offer;
+
    procedure Explore (E : in out Engine_State; Input : Input_Frame; Pressed : U32;
                       Dir_X, Dir_Y : Integer; Bar_Walk_DT : Float) is
       use Bar3D;
       B renames E.Bar3D;
+      S renames E.Save;
       Triggered : Boolean := False;
       Ending : Ending_Id;
    begin
       E.Search_Focus := 0;
+      Sync_Bar_Extra_Spots (E);
       if E.Stool_Menu /= 0 then
          Cycle (E, Dir_Y, (if E.Stool_Menu = 2 then 3 else 2));
          if (Pressed and Confirm) /= 0 then
@@ -1751,7 +2313,9 @@ package body OpenReflux.FFI is
                end if;
             when Zone_Wall_Mirror | Zone_Restroom_Mirror =>
                E.Chosen_Key := (if Zone = Zone_Wall_Mirror and then not E.Mirror_Open then Ready_Key (E) else 0);
-               if E.Chosen_Key /= 0 then
+               if Zone = Zone_Restroom_Mirror and then Cursed_Mirror_Ready (E) then
+                  Open_Extra_Soul_Offer (E, 3, U8 (B.Earned_Cursed_Count + 1), 10);
+               elsif E.Chosen_Key /= 0 then
                   E.Search_Focus := 0;
                   E.Pause_Page := Menu_Search_Offer;
                   E.Pause_Cursor := 0;
@@ -1794,8 +2358,33 @@ package body OpenReflux.FFI is
                if E.Navigation.Rabbit_Mask = 0 then
                   Inspect_Bunny_Spot (B, Natural (E.Cursor mod 8));
                end if;
+            when Zone_Stat_Soul =>
+               if S.Stat_Soul_Offer_Id in 1 .. 10 then
+                  declare
+                     Id : constant U8 := S.Stat_Soul_Offer_Id;
+                  begin
+                     Open_Extra_Soul_Offer (E, (if Id <= 7 then 1 else 2), (if Id <= 7 then Id else Id - 7), 50);
+                  end;
+               end if;
+            when Zone_Buff_Soul =>
+               if S.Buff_Soul_Offer_Id in 1 .. 4 then
+                  Open_Extra_Soul_Offer (E, 4, S.Buff_Soul_Offer_Id, 50);
+               end if;
+            when Zone_Relic_Shop =>
+               E.Pause_Page := Menu_Relic_Shop;
+               E.Pause_Cursor := 0;
             when Zone_Bunny =>
-               Inspect_Bunny_Spot (B, B.Active_Bunny);
+               declare
+                  Bunny_Bit : constant U8 := Shift_Left (U8'(1), B.Active_Bunny);
+               begin
+                  if (B.Bunny_Spots_Mask and Bunny_Bit) = 0 then
+                     E.Match.Coins := Coin_Balance'Min (999, E.Match.Coins + 50);
+                     Sound (E, Sfx_Card);
+                     S.Trophies_Mask := S.Trophies_Mask or 4;
+                     Bump_Save_Revision (E);
+                  end if;
+                  Inspect_Bunny_Spot (B, B.Active_Bunny);
+               end;
             when Zone_Room_Triptych1 | Zone_Restroom_Triptych2 | Zone_Bar_Armor_Triptych3 =>
                declare
                   Painting : constant Pak.Painting_Index := (if Zone = Zone_Room_Triptych1 then 1
@@ -2198,11 +2787,15 @@ package body OpenReflux.FFI is
                    when Menu_Difficulty => 4, when Menu_Tips => 17,
                    when Menu_Credits => 1, when Menu_Language => 16, when Menu_Tricks => 10,
                    when Menu_Restore_Error | Menu_Progress | Menu_Trick_Detail | Menu_Closed => 1,
+                   when Menu_Extras_Hub => 8, when Menu_Relic_Shop => 5,
+                   when Menu_Puzzle_Select => Puzzles.Puzzle_Count + 1, when Menu_Daily_Challenge => 2,
+                   when Menu_Custom_Run => 13, when Menu_Endless_Setup | Menu_Party_Setup => 3,
+                   when Menu_Trophies => 6,
                    when Menu_Return_To_Title | Menu_Quit | Menu_Search_Offer |
                         Menu_Bad_End_Choice | Menu_Rule_Suggest | Menu_Prologue_Skip => 2);
 
    function Title_Rows (E : Engine_State) return Positive is
-     ((if E.Has_Ui_Extras then 7 else 5) + (if E.Opening_Length > 0 then 1 else 0)
+     ((if E.Has_Ui_Extras then 8 else 5) + (if E.Opening_Length > 0 then 1 else 0)
       + (if E.Prologue.Total > 0 then 1 else 0));
 
    function Menu_Pointer (Row, Action : U8) return U8 is
@@ -2214,7 +2807,10 @@ package body OpenReflux.FFI is
       begin
          if Action in Pointer_Left | Pointer_Right and then
            not ((E.Pause_Page = Menu_Settings and then Row <= (if E.Has_Ui_Extras then 5 else 3))
-                or else (E.Pause_Page = Menu_Audio_Video and then Row <= 7))
+                or else (E.Pause_Page = Menu_Audio_Video and then Row <= 7)
+                or else (E.Pause_Page = Menu_Custom_Run and then Row <= 2)
+                or else (E.Pause_Page = Menu_Endless_Setup and then Row = 0)
+                or else (E.Pause_Page = Menu_Trophies and then Row <= 4))
          then
             return Invalid_Argument;
          end if;
@@ -2289,6 +2885,161 @@ package body OpenReflux.FFI is
       return Mask;
    end Tips_Unlocked_Mask;
 
+   procedure Purchase_Extra_Soul (E : in out Engine_State) is
+      B renames E.Bar3D;
+      S renames E.Save;
+      Id : constant Natural := Natural (E.Extra_Soul_Id);
+      Price : constant Natural := Natural (E.Extra_Soul_Price);
+   begin
+      if E.Match.Coins < Price then
+         Sound (E, 4);
+         Clear_Extra_Soul_Offer (E);
+         return;
+      end if;
+      E.Match.Coins := E.Match.Coins - Price;
+      if Price > 0 then S.Trophies_Mask := S.Trophies_Mask or Challenges.Trophy_Shop_Spender; end if;
+      case E.Extra_Soul_Kind is
+         when 1 =>
+            S.Virtue_Earned_Mask := S.Virtue_Earned_Mask or Shift_Left (U8'(1), Id - 1);
+            B.Earned_Souls_Mask := B.Earned_Souls_Mask or Shift_Left (U64'(1), 40 + Id);
+            B.Earned_Virtue_Count := Natural'Min (7, B.Earned_Virtue_Count + 1);
+            B.Active_Virtue_Count := Natural'Min (7, B.Active_Virtue_Count + 1);
+            S.Stat_Soul_Offer_Id := 0;
+            S.Trophies_Mask := S.Trophies_Mask or 8;
+         when 2 =>
+            B.Earned_Lost_Tier := Natural'Max (B.Earned_Lost_Tier, Id);
+            B.Active_Lost_Tier := B.Earned_Lost_Tier;
+            B.Earned_Souls_Mask := B.Earned_Souls_Mask or Shift_Left (U64'(1), 37 + Id);
+            S.Stat_Soul_Offer_Id := 0;
+            S.Trophies_Mask := S.Trophies_Mask or 8;
+         when 3 =>
+            B.Earned_Cursed_Count := Natural'Max (B.Earned_Cursed_Count, Id);
+            B.Active_Cursed_Count := B.Earned_Cursed_Count;
+            B.Earned_Souls_Mask := B.Earned_Souls_Mask or Shift_Left (U64'(1), 34 + Id);
+            S.Cursed_Offer_Claimed := 1;
+            S.Trophies_Mask := S.Trophies_Mask or 8;
+         when 4 =>
+            S.Next_Round_Soul_Flags := S.Next_Round_Soul_Flags or Shift_Left (U8'(1), Id - 1);
+            B.Earned_Souls_Mask := B.Earned_Souls_Mask or Shift_Left (U64'(1), 47 + Id);
+            S.Buff_Soul_Offer_Id := 0;
+         when others => null;
+      end case;
+      Sync (E);
+      E.Match.Config := Configuration (E);
+      E.Match.Player_Max := Effective_Player_Max (E.Match.Config);
+      Sync_Bar_Extra_Spots (E);
+      Bump_Save_Revision (E);
+      E.Acquired_Key := 0;
+      E.Soul_Tick := 0;
+      E.Soul_Drink := 0;
+      E.Soul_Grade := 1;
+      if E.Soul_Media.Prayer_Ticks > 0 and then E.Has_Player_Drink
+        and then E.Hand_Timing.FPS > 0 and then E.Soul_Media.Frames in 1 .. E.Hand_Timing.Drink_Count
+        and then E.Soul_Media.Result_Tick * E.Hand_Timing.FPS >= E.Soul_Media.Frames * 60
+      then
+         E.Soul_Playback := Soul_Praying;
+         E.Soul_Sounds := 1;
+      else
+         E.Soul_Playback := Soul_Result;
+         E.Soul_Sounds := 2;
+      end if;
+   end Purchase_Extra_Soul;
+
+   procedure Handle_V2_Menu (E : in out Engine_State; Page : V2_Menu_Page;
+                             Pressed : U32; Dir_X, Dir_Y : Integer) is
+      Rows : constant Positive := Menu_Rows (E, Page);
+      Confirmed : constant Boolean := (Pressed and Confirm) /= 0;
+      Step : constant Integer := (if Dir_X /= 0 then Dir_X elsif Confirmed then 1 else 0);
+      S renames E.Save;
+      Row : U8;
+      Next_Page : Menu_Page;
+
+      procedure Act (Cmd : V2_Command; Arg : U8 := 0) is
+      begin
+         Try_V2_Action (E, Cmd, Arg);
+      end Act;
+
+      procedure Step_Clock is
+         Current : Natural := Clock_Options'First;
+      begin
+         for I in Clock_Options'Range loop
+            if Clock_Options (I) = S.Speed_Clock_Sec then
+               Current := I;
+               exit;
+            end if;
+         end loop;
+         Act (Set_Clock, Clock_Options ((Current + Step) mod Clock_Options'Length));
+      end Step_Clock;
+   begin
+      if (Pressed and Cancel) /= 0 then
+         Next_Page := E.V2_Menu_Back;
+         Set_V2_Menu (E, Next_Page, Menu_Closed);
+         if Next_Page = Menu_Closed and then E.Pitstop_Return_Pending then
+            E.Pitstop_Return_Pending := False;
+            Start (E);
+         end if;
+         return;
+      end if;
+      if Dir_Y /= 0 then
+         E.Pause_Cursor := U8 ((Integer (E.Pause_Cursor) + Dir_Y) mod Rows);
+         Sound (E, 1);
+      end if;
+      Row := E.Pause_Cursor;
+      if Confirmed and then Natural (Row) = Rows - 1 then
+         Next_Page := (if Page = Menu_Extras_Hub then Menu_Closed else E.V2_Menu_Back);
+         Set_V2_Menu (E, Next_Page, Menu_Closed);
+         if Next_Page = Menu_Closed and then E.Pitstop_Return_Pending then
+            E.Pitstop_Return_Pending := False;
+            Start (E);
+         end if;
+         return;
+      end if;
+      case Page is
+         when Menu_Extras_Hub =>
+            if Confirmed and then Row <= 6 then
+               Set_V2_Menu (E, Menu_Page'Val (Menu_Page'Pos (Menu_Relic_Shop) + Natural (Row)),
+                            Menu_Extras_Hub);
+            end if;
+         when Menu_Relic_Shop =>
+            if Confirmed then
+               if Row <= 2 then Act (Buy_Relic, Row);
+               elsif Row = 3 then Act (Reroll_Shop);
+               end if;
+            end if;
+         when Menu_Puzzle_Select =>
+            if Confirmed then Act (Start_Puzzle, Row + 1); end if;
+         when Menu_Daily_Challenge =>
+            if Confirmed then Act (Start_Daily); end if;
+         when Menu_Custom_Run =>
+            case Row is
+               when 0 =>
+                  if Step /= 0 then
+                     Act (Set_Ascension, U8 ((Integer (S.Active_Ascension) + Step)
+                                               mod (Integer (U8'Min (10, S.Ascension_Unlocked)) + 1)));
+                  end if;
+               when 1 =>
+                  if Step /= 0 then Act (Set_AI, U8 ((Integer (S.Ai_Personality) + Step) mod 4)); end if;
+               when 2 =>
+                  if Step /= 0 then Step_Clock; end if;
+               when 3 .. 10 =>
+                  if Confirmed then Act (Toggle_Mutator, Row - 3); end if;
+               when 11 =>
+                  if Confirmed then Act (Start_Custom); end if;
+               when others => null;
+            end case;
+         when Menu_Endless_Setup =>
+            if Row = 0 and then Step /= 0 then Step_Clock;
+            elsif Row = 1 and then Confirmed then Act (Start_Endless);
+            end if;
+         when Menu_Party_Setup =>
+            if Confirmed then
+               Act (if Row = 0 then Start_Reverse_Boss else Start_Pass_Play);
+            end if;
+         when Menu_Trophies =>
+            if (Confirmed or else Step /= 0) and then Row <= 4 then Act (Set_Shader, Row); end if;
+      end case;
+   end Handle_V2_Menu;
+
    procedure Pause_Menu (E : in out Engine_State; Pressed : U32;
                          Dir_X, Dir_Y : Integer; Pointer : U8) is
       Page : constant Menu_Page := E.Pause_Page;
@@ -2303,8 +3054,12 @@ package body OpenReflux.FFI is
         (if Dir_X = 0 and then (Pressed and Confirm) /= 0 and then V = 100 then 0
          else U8 (Integer'Max (0, Integer'Min (100, Integer (V) + Delta_Step * 10))));
    begin
-      if Page = Menu_Search_Offer and then (Pressed and Cancel) /= 0 then
+      if Page in V2_Menu_Page then
+         Handle_V2_Menu (E, Page, Pressed, Dir_X, Dir_Y);
+         return;
+      elsif Page = Menu_Search_Offer and then (Pressed and Cancel) /= 0 then
          E.Pause_Page := Menu_Closed;
+         Clear_Extra_Soul_Offer (E);
          return;
       elsif Page = Menu_Progress then
          if (Pressed and (Confirm or Cancel)) /= 0 then
@@ -2339,9 +3094,10 @@ package body OpenReflux.FFI is
                Visit (E, Loc_Bar);
                E.Match.Bag := (others => <>);
                Sync (E);
+               Sync_Bar_Extra_Spots (E);
                E.Match := (Config => Configuration (E), Bag => S.Active.Bag,
                            Coins => S.Persistent_Coins, others => <>);
-               E.Match.Player_Max := E.Match.Config.Player_Base_Max;
+               E.Match.Player_Max := Effective_Player_Max (E.Match.Config);
                if To_Title then E.Scene := Scene_Title; end if;
                E.Pause_Cursor := 0;
             end;
@@ -2591,7 +3347,13 @@ package body OpenReflux.FFI is
             end if;
          when Menu_Search_Offer =>
             if (Pressed and Confirm) = 0 then return; end if;
-            if E.Chosen_Key /= 0 then
+            if E.Extra_Soul_Kind /= 0 then
+               if E.Pause_Cursor = 0 then
+                  Purchase_Extra_Soul (E);
+               else
+                  Clear_Extra_Soul_Offer (E);
+               end if;
+            elsif E.Chosen_Key /= 0 then
                if E.Pause_Cursor = 0 and then Ready_Key (E) = E.Chosen_Key then
                   E.Save.Active.Key_Flags := E.Save.Active.Key_Flags or Key_Flag (E.Chosen_Key);
                   Bump_Save_Revision (E);
@@ -2659,6 +3421,7 @@ package body OpenReflux.FFI is
             if E.Pause_Cursor = 0 then
                E.Pause_Page := Menu_Pause;
             elsif Page = Menu_Return_To_Title then
+               Leave_V2_Run (E);
                Restore (E, Restored);
                if Restored then
                   E.Scene := Scene_Title;
@@ -2672,7 +3435,8 @@ package body OpenReflux.FFI is
             E.Pause_Cursor := 0;
          when Menu_Restore_Error =>
             if (Pressed and Confirm) /= 0 then E.Pause_Page := Menu_Pause; end if;
-         when Menu_Closed | Menu_Progress | Menu_Bad_End_Choice | Menu_Rule_Suggest | Menu_Prologue_Skip =>
+         when Menu_Closed | Menu_Progress | Menu_Bad_End_Choice | Menu_Rule_Suggest | Menu_Prologue_Skip |
+              V2_Menu_Page =>
             null;
       end case;
    end Pause_Menu;
@@ -2725,6 +3489,7 @@ package body OpenReflux.FFI is
          when Soul_Result =>
             if (Pressed and (Confirm or Interact or Cancel)) /= 0 then
                E.Soul_Playback := Soul_Inactive;
+               Clear_Extra_Soul_Offer (E);
                if E.Acquired_Key /= 0 and then E.Key_Followup.First (E.Acquired_Key) /= 0 then
                   E.Key_Talk_First := E.Key_Followup.First (E.Acquired_Key);
                   if E.Key_Followup.Intro.Fade_Out = 0 then
@@ -2789,6 +3554,7 @@ package body OpenReflux.FFI is
          Opening_Was_Playing : constant Boolean := E.Opening_Left > 0;
          Old_Ending : constant U8 := E.Selected_Ending;
          Was_Paused : constant Boolean := E.Pause_Page /= Menu_Closed;
+         Old_Phase : constant Match_Phase := M.Phase;
          Old_Outcome : constant Match.Match_Outcome := M.Outcome;
          Old_Rules : constant Match.Rule_Slots := M.Active_Rules;
          use type Match.Rule_Slots;
@@ -2847,9 +3613,40 @@ package body OpenReflux.FFI is
             end if;
          elsif E.Pause_Page /= Menu_Closed then
             if E.PvP.Connected_Mask /= 0 then
+               if E.Pause_Page = Menu_Search_Offer then Clear_Extra_Soul_Offer (E); end if;
                E.Pause_Page := Menu_Closed;
             else
                Pause_Menu (E, Pressed, Dir_X, Dir_Y, Pointer);
+            end if;
+         elsif E.Restroom_Pitstop_Open then
+            Cycle (E, Dir_Y, 3);
+            if (Pressed and Confirm) /= 0 then
+               Try_V2_Action (E, Pitstop_Choice, E.Ui_Cursor + 1);
+            end if;
+         elsif E.Scene = Scene_Tabletop and then E.Run_Kind = 6 and then E.Pass_Play_Turn in 1 | 3 then
+            if (Pressed and Confirm) /= 0 then Try_V2_Action (E, Pass_Play_Ready); end if;
+         elsif E.Scene = Scene_Tabletop and then E.Run_Kind = 1 and then E.Puzzle_Status in 1 | 2 then
+            if (Pressed and Cancel) /= 0 then
+               Leave_V2_Run (E);
+               Visit (E, E.Save.Active.Location);
+               E.Match := (Config => Configuration (E), Bag => E.Save.Active.Bag,
+                           Coins => E.Save.Persistent_Coins, others => <>);
+               E.Scene := Scene_Title;
+               Set_V2_Menu (E, Menu_Puzzle_Select, Menu_Extras_Hub);
+            elsif (Pressed and Confirm) /= 0 then
+               if E.Puzzle_Status = 2 then
+                  Start_V2_Run (E, 1);
+               elsif E.Puzzle_Idx < U8 (Puzzles.Puzzle_Count) then
+                  E.Puzzle_Idx := E.Puzzle_Idx + 1;
+                  Start_V2_Run (E, 1);
+               else
+                  Leave_V2_Run (E);
+                  Visit (E, E.Save.Active.Location);
+                  E.Match := (Config => Configuration (E), Bag => E.Save.Active.Bag,
+                              Coins => E.Save.Persistent_Coins, others => <>);
+                  E.Scene := Scene_Title;
+                  Set_V2_Menu (E, Menu_Puzzle_Select, Menu_Extras_Hub);
+               end if;
             end if;
          elsif E.Scene = Scene_Bar3D and then E.First_Win_Outro
            and then E.First_Win_Row = 0 and then E.First_Win_Delay > 0
@@ -2993,6 +3790,10 @@ package body OpenReflux.FFI is
                      elsif E.Ui_Cursor = Settings_Row + 1 then
                         E.Pause_Cursor := 0;
                         E.Pause_Page := Menu_Credits;
+                     elsif E.Ui_Cursor = Settings_Row + 2 then
+                        E.Pause_Cursor := 0;
+                        E.V2_Menu_Back := Menu_Closed;
+                        E.Pause_Page := Menu_Extras_Hub;
                      elsif E.Ui_Cursor > Settings_Row then
                         E.Ui_Flags := E.Ui_Flags or 128;
                      else
@@ -3083,6 +3884,42 @@ package body OpenReflux.FFI is
            and then E.PvP.Connected_Mask = 0 and then M.Phase = Phase_Lineup_And_Change
          then
             null;  -- Keep the lineup available until the rule cut-in finishes.
+         elsif E.Scene = Scene_Tabletop and then M.Phase /= Phase_Match_Over
+           and then (E.Reverse_Boss_Active or else (E.Run_Kind = 6 and then E.Pass_Play_Turn = 2))
+         then
+            Step_Player_Hand (E);
+            for I in 1 .. 4 loop
+               if (Pressed and Shift_Left (U32'(1), I + 7)) /= 0 then
+                  E.PvP.Active_Bluff_Emote := Bluff_Emote'Val (I);
+               end if;
+            end loop;
+            if M.Rule_Draft_Pending then
+               E.Ui_Cursor := E.Ui_Cursor mod 3;
+               Cycle (E, Dir_Y, 3);
+               if (Pressed and Confirm) /= 0 then
+                  Match.Apply_PvP_Rule_Choice (M, Natural (E.Ui_Cursor) + 1, Done);
+               end if;
+            elsif M.Phase = Phase_Resolution_And_Rules then
+               M.Hover_Slot := Slot;
+               if (Pressed and Confirm) /= 0 then
+                  Match.Apply_PvP_Glass_Choice (M, Slot, Done);
+                  if Done then Match.Step_Femme_Turn (M, E.RNG, E.Hand_Timing.Strong_Min); end if;
+               end if;
+            end if;
+            if E.Reverse_Boss_Active and then M.Outcome = Match.Outcome_Ongoing
+              and then M.Phase in Phase_Lineup_And_Change | Phase_Prep_Cards | Phase_Glass_Pick
+            then
+               E.Challenger_Timer := E.Challenger_Timer + 1;
+               if E.Challenger_Timer >= 25 then
+                  E.Challenger_Timer := 0;
+                  Match.Step_Challenger_AI (M, E.RNG, E.PvP.Active_Bluff_Emote);
+               end if;
+            end if;
+            if E.Run_Kind = 6 and then E.Pass_Play_Turn = 2
+              and then M.Phase = Phase_Lineup_And_Change and then not M.Rule_Draft_Pending
+            then
+               E.Pass_Play_Turn := 3;
+            end if;
          elsif E.Scene = Scene_Tabletop then
             Step_Player_Hand (E);
             if Slot /= M.Hover_Slot then
@@ -3097,7 +3934,9 @@ package body OpenReflux.FFI is
             end if;
             M.Hover_Slot := Slot;
             if (Pressed and Odds_Hud) /= 0 then E.Ui_Flags := E.Ui_Flags xor 1; end if;
-            PvP.Tick_PvP_Clock (E.PvP, M, E.RNG, 16);
+            if not E.Reverse_Boss_Active and then E.Run_Kind /= 6 then
+               PvP.Tick_PvP_Clock (E.PvP, M, E.RNG, 16);
+            end if;
             case M.Phase is
                when Phase_Lineup_And_Change =>
                   if (Pressed and View_Hand) /= 0 then
@@ -3193,6 +4032,57 @@ package body OpenReflux.FFI is
                   end if;
                when Phase_Shuffle_And_Chemistry => null;
             end case;
+            if E.Run_Kind = 6 and then E.Pass_Play_Turn = 0 and then M.Phase = Phase_Resolution_And_Rules then
+               E.Pass_Play_Turn := 1;
+            end if;
+            if M.Phase = Phase_Glass_Pick
+              and then (M.Hover_Slot /= Natural (E.Prev_Hover_Slot) or else M.Phase /= E.Prev_Match_Phase)
+            then
+               Match.Update_AI_Tell (M, E.RNG);
+            end if;
+            E.Prev_Hover_Slot := U8 (M.Hover_Slot);
+            E.Prev_Match_Phase := M.Phase;
+            if E.Save.Speed_Clock_Sec > 0 and then E.Pause_Page = Menu_Closed
+              and then E.Run_Kind in 0 | 3 | 4 and then M.Outcome = Match.Outcome_Ongoing
+              and then M.Phase in Phase_Lineup_And_Change | Phase_Prep_Cards | Phase_Glass_Pick
+            then
+               if M.Phase /= Old_Phase then
+                  E.Turn_Clock_Ms := Natural (E.Save.Speed_Clock_Sec) * 1000;
+                  E.Turn_Clock_Sub := 0;
+               else
+                  declare
+                     Step_Ms : constant Natural := (if E.Turn_Clock_Sub = 0 then 16 else 17);
+                  begin
+                     E.Turn_Clock_Sub := (E.Turn_Clock_Sub + 1) mod 3;
+                     if E.Turn_Clock_Ms > Step_Ms then
+                        E.Turn_Clock_Ms := E.Turn_Clock_Ms - Step_Ms;
+                     else
+                        E.Turn_Clock_Ms := Natural (E.Save.Speed_Clock_Sec) * 1000;
+                        E.Turn_Clock_Sub := 0;
+                        case M.Phase is
+                           when Phase_Lineup_And_Change => Match.Confirm_Shuffle (M, E.RNG);
+                           when Phase_Prep_Cards => Match.Enter_Glass_Pick (M);
+                           when Phase_Glass_Pick => Match.Pick_Player_Glass (M, E.RNG, Slot);
+                           when others => null;
+                        end case;
+                     end if;
+                  end;
+               end if;
+            end if;
+            if E.Run_Kind = 1 and then E.Puzzle_Status = 0
+              and then (M.Outcome /= Match.Outcome_Ongoing
+                        or else M.Turn_Number > Puzzles.Puzzle_Turn_Limit (Integer (E.Puzzle_Idx)))
+            then
+               if M.Outcome in Match.Outcome_Player_Win | Match.Outcome_Player_Overkill_Win then
+                  E.Puzzle_Status := 1;
+                  E.Save.Puzzle_Solved_Mask := E.Save.Puzzle_Solved_Mask
+                    or Shift_Left (U32'(1), Natural (E.Puzzle_Idx - 1));
+                  Challenges.Evaluate_Trophies (E.Save);
+                  Bump_Save_Revision (E);
+               else
+                  E.Puzzle_Status := 2;
+               end if;
+            end if;
          else
             Explore (E, Input, Pressed, Dir_X, Dir_Y, Float (Bar_Walk_DT));
          end if;
@@ -3520,7 +4410,7 @@ package body OpenReflux.FFI is
 
          Extra.Ghost_Icons_Mask := Unsigned_16 (S.Active.Key_Flags and 3);
          if Save.Known_Trick_Rank (S, Card_Check) > 1 or else Save.Known_Trick_Rank (S, Card_Cool_Off) > 1
-           or else Save.Known_Trick_Rank (S, Card_Double_Fist) > 1
+           or else Save.Known_Trick_Rank (S, Card_Double_Fist) > 1 or else S.Earned_Lost_Tier > 0
          then
             Extra.Ghost_Icons_Mask := Extra.Ghost_Icons_Mask or 2 ** 2;
          end if;
@@ -3529,8 +4419,10 @@ package body OpenReflux.FFI is
                Extra.Ghost_Icons_Mask := Extra.Ghost_Icons_Mask or Shift_Left (Unsigned_16'(1), D + 3);
             end if;
          end loop;
-         if S.Earned_Candles > 0 then Extra.Ghost_Icons_Mask := Extra.Ghost_Icons_Mask or 2 ** 10; end if;
-         if S.Goddess_Fragment_Ever_Seen then
+         if S.Earned_Candles > 0 or else S.Earned_Virtue_Count > 0 then
+            Extra.Ghost_Icons_Mask := Extra.Ghost_Icons_Mask or 2 ** 10;
+         end if;
+         if S.Goddess_Fragment_Ever_Seen or else S.Earned_Cursed_Count > 0 then
             Extra.Ghost_Icons_Mask := Extra.Ghost_Icons_Mask or 2 ** 11;
          end if;
          Extra.Tips_Unlocked_Mask := Tips_Unlocked_Mask (E);
@@ -3546,6 +4438,113 @@ package body OpenReflux.FFI is
       return OK;
    end Set_Render_Resolution;
 
+   function Query_Bar_Soul (Out_Ptr : System.Address) return Unsigned_8 is
+      Output : Bar_Soul_UI with Import, Address => Out_Ptr;
+      Raw : Bytes (1 .. Bar_Soul_UI'Size / 8) with Import, Address => Out_Ptr;
+   begin
+      if not Ready then return Not_Ready; end if;
+      if Out_Ptr = System.Null_Address then return Invalid_Argument; end if;
+      declare
+         E renames Pointers.To_Pointer (Engine_Addr).all;
+         S renames E.Save;
+         B renames E.Bar3D;
+         Cursed_Ready : constant Boolean := Cursed_Mirror_Ready (E);
+         Used : constant U8 := S.Search_Used_And_Cap and 15;
+         Capacity : constant U8 := Shift_Right (S.Search_Used_And_Cap, 4);
+      begin
+         Raw := [others => 0];
+         Output.Active_Kind := E.Extra_Soul_Kind;
+         Output.Soul_Id := E.Extra_Soul_Id;
+         if B.Stat_Soul_Available then Output.Stat_Spot_Mask := Output.Stat_Spot_Mask or 1; end if;
+         if B.Buff_Soul_Available then Output.Stat_Spot_Mask := Output.Stat_Spot_Mask or 2; end if;
+         if B.Relic_Shop_Available then Output.Stat_Spot_Mask := Output.Stat_Spot_Mask or 4; end if;
+         if Cursed_Ready then Output.Stat_Spot_Mask := Output.Stat_Spot_Mask or 8; end if;
+         if B.Active_Prompt = Bar3D.Zone_Id'Pos (Bar3D.Zone_Stat_Soul) + 1 then
+            Output.Focused_Extra_Spot := 1;
+         elsif B.Active_Prompt = Bar3D.Zone_Id'Pos (Bar3D.Zone_Buff_Soul) + 1 then
+            Output.Focused_Extra_Spot := 2;
+         elsif B.Active_Prompt = Bar3D.Zone_Id'Pos (Bar3D.Zone_Relic_Shop) + 1 then
+            Output.Focused_Extra_Spot := 3;
+         elsif B.Active_Prompt = Bar3D.Zone_Id'Pos (Bar3D.Zone_Restroom_Mirror) + 1 and then Cursed_Ready then
+            Output.Focused_Extra_Spot := 4;
+         end if;
+         Output.Stat_Soul_Id := S.Stat_Soul_Offer_Id;
+         Output.Buff_Soul_Id := S.Buff_Soul_Offer_Id;
+         if Cursed_Ready then Output.Cursed_Soul_Tier := U8 (B.Earned_Cursed_Count + 1); end if;
+         Output.Next_Round_Buff_Mask := S.Next_Round_Soul_Flags;
+         Output.Active_Price := E.Extra_Soul_Price;
+         Output.Search_Remaining := (if Used < Capacity then Capacity - Used else 0);
+         Output.Search_Capacity := Capacity;
+         Output.Virtue_Max_Bonus := U8 (B.Active_Virtue_Count * 5);
+         Output.Cursed_Max_Bonus := U8 (Bar3D.Cursed_Max_Bonus (B.Active_Cursed_Count));
+         return OK;
+      end;
+   end Query_Bar_Soul;
+
+   function Query_V2 (Out_Ptr : System.Address) return Unsigned_8 is
+      Output : V2_State with Import, Address => Out_Ptr;
+      Raw : Bytes (1 .. V2_State'Size / 8) with Import, Address => Out_Ptr;
+   begin
+      if not Ready then return Not_Ready; end if;
+      if Out_Ptr = System.Null_Address then return Invalid_Argument; end if;
+      declare
+         E renames Pointers.To_Pointer (Engine_Addr).all;
+         S renames E.Save;
+         M renames E.Match;
+         P renames E.PvP;
+      begin
+         Raw := [others => 0];
+         Output.Run_Kind := E.Run_Kind;
+         Output.Ascension_Level := (if E.Run_Kind = 2 then 0 else S.Active_Ascension);
+         Output.Ascension_Unlocked := S.Ascension_Unlocked;
+         Output.AI_Personality := (if E.Run_Kind = 2 then E.Daily_AI else S.Ai_Personality);
+         Output.AI_Tell_Emote := Bluff_Emote'Enum_Rep (M.AI_Tell_Emote);
+         Output.Speed_Clock_Sec := (if E.Run_Kind not in 0 | 3 | 4 then 0 else S.Speed_Clock_Sec);
+         Output.Turn_Clock_MS := U16 (Natural'Min (65535, E.Turn_Clock_Ms));
+         Output.Mutator_Mask := (if E.Run_Kind = 2 then E.Daily_Mutators else S.Mutator_Mask);
+         Output.Active_Rule2_Id := Rule_Id'Enum_Rep (M.Active_Rules (2));
+         Output.Visual_Shader_Mode := S.Visual_Shader_Mode;
+         Output.Unlocked_Shader_Mask := Challenges.Unlocked_Shader_Mask (S.Trophies_Mask);
+         Output.Puzzle_Index := E.Puzzle_Idx;
+         Output.Puzzle_Total := U8 (Puzzles.Puzzle_Count);
+         Output.Puzzle_Status := E.Puzzle_Status;
+         Output.Puzzle_Hint_Open := Flag (E.Puzzle_Hint_Open);
+         Output.Reverse_Boss_Active := Flag (E.Reverse_Boss_Active);
+         Output.Puzzle_Solved_Mask := S.Puzzle_Solved_Mask;
+         Output.Pass_Play_Turn := E.Pass_Play_Turn;
+         Output.Crowd_Vote_Active := Flag (P.Crowd_Vote_Active);
+         Output.Crowd_Vote_Counts := [P.Crowd_Votes (1), P.Crowd_Votes (2), P.Crowd_Votes (3)];
+         Output.Shop_Relics := E.Shop_Relics;
+         Output.Shop_Prices := E.Shop_Prices;
+         Output.Equipped_Relics := [S.Active.Relics (0), S.Active.Relics (1), S.Active.Relics (2)];
+         Output.Restroom_Pitstop_Open := Flag (E.Restroom_Pitstop_Open);
+         Output.Run_Grade := E.Run_Grade;
+         Output.Run_Score := E.Run_Score;
+         Output.Endless_Best_Round := S.Endless_Best_Round;
+         Output.Daily_Ymd := E.Daily_Ymd;
+         Output.Daily_Best_Score := (if S.Daily_Last_Ymd = E.Daily_Ymd then S.Daily_Best_Score else 0);
+         Output.Trophies_Mask := S.Trophies_Mask;
+         for I in E.Receipt_Code'Range loop
+            Output.Receipt_Code (I - 1) := Interfaces.C.To_C (E.Receipt_Code (I));
+         end loop;
+         Output.Receipt_Code (11) := Interfaces.C.nul;
+         for I in S.Hall_Of_Fame'Range loop
+            Output.Hof_Scores (I) := S.Hall_Of_Fame (I).Score;
+            Output.Hof_Meta (I) := S.Hall_Of_Fame (I).Meta;
+            Output.Hof_Rounds (I) := S.Hall_Of_Fame (I).Rounds;
+         end loop;
+         return OK;
+      end;
+   end Query_V2;
+
+   function V2_Action (Cmd, Arg0, Arg1 : Unsigned_8; Arg2 : Unsigned_32) return Unsigned_8 is
+      pragma Unreferenced (Arg1);  -- Reserved by the C ABI.
+   begin
+      if not Ready then return Not_Ready; end if;
+      if Cmd not in 1 .. V2_Command'Pos (V2_Command'Last) + 1 then return Invalid_Argument; end if;
+      return Apply_V2_Action (Pointers.To_Pointer (Engine_Addr).all, V2_Command'Val (Cmd - 1), Arg0, Arg2);
+   end V2_Action;
+
    function Query_Host_Settings (Out_Ptr : System.Address) return Unsigned_8 is
       S : Host_Settings with Import, Address => Out_Ptr;
    begin
@@ -3558,7 +4557,8 @@ package body OpenReflux.FFI is
                Sfx_Volume => E.Sfx_Volume, Voice_Volume => E.Voice_Volume,
                Fullscreen => Flag (E.Fullscreen_Enabled), Bloom_Enabled => Flag (E.Bloom_Enabled),
                Rumble_Enabled => Flag (E.Rumble_Enabled), Show_Fps => Flag (E.Show_Fps),
-               Language_Index => E.Language_Index, Pad0 => 0, Pad1 => 0, Pad2 => 0);
+               Language_Index => E.Language_Index, Visual_Shader_Mode => E.Save.Visual_Shader_Mode,
+               Pad1 => 0, Pad2 => 0);
       end;
       return OK;
    end Query_Host_Settings;
@@ -3580,6 +4580,13 @@ package body OpenReflux.FFI is
          E.Rumble_Enabled := S.Rumble_Enabled /= 0;
          E.Show_Fps := S.Show_Fps /= 0;
          if S.Language_Index <= 15 then E.Language_Index := S.Language_Index; end if;
+         if S.Visual_Shader_Mode = 0
+           or else (S.Visual_Shader_Mode <= 4
+                    and then (Challenges.Unlocked_Shader_Mask (E.Save.Trophies_Mask)
+                              and Shift_Left (U8'(1), Natural (S.Visual_Shader_Mode))) /= 0)
+         then
+            Set_Shader_Mode (E, S.Visual_Shader_Mode);
+         end if;
       end;
       return OK;
    end Set_Host_Settings;
@@ -3685,10 +4692,12 @@ package body OpenReflux.FFI is
          H.Prompt_Id := Unsigned_16 (B.Active_Prompt);
          H.Prompt_Enabled := Flag (B.Active_Prompt /= 0);
          H.Mirror_Down_Tuning := Flag (E.Mirror_Open);
-         H.Earned_Player_Max_Intox := Integer_16 (Base_Max (E));
+         H.Earned_Player_Max_Intox := Integer_16
+           (Integer'Min (500, Base_Max (E) + B.Earned_Virtue_Count * 5 +
+                         Bar3D.Cursed_Max_Bonus (B.Earned_Cursed_Count)));
          H.Active_Player_Max_Intox := Integer_16 (M.Player_Max);
-         H.Earned_Hand_Capacity := U8 (Hand_Limit (E, B.Earned_Virtue_Count));
-         H.Active_Hand_Capacity := U8 (Hand_Limit (E, B.Active_Virtue_Count));
+         H.Earned_Hand_Capacity := U8 (Hand_Limit (E));
+         H.Active_Hand_Capacity := U8 (Hand_Limit (E));
          H.Search_After_Loss := Flag (S.Active.Search_After_Loss);
          H.Player_Level := U8 (S.Player_Level);
          H.Victory_Wait := Flag (E.Victory.Ticks_Left > 0 or else

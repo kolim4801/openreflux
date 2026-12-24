@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0
+
+- Restored exact 1:1 original UE5 Bar Scene parity across 54 souls: 35 Sin, 2 Key, 3 Cursed (`10c`) at the Restroom Mirror on loss (`+5/+8/+12` cumulative, `+25` maximum intoxication), 3 Lost (`50c`) ranking up Check/Double-Fist/Cool Off, 7 Virtue (`50c`, `+5` maximum intoxication each), 4 Common next-round buffs (`50c`), Black Bunny (`+50c` plus trophy), and Bar Drink (`Rule_Gauge=1`). Added animated floating 3D soul ghosts, active buff chips, and `RFX_MENU_SEARCH_OFFER` details.
+- Added Bar Tab Relics shop with 8 charms, including Iron Stomach and Bartender's Ear; 24 handcrafted one-turn Lethal Puzzles (`openreflux-puzzles`); and Daily Seeded Challenge (`YYYY-MM-DD`) with score/grade `S/A/B/C`, receipt code, Top-8 Hall of Fame, 8 Mutators, and Ascension 1-10 (`openreflux-challenges`).
+- Added Play-as-Femme Reverse Boss, Couch Pass-and-Play with privacy curtain, and LAN Crowd Rule Voting (`VOTE` over `:8666` / `femme_ctrl.html`).
+- Added Endless "Last Call" Survival with dual rules from R4 and a Restroom Pit-Stop modal, plus Speed Bar Turn Clock (`Off/8s/12s/15s/20s/30s`).
+- Added Adaptive Femme AI Personalities (`Classic`, `Calculating`, `Chaotic`, `Mind-Gamer`) with emote tells.
+- Added 16 Bar Trophies that unlock 4 bonus post-processing shaders (`CRT Scanlines`, `1-Bit Noir`, `Retro 216p`, `Neon Overdrive`) via `shaders/post_fx.frag`.
+- Fixed `Menu_Trophies` Enter/click shader selection and `2ND RULE` / `TELL` badge placement.
+- Save v5 data fits inside unused bytes of the existing 2,560-byte save and remains backward compatible with v1-v4 saves. Zero `.pak` changes: `h264_v11.pak` and `av1_v11.pak` are unchanged.
+
 ## v0.1.6
 
 - Upgraded bar bloom to a 4-level Dual-Kawase pyramid (3 levels on KMSDRM) with tighter neon highlight thresholds and soft magenta spill preservation, plus ACES filmic tonemapping, desktop 4x MSAA, trilinear mipmaps, and 8x anisotropic filtering (disabled on KMSDRM).

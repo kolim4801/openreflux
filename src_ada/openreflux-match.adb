@@ -3,7 +3,7 @@ package body OpenReflux.Match is
    pragma Warnings (Off, "-gnatw.x");
    package Random renames OpenReflux.RNG;
    use OpenReflux.Seals;
-   use type Interfaces.Unsigned_8, Interfaces.Unsigned_32;
+   use type Interfaces.Unsigned_8, Interfaces.Unsigned_16, Interfaces.Unsigned_32;
 
    subtype U8 is Interfaces.Unsigned_8;
    subtype Play_Tier is Card_Tier range 1 .. 4;
@@ -11,6 +11,15 @@ package body OpenReflux.Match is
    Initial_Tray_Count : constant Tray_Slot := 3;
    Overkill_Offset : constant := 10;
    Max_Change_Rolls : constant := 32;
+
+   --  Match the bits in OpenReflux.Challenges, which depends on this package.
+   --  Challenges applies Glass_Cannon (4) and High_Roller (16) to the config.
+   Mut_Dual_Rules      : constant Interfaces.Unsigned_16 := 1;
+   Mut_All_Strong      : constant Interfaces.Unsigned_16 := 2;
+   Mut_No_Peeks        : constant Interfaces.Unsigned_16 := 8;
+   Mut_Volatile_Tray   : constant Interfaces.Unsigned_16 := 32;
+   Mut_Chaos_Deck      : constant Interfaces.Unsigned_16 := 64;
+   Mut_Sudden_Overkill : constant Interfaces.Unsigned_16 := 128;
 
    function Bit (Slot : Positive) return U8 is
      (Interfaces.Shift_Left (U8'(1), Slot - 1));
@@ -24,6 +33,10 @@ package body OpenReflux.Match is
 
    function Extended (State : Match_State) return Boolean is
      (State.Config.Mode = Reflux_Extended);
+
+   function Dual_Rules (Cfg : Match_Config) return Boolean is
+     (Cfg.Dual_Rules_Always or else (Cfg.Mutator_Mask and Mut_Dual_Rules) /= 0
+      or else (Cfg.Endless_Mode and then Cfg.Endless_Round >= 4));
 
    function Available (State : Match_State; Slot : Tray_Slot) return Boolean is
      (Slot <= State.Tray_Count
@@ -57,6 +70,7 @@ package body OpenReflux.Match is
       Raw_ABVs : Tray_ABV_Array := [others => 0];
       Raw_Base : Integer := 0;
       Max_Same : Natural := 0;
+      Miser_Mult : constant Positive := (if State.Config.Next_Round_Miser then 2 else 1);
    begin
       Specials := 0;
       for I in 1 .. State.Tray_Count loop
@@ -86,7 +100,7 @@ package body OpenReflux.Match is
          Total : constant Integer := Raw_Base + Integer (Specials) * 5;
       begin
          Bonus := (if Total <= 0 then 0
-                   else (Natural (Total) * Mult_X10 / 10) * Coin_Multiplier (State));
+                   else (Natural (Total) * Mult_X10 / 10) * Coin_Multiplier (State) * Miser_Mult);
       end;
    end Challenge_Bonus_Stats;
 
@@ -106,17 +120,30 @@ package body OpenReflux.Match is
          203, 204, 205, 206, 207, 208, 209, 210, 211,
          230, 231, 232, 233, 234, 235, 236, 237, 238,
          258];
-      Base : Max_Cap_Value;
+      Base : Natural;
    begin
+      if Cfg.Endless_Mode then
+         return Max_Cap_Value'Min
+           (Max_Cap_Value'Last,
+            12 + Natural'Min (Cfg.Endless_Round, (Max_Cap_Value'Last - 12) / 7 + 1) * 7);
+      end if;
       case Cfg.Story_Stage is
          when 1 .. 4 =>
             Base := Caps (Cfg.Story_Stage, Natural'Min (2, Cfg.Round_Index));
          when 5 =>
             Base := Stage5_Caps (Cfg.Round_Index);
          when 6 =>
-            return Gauntlet_Round_Cap (Cfg.Round_Index + 1, Cfg.Difficulty, Cfg.Seals);
+            Base := Gauntlet_Round_Cap (Cfg.Round_Index + 1, Cfg.Difficulty, Cfg.Seals);
       end case;
-      return (if Cfg.Difficulty = Diff_Strong then Base * 3 / 2 else Base);
+      if Cfg.Story_Stage /= 6 and then Cfg.Difficulty = Diff_Strong then
+         Base := Base * 3 / 2;
+      end if;
+      if Cfg.Ascension_Level >= 7 then
+         Base := Base * 125 / 100;
+      elsif Cfg.Ascension_Level in 4 .. 6 then
+         Base := Base * 110 / 100;
+      end if;
+      return Max_Cap_Value'Min (Max_Cap_Value'Last, Base);
    end Femme_Cap;
 
    procedure Add_Coins (State : in out Match_State; Amount : Natural) is
@@ -141,11 +168,15 @@ package body OpenReflux.Match is
       if Outcome in Outcome_Player_Win | Outcome_Player_Overkill_Win then
          declare
             Reward : Natural := (State.Player_Intox + State.Femme_Intox) * 2;
+            Miser_Mult : constant Positive := (if State.Config.Next_Round_Miser then 2 else 1);
          begin
             if Outcome = Outcome_Player_Overkill_Win and then State.Femme_Intox > State.Femme_Max then
                Reward := Reward + (State.Femme_Intox - State.Femme_Max) * 5;
             end if;
-            Add_Coins (State, Reward * Coin_Multiplier (State));
+            if Outcome = Outcome_Player_Overkill_Win and then Extended (State) then
+               Reward := Reward + Gilded_Overkill_Bonus (State.Config.Relics);
+            end if;
+            Add_Coins (State, Reward * Coin_Multiplier (State) * Miser_Mult);
          end;
       end if;
       State.Outcome := Outcome;
@@ -164,7 +195,12 @@ package body OpenReflux.Match is
       elsif State.Femme_Intox >= State.Femme_Max + Overkill_Offset then
          End_Match (State, Outcome_Player_Overkill_Win);
       elsif State.Player_Intox >= State.Player_Max then
-         End_Match (State, Outcome_Player_Loss);
+         if State.Iron_Stomach_Ready then
+            State.Iron_Stomach_Ready := False;
+            State.Player_Intox := Intox_Value'Max (0, State.Player_Max - 1);
+         else
+            End_Match (State, Outcome_Player_Loss);
+         end if;
       elsif State.Femme_Intox >= State.Femme_Max then
          if Has_Rule (State, Rule_Last_Call) then
             State.Femme_Intox := Intox_Value'Max (0, State.Femme_Max - 6);
@@ -205,7 +241,8 @@ package body OpenReflux.Match is
    is
       Roll : constant Natural := Random.Next_Percent (RNG, Random.Stream_Bottles);
       Strong_Count : constant Natural :=
-        (if Roll < 45 then 1 elsif Roll < 90 then 2 elsif Roll < 95 then 0 else 3);
+        (if Cfg.Mode = Reflux_Extended and then (Cfg.Mutator_Mask and Mut_All_Strong) /= 0 then Count
+         elsif Roll < 45 then 1 elsif Roll < 90 then 2 elsif Roll < 95 then 0 else 3);
       Eligible_Weak : Random.Drink_Mask := [Drink_Hellmouth => True, others => False];
       Eligible_Strong : Random.Drink_Mask := [Drink_Hellquila => True, others => False];
       Boost : Random.Drink_Mask := [others => False];
@@ -286,6 +323,15 @@ package body OpenReflux.Match is
            and then (for all Candidate of State.Candidate_Rules => Candidate /= Rule)
          then
             Weights (Rule) := Rule_Weight (State, Rule);
+            if (case State.Config.Ai_Personality is
+                  when 0 => False,
+                  when 1 => State.Player_Card_Plays >= 2
+                    and then Rule in Rule_Brain_Fog | Rule_Trick_Tax,
+                  when 2 => Rule in Rule_Double | Rule_Triple | Rule_Armageddon | Rule_Chaos_Trick,
+                  when 3 => Rule in Rule_Limit | Rule_Demons_Decree)
+            then
+               Weights (Rule) := 2 * Weights (Rule);
+            end if;
             Total := Total + Weights (Rule);
          end if;
       end loop;
@@ -300,6 +346,17 @@ package body OpenReflux.Match is
       end if;
       return Rule_None;
    end Choose_Rule;
+
+   procedure Install_Rule (State : in out Match_State; Rule : Rule_Id);
+
+   procedure Fill_Rule_Slots (State : in out Match_State; RNG : in out Random.RNG_State) is
+   begin
+      for Slot in State.Active_Rules'Range loop
+         if State.Active_Rules (Slot) = Rule_None then
+            Install_Rule (State, Choose_Rule (State, RNG));
+         end if;
+      end loop;
+   end Fill_Rule_Slots;
 
    procedure Apply_Lineup_Rules (State : in out Match_State) is
       Slot : constant Tray_Slot := State.Tray_Count;
@@ -323,6 +380,7 @@ package body OpenReflux.Match is
    end Apply_Lineup_Rules;
 
    procedure Deal_Basic_Card (State : in out Match_State; RNG : in out Random.RNG_State);
+   procedure Randomize_Hand (State : in out Match_State; RNG : in out Random.RNG_State);
 
    procedure Begin_Match
      (State : out Match_State; Cfg : Match_Config; RNG : in out Random.RNG_State)
@@ -336,10 +394,14 @@ package body OpenReflux.Match is
       if Cfg.One_Drink_Buff then
          State.Player_Intox := 1;
          State.Femme_Intox := 1;
-         State.Rule_Gauge := 2;
+         State.Rule_Gauge := 1;
       end if;
       if Extended (State) then
          Random.Init_Card_Bag (RNG, State.Bag);
+      end if;
+      if Extended (State) and then Has_Relic (Cfg.Relics, Iron_Stomach) then
+         State.Player_Max := Max_Cap_Value'Min (Max_Cap_Value'Last, State.Player_Max + 6);
+         State.Iron_Stomach_Ready := True;
       end if;
       if Extended (State) and then Cfg.Story_Stage = 6 then
          State.Locked_Permanent_Rule := Round_Stage_Is_Compound_Boss (Cfg.Round_Index + 1, Cfg.Seals);
@@ -350,11 +412,28 @@ package body OpenReflux.Match is
             State.Active_Rules (1) := Choose_Rule (State, RNG);
          end if;
       end if;
+      if State.Active_Rules (1) = Rule_None
+        and then ((Cfg.Mutator_Mask and Mut_Sudden_Overkill) /= 0 or else Cfg.Ascension_Level >= 8)
+      then
+         State.Active_Rules (1) := Rule_Sudden_Death;
+      end if;
+      if Extended (State) and then Dual_Rules (Cfg) then
+         Fill_Rule_Slots (State, RNG);
+         if Cfg.Endless_Mode and then Cfg.Endless_Round mod 3 = 0 then
+            State.Locked_Permanent_Rule := True;
+         end if;
+      end if;
       Roll_Lineup (Cfg, State.Tray_Count, RNG, State.Bottle_Pity, State.Lineup_Drinks);
       Apply_Lineup_Rules (State);
       for I in 1 .. Cfg.Starting_Cards loop
          Deal_Basic_Card (State, RNG);
       end loop;
+      if Cfg.Next_Round_Blessed then
+         Deal_Basic_Card (State, RNG);
+      end if;
+      if (Cfg.Mutator_Mask and Mut_Chaos_Deck) /= 0 then
+         Randomize_Hand (State, RNG);
+      end if;
       Refresh_Warning (State);
    end Begin_Match;
 
@@ -562,6 +641,9 @@ package body OpenReflux.Match is
       end loop;
       Evaluate_Tray_Adjacency (State.Tray_Drinks, State.Tray_Base_ABVs,
                                State.Tray_Count, Extended (State), State.Chemistry);
+      if State.Tray_Count >= 3 and then (State.Config.Mutator_Mask and Mut_Volatile_Tray) /= 0 then
+         State.Chemistry.Volatile_Adjacent_Mask := 2#0011#;
+      end if;
       for Drink of State.Pending_Draws loop
          if Drink /= Drink_None then
             declare
@@ -598,7 +680,9 @@ package body OpenReflux.Match is
          end loop;
          State.Pukey_Kiss_Post_Checks := -1;
       end if;
-      if Has_Rule (State, Rule_Chaos_Trick) then Randomize_Hand (State, RNG); end if;
+      if Has_Rule (State, Rule_Chaos_Trick) or else (State.Config.Mutator_Mask and Mut_Chaos_Deck) /= 0 then
+         Randomize_Hand (State, RNG);
+      end if;
       if Has_Rule (State, Rule_Hangover) and then State.Hand_Count > 0 then
          declare
             I : constant Hand_Slot := Random.Next_Range (RNG, Random.Stream_Cards, 1, State.Hand_Count);
@@ -607,6 +691,11 @@ package body OpenReflux.Match is
          end;
       end if;
       Refresh_Limit_Allowed (State, RNG);
+      if Extended (State) and then Has_Relic (State.Config.Relics, Bartenders_Ear)
+        and then (State.Config.Mutator_Mask and Mut_No_Peeks) = 0
+      then
+         Peek_Another (State, RNG);
+      end if;
       State.Phase := Phase_Prep_Cards;
       State.Card_Played_This_Turn := False;
       State.Player_Picks_Remaining := 1;
@@ -643,6 +732,9 @@ package body OpenReflux.Match is
                  and then State.Hand (Slot).Card /= State.Limit_Allowed_Card)
       then return; end if;
       C := State.Hand (Slot).Card;
+      if C = Card_Check and then (State.Config.Mutator_Mask and Mut_No_Peeks) /= 0 then
+         return;
+      end if;
       T := State.Hand (Slot).Tier;
       declare
          Fog_Add : constant Integer := (if Has_Rule (State, Rule_Brain_Fog) then 20 else 0);
@@ -665,6 +757,9 @@ package body OpenReflux.Match is
                   then Effective_Danger_Offset (State.Config.Seals) else 5 - T) + Fog_Add;
             when others => null;
          end case;
+         if State.Config.Next_Round_Blessed then
+            Req := Integer'Max (0, Req - 3);
+         end if;
          if State.Player_Intox < Req then return; end if;
       end;
       if Has_Rule (State, Rule_Trick_Tax) then
@@ -743,6 +838,9 @@ package body OpenReflux.Match is
          when others => null;
       end case;
       State.Card_Played_This_Turn := True;
+      if State.Player_Card_Plays < Natural'Last then
+         State.Player_Card_Plays := State.Player_Card_Plays + 1;
+      end if;
       Played := True;
       State.Active_Clip_Id := Interfaces.Unsigned_32 (20 + Card_Id'Pos (C));
       Refresh_Warning (State);
@@ -752,6 +850,47 @@ package body OpenReflux.Match is
          Enter_Glass_Pick (State);
       end if;
    end Play_Card;
+
+   procedure Update_AI_Tell
+     (State : in out Match_State; RNG : in out Random.RNG_State)
+   is
+   begin
+      if State.Phase /= Phase_Glass_Pick or else State.Config.Ai_Personality = 0 then
+         State.AI_Tell_Emote := Bluff_None;
+         return;
+      end if;
+
+      declare
+         Value : constant Integer := State.Tray_Effective_ABVs (State.Hover_Slot);
+         Honest : constant Bluff_Emote :=
+           (if Value <= 1 then Bluff_Bored_Low_ABV
+            elsif Value >= 5 then Bluff_Excited_High_ABV
+            else Bluff_Smirk);
+         Roll : constant Natural := Random.Next_Percent (RNG, Random.Stream_Femme_AI);
+      begin
+         State.AI_Tell_Emote := Honest;
+         case State.Config.Ai_Personality is
+            when 0 => null;
+            when 1 =>
+               if Roll >= 80 then
+                  State.AI_Tell_Emote := Bluff_Smirk;
+               end if;
+            when 2 =>
+               if Roll >= 60 then
+                  State.AI_Tell_Emote := Bluff_Emote'Val
+                    (Random.Next_Range (RNG, Random.Stream_Femme_AI, 1, 4));
+               end if;
+            when 3 =>
+               if Roll >= 65 then
+                  State.AI_Tell_Emote :=
+                    (case Honest is
+                        when Bluff_Bored_Low_ABV => Bluff_Excited_High_ABV,
+                        when Bluff_Excited_High_ABV => Bluff_Bored_Low_ABV,
+                        when others => Honest);
+               end if;
+         end case;
+      end;
+   end Update_AI_Tell;
 
    procedure Refresh_Remaining_Effective_ABVs
      (Effective_ABVs : in out Tray_ABV_Array; Base_ABVs : Tray_ABV_Array;
@@ -785,6 +924,53 @@ package body OpenReflux.Match is
       end loop;
       return Slot;
    end Greedy_Femme_Slot;
+
+   function Choose_Femme_Slot (State : Match_State) return Natural is
+      Slot : Natural := 0;
+      Best_Priority : Natural := 0;
+      Best_Score : Integer := Integer'First;
+      Player_Used_Info : constant Boolean :=
+        State.Player_Card_Plays > 0 or else State.Tray_Peeked_Mask /= 0;
+      Decree : constant Boolean := Has_Rule (State, Rule_Demons_Decree);
+   begin
+      if State.Config.Ai_Personality = 0 then
+         return Greedy_Femme_Slot (State, State.Tray_Consumed_Mask, State.Tray_Effective_ABVs);
+      end if;
+
+      for I in 1 .. State.Tray_Count loop
+         if Available (State, I) then
+            declare
+               Value : constant Integer := State.Tray_Effective_ABVs (I);
+               Priority : Natural;
+               Score : Integer;
+            begin
+               case State.Config.Ai_Personality is
+                  when 1 =>
+                     Priority := Boolean'Pos
+                       (State.Femme_Intox + (if Decree and then Value > 0 then -Value else Value)
+                        < State.Femme_Max);
+                     Score := (if Priority = 1 then Value else -Value);
+                  when 2 =>
+                     Priority := Boolean'Pos
+                       (State.Tray_Drinks (I) in Drink_Lucifabsinthe .. Drink_Astaquila);
+                     Score := abs Value;
+                  when 3 =>
+                     Priority := Boolean'Pos ((State.Tray_Peeked_Mask and Bit (I)) = 0);
+                     Score := (if Player_Used_Info then -Value else Value);
+                  when 0 =>
+                     Priority := 0;
+                     Score := Value;
+               end case;
+               if Priority > Best_Priority or else (Priority = Best_Priority and then Score > Best_Score) then
+                  Slot := I;
+                  Best_Priority := Priority;
+                  Best_Score := Score;
+               end if;
+            end;
+         end if;
+      end loop;
+      return Slot;
+   end Choose_Femme_Slot;
 
    function Predict_Femme_Defeat_Sealed (State : Match_State) return Boolean is
       Sim_Mask : U8 := State.Tray_Consumed_Mask;
@@ -852,6 +1038,9 @@ package body OpenReflux.Match is
         or else State.Player_Picks_Remaining = 0 then return; end if;
       Drink := State.Tray_Drinks (Slot);
       Value := State.Tray_Effective_ABVs (Slot);
+      if State.Tray_Base_ABVs (Slot) >= 5 and then State.Player_Strong_Picks < Natural'Last then
+         State.Player_Strong_Picks := State.Player_Strong_Picks + 1;
+      end if;
       for Entry_Item of State.Hand loop
          if Entry_Item.Active then
             if Entry_Item.Card = Card_Demons_Liver then
@@ -902,6 +1091,72 @@ package body OpenReflux.Match is
       end if;
    end Pick_Player_Glass;
 
+   procedure Step_Challenger_AI
+     (State : in out Match_State; RNG : in out Random.RNG_State;
+      Femme_Bluff : Bluff_Emote)
+   is
+      Acted : Boolean;
+   begin
+      if State.Rule_Draft_Pending then
+         return;
+      end if;
+
+      case State.Phase is
+         when Phase_Lineup_And_Change =>
+            if State.Free_Changes_Left > 0
+              and then (for all I in 1 .. State.Tray_Count =>
+                          ABV (State.Lineup_Drinks (I), State.Femme_Intox) >= 5)
+            then
+               Change_Lineup (State, RNG, Acted);
+               if Acted then return; end if;
+            end if;
+            Confirm_Shuffle (State, RNG);
+         when Phase_Prep_Cards =>
+            if (State.Config.Mutator_Mask and Mut_No_Peeks) = 0 then
+               for I in 1 .. State.Tray_Count loop
+                  if Available (State, I) and then (State.Tray_Peeked_Mask and Bit (I)) = 0 then
+                     for H in 1 .. State.Hand_Count loop
+                        if State.Hand (H).Card = Card_Check then
+                           Play_Card (State, RNG, H, I, Acted);
+                           if Acted then return; end if;
+                        end if;
+                     end loop;
+                     exit;
+                  end if;
+               end loop;
+            end if;
+            Enter_Glass_Pick (State);
+         when Phase_Glass_Pick =>
+            declare
+               Slot : Natural := 0;
+               Best : Integer := Integer'First;
+            begin
+               for I in 1 .. State.Tray_Count loop
+                  if Available (State, I) then
+                     declare
+                        Known_High : constant Boolean := (State.Tray_Peeked_Mask and Bit (I)) /= 0
+                          and then State.Tray_Effective_ABVs (I) >= 5;
+                        Score : constant Integer := (if Known_High then -2 else 0)
+                          + (if I /= State.Hover_Slot then 0
+                             elsif Femme_Bluff = Bluff_Excited_High_Abv then -1
+                             elsif Femme_Bluff = Bluff_Bored_Low_Abv then 1
+                             else 0);
+                     begin
+                        if Score > Best then
+                           Best := Score;
+                           Slot := I;
+                        end if;
+                     end;
+                  end if;
+               end loop;
+               if Slot /= 0 then
+                  Pick_Player_Glass (State, RNG, Slot);
+               end if;
+            end;
+         when others => null;
+      end case;
+   end Step_Challenger_AI;
+
    procedure Install_Rule (State : in out Match_State; Rule : Rule_Id) is
    begin
       if Rule = Rule_None then return; end if;
@@ -949,7 +1204,7 @@ package body OpenReflux.Match is
          elsif State.Config.PvP_Femme_Controlled then
             return;
          else
-            Slot := Greedy_Femme_Slot (State, State.Tray_Consumed_Mask, State.Tray_Effective_ABVs);
+            Slot := Choose_Femme_Slot (State);
          end if;
          State.Pending_Femme_Slot := 0;
          Value := State.Tray_Effective_ABVs (Slot);
@@ -1013,6 +1268,13 @@ package body OpenReflux.Match is
                State.Active_Clip_Id := 9;
                State.Rule_Draft_Pending := True;
             end if;
+         elsif Dual_Rules (State.Config) then
+            if not State.Locked_Permanent_Rule then
+               State.Active_Rules (1) := Rule_None;
+            end if;
+            State.Active_Rules (2) := Rule_None;
+            Fill_Rule_Slots (State, RNG);
+            State.Active_Clip_Id := 9;
          else
             declare
                type Rule_Pair is record

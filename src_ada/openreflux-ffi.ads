@@ -6,11 +6,17 @@ package OpenReflux.FFI is
    use Interfaces;
    subtype Size_T is Interfaces.C.size_t;
    subtype C_Float is Interfaces.C.C_float;
+   type U8_Array_2 is array (0 .. 1) of Unsigned_8 with Convention => C;
+   type U8_Array_3 is array (0 .. 2) of Unsigned_8 with Convention => C;
    type U8_Array_5 is array (0 .. 4) of Unsigned_8 with Convention => C;
    type I16_Array_5 is array (0 .. 4) of Integer_16 with Convention => C;
+   type U8_Array_8 is array (0 .. 7) of Unsigned_8 with Convention => C;
+   type U16_Array_8 is array (0 .. 7) of Unsigned_16 with Convention => C;
    type U8_Array_10 is array (0 .. 9) of Unsigned_8 with Convention => C;
    type U8_Array_12 is array (0 .. 11) of Unsigned_8 with Convention => C;
+   type U8_Array_32 is array (0 .. 31) of Unsigned_8 with Convention => C;
    type Char_Array_8 is array (0 .. 7) of Interfaces.C.char with Convention => C;
+   type Char_Array_12 is array (0 .. 11) of Interfaces.C.char with Convention => C;
    type Float_Array_3 is array (0 .. 2) of C_Float with Convention => C;
 
    type Mmap_View is record
@@ -94,7 +100,7 @@ package OpenReflux.FFI is
    type Host_Settings is record
       Master_Volume, Bgm_Volume, Sfx_Volume, Voice_Volume : Unsigned_8;
       Fullscreen, Bloom_Enabled, Rumble_Enabled, Show_Fps : Unsigned_8;
-      Language_Index, Pad0, Pad1, Pad2 : Unsigned_8;
+      Language_Index, Visual_Shader_Mode, Pad1, Pad2 : Unsigned_8;
    end record with Convention => C;
 
    type Ending_Scene_State is record
@@ -127,12 +133,44 @@ package OpenReflux.FFI is
       Acquisition, Sound_Events, Rank, Key : Unsigned_8;
    end record with Convention => C;
 
+   type Bar_Soul_UI is record
+      Active_Kind, Soul_Id, Stat_Spot_Mask, Focused_Extra_Spot : Unsigned_8;
+      Stat_Soul_Id, Buff_Soul_Id, Cursed_Soul_Tier, Next_Round_Buff_Mask : Unsigned_8;
+      Active_Price : Unsigned_16;
+      Search_Remaining, Search_Capacity, Virtue_Max_Bonus, Cursed_Max_Bonus, Pad0, Pad1 : Unsigned_8;
+   end record with Convention => C, Size => 16 * System.Storage_Unit;
+
+   type V2_State is record
+      Run_Kind, Ascension_Level, Ascension_Unlocked, AI_Personality, AI_Tell_Emote, Speed_Clock_Sec : Unsigned_8;
+      Turn_Clock_MS, Mutator_Mask : Unsigned_16;
+      Active_Rule2_Id, Visual_Shader_Mode, Unlocked_Shader_Mask, Puzzle_Index : Unsigned_8;
+      Puzzle_Total, Puzzle_Status, Puzzle_Hint_Open, Reverse_Boss_Active : Unsigned_8;
+      Pad_A : U8_Array_2;
+      Puzzle_Solved_Mask : Unsigned_32;
+      Pass_Play_Turn, Crowd_Vote_Active : Unsigned_8;
+      Crowd_Vote_Counts, Shop_Relics, Shop_Prices, Equipped_Relics : U8_Array_3;
+      Restroom_Pitstop_Open, Run_Grade : Unsigned_8;
+      Run_Score, Endless_Best_Round : Unsigned_16;
+      Daily_Ymd : Unsigned_32;
+      Daily_Best_Score, Trophies_Mask : Unsigned_16;
+      Receipt_Code : Char_Array_12;
+      Hof_Scores : U16_Array_8;
+      Hof_Meta, Hof_Rounds : U8_Array_8;
+      Pad : U8_Array_32;
+   end record with Convention => C, Size => 128 * System.Storage_Unit;
+
    function Mount_Search_Reference (View_Ptr : System.Address) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_mount_search_reference";
    function Import_Search_Reference (View_Ptr : System.Address) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_import_search_reference";
    function Query_Search_Offer (Offer_Ptr : System.Address) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_query_search_offer";
+   function Query_Bar_Soul (Out_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_query_bar_soul";
+   function Query_V2 (Out_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_query_v2";
+   function V2_Action (Cmd, Arg0, Arg1 : Unsigned_8; Arg2 : Unsigned_32) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_v2_action";
 
    function Init (Arena : System.Address; Arena_Bytes : Size_T;
                   Ruleset_Mode : Unsigned_8; Seed : Unsigned_64;

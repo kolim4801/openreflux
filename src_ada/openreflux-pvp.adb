@@ -106,6 +106,19 @@ package body OpenReflux.PvP is
    function Get_Seat_Token (State : PvP_State; Seat : Seat_Id_Type) return Unsigned_32 is
      (Compute_Expected_Token (State.PIN, Seat, State.Salt));
 
+   function Majority_Vote (State : PvP_State) return Natural is
+      Winner : Natural := 0;
+      Highest : Unsigned_8 := 0;
+   begin
+      for I in State.Crowd_Votes'Range loop
+         if State.Crowd_Votes (I) > Highest then
+            Highest := State.Crowd_Votes (I);
+            Winner := I;
+         end if;
+      end loop;
+      return Winner;
+   end Majority_Vote;
+
    procedure Start_Party_Match
      (State : out PvP_State; Match : out OpenReflux.Match.Match_State;
       Config : OpenReflux.Match.Match_Config; RNG : in out OpenReflux.RNG.RNG_State;
@@ -133,10 +146,17 @@ package body OpenReflux.PvP is
          State.Bluff_Tokens := 1;
          State.Active_Bluff_Emote := Bluff_None;
          State.Clock_Active := False;
+         State.Crowd_Votes := [others => 0];
+         State.Crowd_Voted_Mask := 0;
+         State.Crowd_Vote_Active := Match.Rule_Draft_Pending;
          if State.Mode = Party_Roulette then
             State.Current_Seat := Seat_Id_Type
               ((Match.Turn_Number - 1) mod Natural (State.Party_Count) + 1);
          end if;
+      elsif State.Crowd_Vote_Active and then not Match.Rule_Draft_Pending then
+         State.Crowd_Votes := [others => 0];
+         State.Crowd_Voted_Mask := 0;
+         State.Crowd_Vote_Active := False;
       end if;
    end Sync_Turn;
 
@@ -175,6 +195,22 @@ package body OpenReflux.PvP is
             if State.Connected_Mask = 0 then
                State.Active_Bluff_Emote := Bluff_None;
             end if;
+            Accepted := True;
+         end if;
+         return;
+      elsif Cmd.Msg_Type = 6 then
+         if Match.Rule_Draft_Pending and then
+           (State.Connected_Mask and Mask) /= 0 and then
+           Cmd.Session_Token = Get_Seat_Token (State, Seat_Id) and then
+           Cmd.Arg_Primary in 1 .. 3 and then
+           (State.Crowd_Voted_Mask and Mask) = 0
+         then
+            if State.Crowd_Votes (Natural (Cmd.Arg_Primary)) < Unsigned_8'Last then
+               State.Crowd_Votes (Natural (Cmd.Arg_Primary)) :=
+                 State.Crowd_Votes (Natural (Cmd.Arg_Primary)) + 1;
+            end if;
+            State.Crowd_Voted_Mask := State.Crowd_Voted_Mask or Mask;
+            State.Crowd_Vote_Active := True;
             Accepted := True;
          end if;
          return;
@@ -230,6 +266,7 @@ package body OpenReflux.PvP is
       Active : Boolean;
       OK : Boolean;
       Controlled : Boolean;
+      Vote : Natural;
    begin
       Sync_Turn (PvP, Match);
       Active := Match.Rule_Draft_Pending or else
@@ -255,10 +292,15 @@ package body OpenReflux.PvP is
           (Unsigned_8 (1), Natural (PvP.Current_Seat - 1))) = 0
       then
          if Match.Rule_Draft_Pending then
+            Vote := Majority_Vote (PvP);
+            if Vote = 0 then Vote := 1; end if;
             Controlled := Match.Config.PvP_Femme_Controlled;
             Match.Config.PvP_Femme_Controlled := True;
-            OpenReflux.Match.Apply_PvP_Rule_Choice (Match, 1, OK);
+            OpenReflux.Match.Apply_PvP_Rule_Choice (Match, Vote, OK);
             Match.Config.PvP_Femme_Controlled := Controlled;
+            PvP.Crowd_Votes := [others => 0];
+            PvP.Crowd_Voted_Mask := 0;
+            PvP.Crowd_Vote_Active := False;
          else
             Controlled := Match.Config.PvP_Femme_Controlled;
             Match.Config.PvP_Femme_Controlled := False;
@@ -464,7 +506,12 @@ package body OpenReflux.PvP is
          end loop;
          Write_Str (Num_Buffer (First .. 10));
       end;
-      Write_Str ("}");
+      Write_Str (", ""crowd_votes"":[");
+      for I in State.Crowd_Votes'Range loop
+         if I > 1 then Write_Str (","); end if;
+         Write_Int (Integer (State.Crowd_Votes (I)));
+      end loop;
+      Write_Str ("]}");
       if Good then Out_Len := Pos; Status_OK := True; end if;
    end Build_PvP_JSON;
 end OpenReflux.PvP;

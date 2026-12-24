@@ -50,11 +50,11 @@ package OpenReflux.Seals is
 
    type Relic_Id is (Relic_None, Alchemists_Coaster, Stygian_Ice_Pick,
                      Broken_Hourglass, Gilded_Measure, Echoing_Chalice,
-                     Ember_Stopper);
+                     Ember_Stopper, Iron_Stomach, Bartenders_Ear);
    for Relic_Id use (Relic_None => 0, Alchemists_Coaster => 1,
                      Stygian_Ice_Pick => 2, Broken_Hourglass => 3,
                      Gilded_Measure => 4, Echoing_Chalice => 5,
-                     Ember_Stopper => 6);
+                     Ember_Stopper => 6, Iron_Stomach => 7, Bartenders_Ear => 8);
    type Held_Relics is array (1 .. 3) of Relic_Id;
    type Relic_State is record
       Held : Held_Relics := [others => Relic_None];

@@ -100,6 +100,15 @@ package body OpenReflux.Save is
    procedure Encode_Save (Save : in out Save_State; Blob : out Save_Blob) is
       Flags : Unsigned_64 := Bit (Save.Strong_1_5x_Unlocked) * 2;
       Version : Unsigned_8 := Search_Reference.Save_Version (Save.Active.Stored_Search);
+      Has_V5 : constant Boolean :=
+        Save.Next_Round_Soul_Flags /= 0 or else Save.Stat_Soul_Offer_Id /= 0 or else
+        Save.Buff_Soul_Offer_Id /= 0 or else Save.Cursed_Offer_Claimed /= 0 or else
+        Save.Virtue_Earned_Mask /= 0 or else Save.Search_Used_And_Cap /= 0 or else Save.Shop_Seed_Offset /= 0 or else
+        Save.Puzzle_Solved_Mask /= 0 or else Save.Ascension_Unlocked /= 0 or else Save.Active_Ascension /= 0 or else
+        Save.Ai_Personality /= 0 or else Save.Visual_Shader_Mode /= 0 or else
+        Save.Mutator_Mask /= 0 or else Save.Speed_Clock_Sec /= 0 or else Save.Endless_Best_Round /= 0 or else
+        Save.Daily_Last_Ymd /= 0 or else Save.Daily_Best_Score /= 0 or else Save.Trophies_Mask /= 0 or else
+        (for some Entry_Data of Save.Hall_Of_Fame => Entry_Data.Score /= 0);
    begin
       Blob := [others => 0]; Save.Monotonic_Generation := Save.Monotonic_Generation + 1;
       if Save.Mode = Reflux_Extended then Flags := Flags or 1; end if;
@@ -111,6 +120,7 @@ package body OpenReflux.Save is
          Version := Unsigned_8'Max (Version, Search_Reference.Save_Version (Snapshot.Stored_Search));
       end loop;
       if Save.Lust_Tip then Version := 4; end if;
+      if Has_V5 then Version := 5; end if;
       Put (Blob, 4, 2, Unsigned_64 (Version));
       Put (Blob, Lust_Tip_Offset, 1, Bit (Save.Lust_Tip));
       Put (Blob, 6, 2, Flags);
@@ -128,6 +138,37 @@ package body OpenReflux.Save is
          Blob (16#68# + Card_Id'Pos (Card)) := Unsigned_8 (Save.Trick_Ranks (Card));
          Blob (Soul_Trick_Offset + Card_Id'Pos (Card) - 1) := Unsigned_8 (Save.Soul_Trick_Ranks (Card));
       end loop;
+      if Has_V5 then
+         Blob (16#2D#) := Save.Next_Round_Soul_Flags;
+         Blob (16#2E#) := Save.Stat_Soul_Offer_Id;
+         Blob (16#2F#) := Save.Buff_Soul_Offer_Id;
+         Blob (16#30#) := Save.Cursed_Offer_Claimed;
+         Blob (16#31#) := Save.Virtue_Earned_Mask;
+         Blob (16#32#) := Save.Search_Used_And_Cap;
+         Blob (16#33#) := Save.Shop_Seed_Offset;
+         Put (Blob, 16#75#, 4, Unsigned_64 (Save.Puzzle_Solved_Mask));
+         Blob (16#79#) := Save.Ascension_Unlocked;
+         Blob (16#7A#) := Save.Active_Ascension;
+         Blob (16#7B#) := Save.Ai_Personality;
+         Blob (16#7C#) := Save.Visual_Shader_Mode;
+         Put (Blob, 16#7D#, 2, Unsigned_64 (Save.Mutator_Mask));
+         Blob (16#7F#) := Save.Speed_Clock_Sec;
+         Put (Blob, 16#80#, 2, Unsigned_64 (Save.Endless_Best_Round));
+         Put (Blob, 16#82#, 4, Unsigned_64 (Save.Daily_Last_Ymd));
+         Put (Blob, 16#86#, 2, Unsigned_64 (Save.Daily_Best_Score));
+         for I in Save.Hall_Of_Fame'Range loop
+            declare
+               P : constant Natural := 16#88# + 6 * I;
+               Entry_Data : Hof_Entry renames Save.Hall_Of_Fame (I);
+            begin
+               Put (Blob, P, 2, Unsigned_64 (Entry_Data.Score));
+               Blob (P + 2) := Entry_Data.Meta;
+               Blob (P + 3) := Entry_Data.Rounds;
+               Put (Blob, P + 4, 2, Unsigned_64 (Entry_Data.Ymd_Compact));
+            end;
+         end loop;
+         Put (Blob, 16#B8#, 2, Unsigned_64 (Save.Trophies_Mask));
+      end if;
       Put_Core (Blob, 16#C0#, Save.Active);
       for I in Save.Label'Range loop Blob (16#1C0# + I) := Save.Label (I); end loop;
       for I in Snapshot_Slot_Index loop Put_Core (Blob, 16#200# + I * 256, Save.Snapshots (I)); end loop;
@@ -140,10 +181,10 @@ package body OpenReflux.Save is
       Version : constant Unsigned_64 := Get (Blob, 4, 2);
    begin
       OK := False;
-      if Get (Blob, 0, 4) /= 16#5846524F# or else Version not in 1 .. 4 or else
+      if Get (Blob, 0, 4) /= 16#5846524F# or else Version not in 1 .. 5 or else
         Get (Blob, 12, 4) /= Unsigned_64 (Pak.CRC32C (Blob (16#10#)'Address, 2544)) or else
         Blob (16#44#) not in 1 .. 20 or else Blob (16#45#) > 3 or else Get (Blob, 16#46#, 2) > 999 or else
-        Blob (Lust_Tip_Offset) > (if Version = 4 then 1 else 0) or else
+        Blob (Lust_Tip_Offset) > (if Version >= 4 then 1 else 0) or else
         Blob (16#5A#) > 1 or else Blob (16#5B#) > 7 or else Blob (16#5C#) > 1 or else Blob (16#5D#) > 1 or else
         Blob (16#5E#) > 3 or else Blob (16#5F#) > 3 or else Blob (16#60#) > 7 then return; end if;
       if (Flags and 1) /= 0 then T.Mode := Reflux_Extended; end if;
@@ -170,6 +211,44 @@ package body OpenReflux.Save is
             T.Soul_Trick_Ranks (Card) := Card_Tier (Upgrade);
          end;
       end loop;
+      if Version = 5 then
+         T.Next_Round_Soul_Flags := Blob (16#2D#);
+         T.Stat_Soul_Offer_Id := Blob (16#2E#);
+         T.Buff_Soul_Offer_Id := Blob (16#2F#);
+         T.Cursed_Offer_Claimed := Blob (16#30#);
+         T.Virtue_Earned_Mask := Blob (16#31#);
+         T.Search_Used_And_Cap := Blob (16#32#);
+         T.Shop_Seed_Offset := Blob (16#33#);
+         T.Puzzle_Solved_Mask := Unsigned_32 (Get (Blob, 16#75#, 4));
+         T.Ascension_Unlocked := Blob (16#79#);
+         T.Active_Ascension := Blob (16#7A#);
+         T.Ai_Personality := Blob (16#7B#);
+         T.Visual_Shader_Mode := Blob (16#7C#);
+         T.Mutator_Mask := Unsigned_16 (Get (Blob, 16#7D#, 2));
+         T.Speed_Clock_Sec := Blob (16#7F#);
+         if T.Ascension_Unlocked > 10 or else T.Active_Ascension > 10 or else
+           T.Ai_Personality > 3 or else T.Visual_Shader_Mode > 4 or else
+           T.Stat_Soul_Offer_Id > 10 or else T.Buff_Soul_Offer_Id > 4 or else
+           T.Cursed_Offer_Claimed > 1 or else T.Speed_Clock_Sec > 30
+         then
+            return;
+         end if;
+         T.Endless_Best_Round := Unsigned_16 (Get (Blob, 16#80#, 2));
+         T.Daily_Last_Ymd := Unsigned_32 (Get (Blob, 16#82#, 4));
+         T.Daily_Best_Score := Unsigned_16 (Get (Blob, 16#86#, 2));
+         for I in T.Hall_Of_Fame'Range loop
+            declare
+               P : constant Natural := 16#88# + 6 * I;
+            begin
+               T.Hall_Of_Fame (I) :=
+                 (Score => Unsigned_16 (Get (Blob, P, 2)),
+                  Meta => Blob (P + 2),
+                  Rounds => Blob (P + 3),
+                  Ymd_Compact => Unsigned_16 (Get (Blob, P + 4, 2)));
+            end;
+         end loop;
+         T.Trophies_Mask := Unsigned_16 (Get (Blob, 16#B8#, 2));
+      end if;
       Get_Core (Blob, 16#C0#, T.Active, Valid);
       if not Valid or else Version < Unsigned_64 (Search_Reference.Save_Version (T.Active.Stored_Search)) then
          return;

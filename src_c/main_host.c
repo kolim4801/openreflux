@@ -362,6 +362,7 @@ static char *trim_setting(char *s)
 static bool load_settings(const char *path, const char *legacy, enum rfx_render_resolution *resolution,
                           rfx_host_settings_t *hs)
 {
+    hs->visual_shader_mode = 0;
     if (!path[0]) return false;
 #if defined(_WIN32)
     wchar_t wpath[PATH_MAX];
@@ -403,6 +404,10 @@ static bool load_settings(const char *path, const char *legacy, enum rfx_render_
         char *end;
         unsigned long n = strtoul(value, &end, 10);
         if (*end) continue;
+        if (!strcmp(key, "shader_mode")) {
+            hs->visual_shader_mode = (uint8_t)(n > 4 ? 4 : n);
+            continue;
+        }
         for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
             if (strcmp(key, fields[i].key)) continue;
             if (n <= fields[i].max) *fields[i].field = (uint8_t)n;
@@ -467,11 +472,11 @@ static bool store_settings(const char *path, enum rfx_render_resolution resoluti
     char bytes[512];
     int n = snprintf(bytes, sizeof bytes,
         "resolution=%u\nmaster_volume=%u\nbgm_volume=%u\nsfx_volume=%u\nvoice_volume=%u\n"
-        "fullscreen=%u\nbloom=%u\nrumble=%u\nshow_fps=%u\nlanguage=%u\n",
+        "fullscreen=%u\nbloom=%u\nrumble=%u\nshow_fps=%u\nlanguage=%u\nshader_mode=%u\n",
         (unsigned)resolution, (unsigned)hs->master_volume, (unsigned)hs->bgm_volume,
         (unsigned)hs->sfx_volume, (unsigned)hs->voice_volume, (unsigned)hs->fullscreen,
         (unsigned)hs->bloom_enabled, (unsigned)hs->rumble_enabled, (unsigned)hs->show_fps,
-        (unsigned)hs->language_index);
+        (unsigned)hs->language_index, (unsigned)(hs->visual_shader_mode > 4 ? 4 : hs->visual_shader_mode));
     if (n < 0 || (size_t)n >= sizeof bytes) return false;
     uint8_t existing[sizeof bytes];
     size_t size;
@@ -663,6 +668,13 @@ int main(int argc, char **argv)
     }
     if (openreflux_ada_set_render_resolution(resolution) != RFX_OK ||
         openreflux_ada_set_host_settings(&host_settings) != RFX_OK) goto done;
+    time_t now = time(NULL);
+    struct tm *tm_now = localtime(&now);
+    if (tm_now) {
+        uint32_t ymd = (uint32_t)(tm_now->tm_year + 1900) * 10000U +
+            (uint32_t)(tm_now->tm_mon + 1) * 100U + (uint32_t)tm_now->tm_mday;
+        (void)openreflux_ada_v2_action(RFX_V2_SET_DATE, 0, 0, ymd);
+    }
     if (save_path && !soak && !save_writer_start(save_path)) {
         fprintf(stderr, "Cannot start save writer\n"); goto done;
     }
@@ -744,6 +756,7 @@ int main(int argc, char **argv)
         rfx_render_state_t state = {0}, prev_state = {0};
         bool have_prev_state = false; rfx_hud_state_t hud = {0};
         rfx_game_menu_state_t menu = {0}; rfx_search_offer_ui_t offer = {0};
+        rfx_bar_soul_ui_t bar_soul = {0}; rfx_v2_state_t v2_state = {0};
         uint8_t player_hand = 0; bool have_sim = false;
         uint32_t pending_buttons = 0;
         float pending_yaw = 0.0f, pending_pitch = 0.0f;
@@ -851,6 +864,14 @@ int main(int argc, char **argv)
                 if (accum_sim) sim_accum = fmax(0.0, sim_accum - 1.0 / 60.0);
                 input.buttons_pressed = pending_buttons;
                 pending_buttons = 0;
+                if (v2_state.run_kind == 1 && menu.menu_page == RFX_MENU_CLOSED &&
+                    state.scene_mode == RFX_SCENE_TABLETOP) {
+                    if (input.buttons_pressed & RFX_BTN_VIEW_HAND)
+                        (void)openreflux_ada_v2_action(RFX_V2_RESET_PUZZLE, 0, 0, 0);
+                    if (input.buttons_pressed & RFX_BTN_ODDS_HUD)
+                        (void)openreflux_ada_v2_action(RFX_V2_TOGGLE_HINT, 0, 0, 0);
+                    input.buttons_pressed &= ~(RFX_BTN_VIEW_HAND | RFX_BTN_ODDS_HUD);
+                }
                 input.look_yaw_delta = pending_yaw;
                 input.look_pitch_delta = pending_pitch;
                 pending_yaw = pending_pitch = 0.0f;
@@ -868,7 +889,7 @@ int main(int argc, char **argv)
                 if (hud.ui_flags & RFX_UI_QUIT_REQUESTED) { quit_sim = true; break; }
                 rfx_host_settings_t cur_hs = {0};
                 if (openreflux_ada_query_host_settings(&cur_hs) != RFX_OK) { failed = true; break; }
-                if (menu.render_resolution != resolution || memcmp(&cur_hs, &host_settings, 9) != 0) {
+                if (menu.render_resolution != resolution || memcmp(&cur_hs, &host_settings, 10) != 0) {
                     resolution = menu.render_resolution;
                     rfx_audio_set_volumes(audio, cur_hs.master_volume, cur_hs.bgm_volume,
                                           cur_hs.sfx_volume, cur_hs.voice_volume);
@@ -884,7 +905,9 @@ int main(int argc, char **argv)
                 }
                 if (soak && !soak_cue((unsigned)count, &state.active_video)) { failed = true; break; }
     
-                if (openreflux_ada_query_search_offer(&offer) != RFX_OK) { failed = true; break; }
+                if (openreflux_ada_query_search_offer(&offer) != RFX_OK ||
+                    openreflux_ada_query_bar_soul(&bar_soul) != RFX_OK ||
+                    openreflux_ada_query_v2(&v2_state) != RFX_OK) { failed = true; break; }
                 if (save_path && have_snapshots) {
                     uint32_t cur_rev;
                     if (openreflux_ada_save_revision(&cur_rev) != RFX_OK) { failed = true; break; }
@@ -977,6 +1000,8 @@ int main(int argc, char **argv)
             last_render_tick = render_tick;
             uint8_t subtitle = rfx_audio_reaction_active(audio, hud.reaction_voice_id);
             rfx_render_set_search_offer(renderer, offer);
+            rfx_render_set_bar_soul(renderer, bar_soul);
+            rfx_render_set_v2(renderer, v2_state);
             if (ran_sim_tick && offer.sound_events) rfx_audio_soul_events(audio, offer.sound_events);
             rfx_ending_scene_t ending = {0};
             (void)openreflux_ada_query_ending_scene(&ending);

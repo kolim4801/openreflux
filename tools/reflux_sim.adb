@@ -34,7 +34,8 @@ procedure Reflux_Sim is
       One_Drink_Buff => False, Fragment_Seen => False,
       Sin_Unlocked_Mask => 127, Sin_V_Boost_Mask => 0, Soul_Trick_Ranks => [others => 0],
       Intolerant_Soul => False, Max_Hand_Size => 10, Starting_Cards => 0, Seals => 0,
-      Relics => (others => <>), Party_Count => 1, PvP_Femme_Controlled => False);
+      Relics => (others => <>), Party_Count => 1, PvP_Femme_Controlled => False,
+      others => <>);
    OK : Boolean;
    Card : Card_Id;
    Bag : R.Card_Bag_State;

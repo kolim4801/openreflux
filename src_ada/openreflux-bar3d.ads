@@ -10,7 +10,8 @@ package OpenReflux.Bar3D is
                     Zone_Barflies, Zone_Restroom_Door, Zone_Room_Door,
                     Zone_Restroom_Mirror, Zone_Restroom_Triptych2,
                     Zone_Crimson_Stairs, Zone_Bar_Return,
-                    Zone_Room_Triptych1, Zone_Room_Bed_Exit, Zone_Bunny);
+                    Zone_Room_Triptych1, Zone_Room_Bed_Exit, Zone_Bunny,
+                    Zone_Stat_Soul, Zone_Buff_Soul, Zone_Relic_Shop);
 
    subtype Painting_Number is Positive range 1 .. 3;
    subtype Soul_Index is Natural range 0 .. 53;
@@ -35,6 +36,9 @@ package OpenReflux.Bar3D is
       Pandoras_Box_Triggered : Boolean := False;
       Lussuria_Triggered : Boolean := False;
       Triggered_Ending : Natural range 0 .. 11 := 0;
+      Stat_Soul_Available : Boolean := False;
+      Buff_Soul_Available : Boolean := False;
+      Relic_Shop_Available : Boolean := False;
    end record;
 
    type Obstacle is record
@@ -61,6 +65,7 @@ package OpenReflux.Bar3D is
    end record;
 
    procedure Init (State : out Bar3D_State);
+   function Cursed_Max_Bonus (Count : Natural) return Natural with Global => null;
    -- Movement follows camera yaw. DT is in seconds.
    procedure Step_Movement (State : in out Bar3D_State;
                             Move_X, Move_Y, Look_Yaw, Look_Pitch : Float; DT : Float;
