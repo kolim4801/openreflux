@@ -1,7 +1,7 @@
 #version 300 es
 precision highp float;
 
-#ifdef RFX_FREE_MOBILE_BAR
+#if defined(RFX_FREE_MOBILE_BAR) || defined(RFX_VERTEX_ROOM_FOG)
 uniform bool u_has_room_fog;
 uniform vec3 u_room_fog_color;
 in float v_mobile_fog_transmittance;
@@ -9,6 +9,9 @@ float room_transmittance(vec3 point) { return v_mobile_fog_transmittance; }
 vec3 room_atmosphere(vec3 base, vec3 point) {
     return mix(u_room_fog_color, base, v_mobile_fog_transmittance);
 }
+#elif defined(RFX_RESTROOM_ONLY)
+const bool u_has_room_fog = false;
+vec3 room_atmosphere(vec3 base, vec3 point) { return base; }
 #else
 #include "room_fog.glsl"
 #endif
@@ -27,6 +30,34 @@ const bool u_has_restroom_tex = false;
 const bool u_use_prologue_spot = false;
 const int u_duel_spot_count = 0;
 const float u_duel_fg_z = -1000.0;
+#elif defined(RFX_FREE_BAR_LIT)
+const bool u_mobile_layout = false;
+const bool u_bar_lighting = true;
+const bool u_hide_entry_overlap = false;
+const int u_entry_detail = 0;
+const int u_bar_look = 1;
+const int u_shaft_part = 0;
+const bool u_is_prop = true;
+const int u_room_id = 0;
+const bool u_has_restroom_tex = false;
+const bool u_use_prologue_spot = false;
+const int u_duel_spot_count = 0;
+const float u_duel_fg_z = -1000.0;
+#elif defined(RFX_RESTROOM_ONLY)
+const bool u_mobile_layout = false;
+const bool u_bar_lighting = false;
+const bool u_hide_entry_overlap = false;
+const int u_entry_detail = 0;
+const int u_bar_look = 0;
+const int u_shaft_part = 0;
+const int u_room_id = 1;
+const bool u_use_prologue_spot = false;
+const int u_duel_spot_count = 0;
+const float u_duel_fg_z = -1000.0;
+uniform bool u_is_prop;
+uniform bool u_has_restroom_tex;
+uniform int u_restroom_candles;
+uniform sampler2D u_restroom_tiles;
 #else
 uniform bool u_mobile_layout;
 uniform bool u_bar_lighting;
@@ -76,7 +107,8 @@ uniform vec3 u_material_tint;
 uniform vec2 u_fog_range;
 uniform vec4 u_duel_sun_color, u_duel_sun_direction;
 uniform vec4 u_duel_spots[36];
-uniform vec3 u_spot_position, u_spot_color, u_spot_cone;
+uniform vec3 u_spot_position;
+uniform vec3 u_spot_color, u_spot_cone;
 uniform vec3 u_shaft_eye, u_shaft_lamp;
 uniform vec4 u_shaft_profile;
 uniform vec2 u_shaft_fades;
@@ -195,7 +227,7 @@ vec3 bar_finish(vec3 rgb, bool emissive) {
     return graded;
 }
 
-#ifndef RFX_FREE_MOBILE_BAR
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
 float branch_distance(vec2 p, vec2 a, vec2 b, vec2 widths) {
     vec2 axis = b - a;
     float t = clamp(dot(p - a, axis) / dot(axis, axis), 0.0, 1.0);
@@ -219,10 +251,10 @@ float restroom_branches(vec2 p, float softness) {
 #endif
 
 void main() {
-#ifndef RFX_FREE_MOBILE_BAR
-    if (u_duel_fg_z > -100.0 && (v_pos.z < u_duel_fg_z || v_pos.y > 1.68 || abs(v_pos.x) > 2.35))
-        discard;
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT) && !defined(RFX_RESTROOM_ONLY)
+    if (u_duel_fg_z > -100.0 && (v_pos.z < u_duel_fg_z || v_pos.y > 1.68 || abs(v_pos.x) > 2.35)) discard;
 #endif
+#ifndef RFX_RESTROOM_ONLY
     if (u_shaft_part != 0) {
         if (u_shaft_part == 1) {
             float height = clamp((v_pos.y - u_shaft_profile.x) / (u_shaft_profile.y - u_shaft_profile.x), 0.0, 1.0);
@@ -236,19 +268,22 @@ void main() {
         }
         return;
     }
+#endif
     if (u_hide_entry_overlap && u_mobile_layout && (v_material.y & 8u) != 0u) discard;
-    vec4 diffuse = u_mobile_layout ? texture(u_tex_array, vec3(v_uv, float(v_material.x)))
+    vec4 diffuse = vec4(1.0);
+    if (u_is_prop || u_room_id != 1 || !u_has_restroom_tex)
+        diffuse = u_mobile_layout ? texture(u_tex_array, vec3(v_uv, float(v_material.x)))
                                   : texture(u_tex_diff, v_uv);
     float fog = smoothstep(u_fog_range.x, max(u_fog_range.y, u_fog_range.x + 0.0001),
                            gl_FragCoord.z);
     vec3 fog_color = u_room_id == 0 ? vec3(0.038, 0.063, 0.073) : vec3(0.16, 0.015, 0.035);
     if (u_is_prop) {
         int flags = u_mobile_layout ? int(v_material.y) : u_material_flags;
-        vec3 base_tint = u_mobile_layout ? v_material_tint : u_material_tint;
 #ifndef RFX_BAR_OPAQUE
         if ((flags & 1) != 0 && diffuse.a < 0.5) discard;
 #endif
         if ((flags & 4) != 0) {
+            vec3 base_tint = u_mobile_layout ? v_material_tint : u_material_tint;
             vec3 radiance = base_tint * diffuse.rgb * (u_duel_spot_count > 0 ? 0.20 : 0.30);
             vec3 compression = radiance;
             if (u_bar_look == 1) {
@@ -261,7 +296,11 @@ void main() {
             frag_color = vec4(bar_finish(out_glow, true), 1.0);
             return;
         }
+#ifdef RFX_FREE_BAR_LIT
+        vec3 tint = u_material_tint;
+#else
         vec3 tint = u_mobile_layout ? v_material_tint_srgb : pow(max(u_material_tint, vec3(0.0)), vec3(1.0 / 2.2));
+#endif
         vec3 albedo = diffuse.rgb * tint;
         if (u_bar_look == 1 && (flags & 48) != 0) {
             float reflection = mirror_reflection();
@@ -290,7 +329,7 @@ void main() {
                 if (u_bar_shadows)
                     illumination *= texture(u_shadow_volume, (v_pos - u_shadow_origin) * u_shadow_inv_size).r;
             } else {
-#ifndef RFX_FREE_MOBILE_BAR
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
                 if (u_room_id == 1) {
                     vec3 n = v_norm * inversesqrt(max(1e-10, dot(v_norm, v_norm)));
                     vec3 moon = normalize(vec3(-0.82, 0.44, 0.36));
@@ -316,7 +355,7 @@ void main() {
             lit = entry_surface(lit, albedo);
         if (u_use_prologue_spot) lit = spotlight(lit, albedo);
         vec3 ambient = u_has_room_fog ? room_atmosphere(lit, v_pos) : mix(lit, fog_color, fog);
-#ifndef RFX_FREE_MOBILE_BAR
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
         if (u_room_id == 1) {
             vec3 view = u_view_eye - v_pos;
             float view_length2 = dot(view, view);
@@ -341,17 +380,18 @@ void main() {
         }
         if ((u_bar_look != 0 || u_duel_spot_count > 0) && (flags & 48) == 0) {
             vec3 gsurf = cross(dFdx(v_pos), dFdy(v_pos));
+            float edge_c = smoothstep(0.18, 0.42, length(fwidth(albedo)));
             float glen2 = dot(gsurf, gsurf);
             float sil = 0.0;
-            if (dot(u_view_eye, u_view_eye) > 1e-10 && glen2 > 1e-14) {
+            if (dot(u_view_eye, u_view_eye) > 1e-10) {
                 vec3 vd = u_view_eye - v_pos;
                 float vd2 = dot(vd, vd);
-                if (vd2 > 1e-10) {
-                    float ndv = abs(dot(gsurf * inversesqrt(glen2), vd * inversesqrt(vd2)));
+                float denom = glen2 * vd2;
+                if (denom > 1e-24) {
+                    float ndv = abs(dot(gsurf, vd)) * inversesqrt(denom);
                     sil = 1.0 - smoothstep(0.08, 0.24, ndv);
                 }
             }
-            float edge_c = smoothstep(0.18, 0.42, length(fwidth(albedo)));
             float a_peak = max(albedo.r, max(albedo.g, albedo.b));
             float vis = smoothstep(0.04, 0.16, a_peak) * (1.0 - fog);
             float outline = max(sil * 0.72, edge_c * 0.55) * vis;
@@ -361,7 +401,7 @@ void main() {
         return;
     }
     vec3 lightmap = texture(u_tex_lm, v_lm_uv).rgb;
-#ifndef RFX_FREE_MOBILE_BAR
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
     if (u_room_id == 1 && u_has_restroom_tex) {
         bool side_wall = abs(v_norm.x) > abs(v_norm.z);
         float along = side_wall ? v_pos.z : v_pos.x;
@@ -425,15 +465,17 @@ void main() {
 #endif
     vec3 detail;
     if (abs(v_norm.y) > 0.5) {
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
         if (u_room_id == 1) {
-            vec2 tile;
-            tile = floor(v_pos.xz * 2.0);
+            vec2 tile = floor(v_pos.xz * 2.0);
             float checker = mod(tile.x + tile.y, 2.0);
             vec2 seam = abs(fract(v_pos.xz * 2.0) - 0.5);
             float grout = smoothstep(0.46, 0.5, max(seam.x, seam.y));
             detail = mix(mix(vec3(0.23, 0.20, 0.18), vec3(0.07, 0.045, 0.045), checker),
                          vec3(0.035, 0.025, 0.025), grout);
-        } else if (u_room_id == 2) {
+        } else
+#endif
+        if (u_room_id == 2) {
             float pile = 0.9 + 0.1 * sin(v_pos.x * 35.0) * sin(v_pos.z * 31.0);
             detail = vec3(0.20, 0.018, 0.038) * pile;
         } else {
@@ -449,10 +491,12 @@ void main() {
             float trim = smoothstep(0.88, 0.92, v_pos.y);
             detail = mix(vec3(0.12, 0.035, 0.024), vec3(0.06, 0.014, 0.013), panels);
             detail += vec3(0.045, 0.018, 0.008) * trim;
+#if !defined(RFX_FREE_MOBILE_BAR) && !defined(RFX_FREE_BAR_LIT)
         } else if (u_room_id == 1) {
             vec2 tile = abs(fract(vec2(along, v_pos.y) * 2.0) - 0.5);
             float grout = smoothstep(0.46, 0.5, max(tile.x, tile.y));
             detail = mix(vec3(0.26, 0.20, 0.18), vec3(0.07, 0.045, 0.04), grout);
+#endif
         } else if (u_room_id == 0) {
             vec2 tile = fract(vec2(along * 1.15, v_pos.y * 1.75));
             float border = smoothstep(0.43, 0.49, max(abs(tile.x - 0.5), abs(tile.y - 0.5)));

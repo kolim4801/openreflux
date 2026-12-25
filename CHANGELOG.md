@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.4
+
+2026-12-25
+
+### Khadas VIM1S
+
+- All 9 scenes ran faster on Mali-G31 Panfrost with OpenGL ES 3.1 Mesa 25.0.7. All 20 fragment shaders recorded `0:0` Bifrost register spills.
+  - `bar3d_panning_216p_nobloom` went from 103.0 to 64.9 ms (1.59x, 9.7 to 15.4 FPS).
+  - `bar3d_panning_360p_nobloom` went from 294.9 to 225.2 ms (1.31x).
+  - `bar3d_panning_720p_bloom` went from 638.9 to 608.1 ms (-4.8%).
+  - `bar3d_static_cached_720p` went from 15.1 to 11.8 ms (1.28x, 84.7 FPS).
+  - `bar3d_static_crt_720p` went from 28.2 to 20.2 ms (1.39x, 49.4 FPS).
+  - `duel_lineup_L1_720p` went from 146.5 to 117.4 ms (1.25x).
+  - `duel_prep_5cards_L2_720p` went from 96.9 to 91.1 ms (-6.0%).
+  - `duel_glass_pick_L4_mosaic_720p` went from 115.2 to 105.0 ms (1.10x).
+  - `restroom_720p` went from 128.4 to 121.1 ms (-5.7%).
+- Hardware AV1 `soak-99` recorded `hw_active=1`, `switches=99`, and `avg_switch_ms=0.008 ms`.
+
+### Desktop / Cross-Platform (x86_64, Linux/Windows/macOS)
+
+- Reduced `soak-99` peak RSS from 265.34 to 51.04 MiB (5.2x lower) by deferring `rfx_mmap_release_cold_pages` until after the full asset mount.
+- Reduced asset mount time (`MOUNT_MS`) from 4492.7 to 1807.0 ms (2.49x faster). `bar3d` panning ran 1.37x–1.52x faster, and `restroom_720p` ran 1.61x faster (84.2 to 52.2 ms).
+- Specialized the `bar_lit_opaque` and `bar_lit_masked` shaders with KMSDRM vertex room fog, precomputed sRGB tint, and state caching. Also specialized `bar_restroom`, `video_backdrop`, and `video_keyed_nv12` / `external_keyed`.
+- Added tile-GPU `glInvalidateFramebuffer`, skipped the bloom pass when bloom is off, and scissor-clipped overlays, duel foreground, and soul hints. Batched bar rabbits, made PBO uploads contiguous, and deduplicated Panfrost EGLImages.
+- Bypassed idle audio reverb after 3 seconds of silence. Enabled Release `-O2` with `-mtune=cortex-a35` on `aarch64`, used ARMv8 hardware CRC32C on Apple Silicon, and unrolled the CRC32C loop 4x.
+- Restored pure `highp` shaders and eliminated register spills across all Bifrost fragment shaders. Visual parity checks on x86_64 measured 76.27–112.55 dB PSNR (`max=1`).
+
 ## v0.2.3
 
 - Added optional pure-C23, zero-dependency **Room Audio / DSP** under `Settings -> Audio & Video -> ROOM AUDIO`. Default `OFF` preserves exact 1:1 dry parity; `room_reverb` persists in `settings.cfg` via `rfx_host_settings_t` byte 10 with zero ABI change. Scene-aware Schroeder/Freeverb-lite stereo reverb adds a warm `BAR3D` lounge, tiled `RESTROOM3D` mirror slapback, and subtle `TABLETOP` intimacy, alongside intoxication-linked biquad low-pass warmth, subtle L/C/R glass panning (`pan_slot`), and a smooth `tanhf` soft bus limiter.

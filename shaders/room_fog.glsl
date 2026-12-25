@@ -23,5 +23,6 @@ float room_transmittance(vec3 point) {
 }
 
 vec3 room_atmosphere(vec3 base, vec3 point) {
-    return mix(u_room_fog_color, base, room_transmittance(point));
+    float t = room_transmittance(point);
+    return mix(u_room_fog_color, base, t);
 }

@@ -6,6 +6,7 @@ in vec4 v_color;
 flat in vec2 v_size;
 flat in vec4 v_params;
 uniform sampler2D u_glyph;
+uniform sampler2D u_duel_fg;
 out vec4 frag_color;
 
 // Modes: 0 filled rounded rectangle, 1 outline/glow, 2 bitmap glyph,
@@ -55,7 +56,8 @@ void main() {
         return;
     }
     if (mode == 9.0) {
-        frag_color = texture(u_glyph, v_uv) * v_color;
+        // Queued duel foregrounds use a separate texture from the rest of the batch.
+        frag_color = (v_params.z > 0.5 ? texture(u_duel_fg, v_uv) : texture(u_glyph, v_uv)) * v_color;
         return;
     }
     if (mode == 11.0) {
@@ -93,7 +95,7 @@ void main() {
             float edge = half_w > 0.0 ? 1.0 - smoothstep(half_w * 0.65, half_w, dx) : 0.0;
             float vert = smoothstep(0.0, 0.06, v_uv.y) * (1.0 - smoothstep(0.88, 1.0, v_uv.y));
             float alpha = edge * vert * v_color.a;
-            if (v_params.z > 1.15) {
+            if (v_params.z > 1.15 && edge > 0.001) {
                 vec2 gp = v_uv * v_size * 0.065;
                 float n1 = ui_noise(gp);
                 float n2 = ui_noise(gp * 2.6 + vec2(13.1, 7.4));

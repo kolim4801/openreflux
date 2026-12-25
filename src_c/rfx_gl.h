@@ -163,6 +163,7 @@ static inline bool rfx_gl_load(void) { return true; }
     X(PFNGLVERTEXATTRIBDIVISORPROC, glVertexAttribDivisor) \
     X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer) \
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
+    X(PFNGLINVALIDATEFRAMEBUFFERPROC, glInvalidateFramebuffer) \
     X(PFNGLTEXSTORAGE2DPROC, glTexStorage2D) \
     X(PFNGLTEXSTORAGE3DPROC, glTexStorage3D)
 
@@ -186,6 +187,7 @@ bool rfx_gl_load(void)
     _Static_assert(sizeof(proc) == sizeof(rfx_p_##name), "GL function pointer size mismatch"); \
     memcpy(&rfx_p_##name, &proc, sizeof(proc)); \
     if (!proc && strcmp(#name, "glTexStorage2D") != 0 && \
+        strcmp(#name, "glInvalidateFramebuffer") != 0 && \
         strcmp(#name, "glTexStorage3D") != 0 && \
         strcmp(#name, "glMapBufferRange") != 0 && \
         strcmp(#name, "glUnmapBuffer") != 0 && \
@@ -260,6 +262,7 @@ bool rfx_gl_load(void)
 #define glVertexAttribIPointer rfx_p_glVertexAttribIPointer
 #define glVertexAttribPointer rfx_p_glVertexAttribPointer
 #define glTexStorage2D rfx_p_glTexStorage2D
+#define glInvalidateFramebuffer rfx_p_glInvalidateFramebuffer
 #define glTexStorage3D rfx_p_glTexStorage3D
 #define glGenerateMipmap rfx_p_glGenerateMipmap
 #define glRenderbufferStorageMultisample rfx_p_glRenderbufferStorageMultisample

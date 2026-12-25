@@ -686,7 +686,6 @@ int main(int argc, char **argv)
         mapped = true;
         rfx_mmap_view_t view = {g_pak.data, g_pak.size};
         if (openreflux_ada_mount_pak(&view) != RFX_OK) { fprintf(stderr, "Cannot mount pak\n"); goto done; }
-        rfx_mmap_release_cold_pages(&g_pak);
     }
     if (search_path || import_path) {
         uint8_t reference[176]; /* SRO1 header and up to three recorded offers. */
@@ -738,6 +737,7 @@ int main(int argc, char **argv)
     if (!headless && host_settings.fullscreen) rfx_display_set_fullscreen(display, true);
     uint8_t active_lang = host_settings.language_index;
     if (mapped && active_lang) rfx_render_set_language(renderer, &g_pak, active_lang);
+    if (mapped) rfx_mmap_release_cold_pages(&g_pak);
     /* Keep the legacy label referenced for -Wunused-label. */
 
     if (false) goto fail;

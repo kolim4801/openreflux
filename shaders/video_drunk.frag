@@ -4,8 +4,29 @@
 #endif
 precision highp float;
 
+#if defined(RFX_VIDEO_BACKDROP_ONLY)
+const bool u_backdrop_only = true;
+const bool u_use_duel_backdrop = true;
+#elif defined(RFX_VIDEO_KEYED_OVERLAY)
+const bool u_backdrop_only = false;
+const bool u_keyed_overlay = true;
+const bool u_place_in_room = false;
+const bool u_plain_video = false;
+const float u_sprite_alpha_clip = -1.0;
+#else
 #include "room_fog.glsl"
+uniform bool u_backdrop_only;
+uniform bool u_use_duel_backdrop;
+uniform bool u_place_in_room;
+uniform bool u_plain_video;
+uniform bool u_keyed_overlay;
+uniform float u_sprite_alpha_clip;
+uniform vec3 u_sprite_tint;
+uniform bool u_sprite_flame;
+in vec3 v_room_pos;
+#endif
 
+#ifndef RFX_VIDEO_BACKDROP_ONLY
 #ifdef USE_EXTERNAL_OES
 uniform samplerExternalOES u_video;
 #elif defined(USE_NV12_VIDEO)
@@ -16,35 +37,31 @@ uniform bool u_video_planar;
 #else
 uniform sampler2D u_video;
 #endif
-uniform float u_drunk_pct;
-uniform float u_time;
-uniform float u_rim_glow;
 uniform float u_foreground_scale;
 uniform vec2 u_foreground_offset;
 uniform vec4 u_video_uv_rect;
-uniform bool u_place_in_room;
-uniform bool u_plain_video;
-uniform bool u_keyed_overlay;
-uniform float u_sprite_alpha_clip;
-uniform vec3 u_sprite_tint;
-uniform bool u_sprite_flame;
+uniform bool u_mosaic_off;
+#endif
+
+#ifndef RFX_VIDEO_KEYED_OVERLAY
+uniform float u_drunk_pct;
+uniform float u_rim_glow;
 uniform bool u_use_backdrop_profile;
-uniform bool u_use_duel_backdrop;
-uniform int u_story_stage;
 uniform bool u_has_stage_tex;
 uniform sampler2D u_stage_tex;
-uniform bool u_backdrop_only;
 uniform bool u_has_stage_screen_tex;
 uniform sampler2D u_stage_screen_tex;
-uniform bool u_mosaic_off;
 uniform float u_backdrop_baseline_wave;
 uniform sampler2D u_duel_backdrop;
 uniform vec4 u_backdrop_wave;
 uniform vec4 u_backdrop_vignette;
+#endif
+uniform float u_time;
+uniform int u_story_stage;
 in vec2 v_uv;
-in vec3 v_room_pos;
 out vec4 frag_color;
 
+#ifndef RFX_VIDEO_KEYED_OVERLAY
 vec3 pandemonium_backdrop(vec2 uv, float t) {
     float folds = 0.5 + 0.5 * cos(uv.x * 50.0);
     float arches = pow(max(0.0, cos(uv.x * 18.0)), 12.0);
@@ -70,11 +87,13 @@ vec3 backdrop_sample(vec2 uv, float t) {
         return texture(u_duel_backdrop,vec2(uv.x,1.0 - uv.y)).rgb;
     return pandemonium_backdrop(uv,t);
 }
+#endif
 
 float film_grain(vec2 uv, float t) {
     return fract(sin(dot(uv * vec2(1280.0, 720.0) + vec2(fract(t) * 113.0, fract(t * 1.7) * 71.0),
                          vec2(12.9898, 78.233))) * 43758.5453);
 }
+#ifndef RFX_VIDEO_KEYED_OVERLAY
 vec3 grade_level_bg(vec3 c, int stage) {
     c = clamp(c, 0.0, 1.0);
     if (stage == 2) {
@@ -89,6 +108,8 @@ vec3 grade_level_bg(vec3 c, int stage) {
     }
     return c;
 }
+#endif
+#ifndef RFX_VIDEO_BACKDROP_ONLY
 vec3 grade_level_fam(vec3 c, int stage, vec2 uv, float t) {
     c = clamp(c, 0.0, 1.0);
     float eye_keep = smoothstep(0.28, 0.52, c.r - c.g) * smoothstep(0.45, 0.85, c.r);
@@ -108,7 +129,9 @@ vec3 grade_level_fam(vec3 c, int stage, vec2 uv, float t) {
     }
     return c;
 }
+#endif
 
+#ifndef RFX_VIDEO_KEYED_OVERLAY
 vec3 compute_backdrop(vec2 uv, vec2 p, float radius2, float vignette, float strength) {
     vec3 backdrop;
     if (u_use_backdrop_profile) {
@@ -175,22 +198,28 @@ vec3 compute_backdrop(vec2 uv, vec2 p, float radius2, float vignette, float stre
     backdrop = clamp(backdrop, 0.0, 1.0);
     return backdrop;
 }
+#endif
 
+#ifndef RFX_VIDEO_BACKDROP_ONLY
 vec4 sample_video_rgb(vec2 sample_uv) {
 #if defined(USE_NV12_VIDEO) && !defined(USE_EXTERNAL_OES)
-    float y_val = (texture(u_video, sample_uv).r * 255.0 - 16.0) * (298.0 / 256.0);
-    vec2 uv_val = u_video_planar ? vec2(texture(u_video_uv, sample_uv).r, texture(u_video_v, sample_uv).r) * 255.0 - 128.0 : texture(u_video_uv, sample_uv).rg * 255.0 - 128.0;
+    float y_val = (texture(u_video, sample_uv).r - (16.0 / 255.0)) * (298.0 / 256.0);
+    vec2 uv_val = (u_video_planar
+        ? vec2(texture(u_video_uv, sample_uv).r, texture(u_video_v, sample_uv).r)
+        : texture(u_video_uv, sample_uv).rg) - (128.0 / 255.0);
     return vec4(
-        clamp((y_val + (459.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
-        clamp((y_val - (55.0 / 256.0) * uv_val.x - (136.0 / 256.0) * uv_val.y) / 255.0, 0.0, 1.0),
-        clamp((y_val + (541.0 / 256.0) * uv_val.x) / 255.0, 0.0, 1.0),
+        clamp(y_val + (459.0 / 256.0) * uv_val.y, 0.0, 1.0),
+        clamp(y_val - (55.0 / 256.0) * uv_val.x - (136.0 / 256.0) * uv_val.y, 0.0, 1.0),
+        clamp(y_val + (541.0 / 256.0) * uv_val.x, 0.0, 1.0),
         1.0);
 #else
     return texture(u_video, sample_uv);
 #endif
 }
+#endif
 
 void main() {
+#ifndef RFX_VIDEO_KEYED_OVERLAY
     vec2 p = v_uv * 2.0 - 1.0;
     float radius2 = dot(p, p);
     float vignette = smoothstep(0.25, 1.25, radius2);
@@ -204,6 +233,8 @@ void main() {
         frag_color = vec4(backdrop, 1.0);
         return;
     }
+#endif
+#ifndef RFX_VIDEO_BACKDROP_ONLY
     // Frame the performer independently of the backdrop effects.
     vec2 foreground_uv = (v_uv - 0.5 - u_foreground_offset) / u_foreground_scale + 0.5;
     if (u_keyed_overlay &&
@@ -227,6 +258,7 @@ void main() {
         frag_color = vec4(texel.rgb, 1.0);
         return;
     }
+#ifndef RFX_VIDEO_KEYED_OVERLAY
     if (u_sprite_alpha_clip >= 0.0) {
         if (texel.a < u_sprite_alpha_clip) discard;
         if (u_sprite_flame) {
@@ -242,6 +274,7 @@ void main() {
         frag_color = vec4(color, u_sprite_alpha_clip == 0.0 ? texel.a : 1.0);
         return;
     }
+#endif
     vec3 foreground = texel.rgb;
     float rb = max(foreground.r, foreground.b);
     float green_diff = foreground.g - rb;
@@ -262,6 +295,7 @@ void main() {
         return;
     }
 
+#ifndef RFX_VIDEO_KEYED_OVERLAY
     foreground = grade_level_fam(foreground, u_story_stage, v_uv, u_time);
     vec3 color = key <= 0.001 ? foreground :
         mix(foreground, compute_backdrop(v_uv, p, radius2, vignette, strength), key);
@@ -270,4 +304,6 @@ void main() {
         color = mix(color, vec3(0.36, 0.015, 0.045), danger);
     }
     frag_color = vec4(color, 1.0);
+#endif
+#endif
 }

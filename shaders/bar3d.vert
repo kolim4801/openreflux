@@ -23,10 +23,11 @@ flat out mediump int v_surface_layer;
 flat out vec3 v_material_tint;
 flat out vec3 v_material_tint_srgb;
 flat out uvec2 v_material;
-#ifdef RFX_FREE_MOBILE_BAR
+#if defined(RFX_FREE_MOBILE_BAR) || defined(RFX_VERTEX_ROOM_FOG)
 #include "room_fog.glsl"
 out float v_mobile_fog_transmittance;
-#else
+#endif
+#ifndef RFX_FREE_MOBILE_BAR
 uniform bool u_use_model;
 uniform mat4 u_model;
 #endif
@@ -45,8 +46,8 @@ void main() {
     v_lm_uv = a_lm_uv;
     v_norm = u_prologue_light == 1 ? a_prologue_entry.rgb : u_prologue_light == 2 ? a_prologue_table.rgb : normal;
     v_pos = position.xyz;
-#ifdef RFX_FREE_MOBILE_BAR
-    v_mobile_fog_transmittance = room_transmittance(a_pos);
+#if defined(RFX_FREE_MOBILE_BAR) || defined(RFX_VERTEX_ROOM_FOG)
+    v_mobile_fog_transmittance = room_transmittance(position.xyz);
 #endif
     v_entry_normal = a_entry_normal.xyz;
     v_surface_layer = int(round(127.0 * a_entry_normal.w)) - 1;

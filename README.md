@@ -1,6 +1,6 @@
-# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.2.3)
+# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.2.4)
 
-> **Status — Still in Active Development (`v0.2.3` Early Preview)**
+> **Status — Still in Active Development (`v0.2.4` Early Preview)**
 > The release includes native Linux `x86_64`, Linux `ARM64` (`aarch64`), Windows `x64`, and macOS `arm64` engines, plus RefluxPack for all three desktop OSes. Scene work, polish, and platform support are ongoing.
 >
 > **Clean-Room Release (Zero Game Data)**  
@@ -28,6 +28,11 @@ The live v0.2.1 / v9 videos feature real in-game audio, UE5 overlay filters, cel
 | Windows x64 | Native Windows build. | `openreflux.exe`, Wine soak-99: `57.09 fps`, `0.004 ms` average switch, `99/99` switches, `extra_sfx=42/42`. |
 | macOS arm64 | Not available. | Apple Silicon native Mach-O, `7/7` CTests PASS (`3.38s`). |
 | Saves and determinism | Unreal Engine save format. | Deterministic 2,560-byte atomic saves (`v1`–`v5`) with reproducible PRNG duel seeds. |
+
+### v0.2.4 performance
+
+- **Khadas VIM1S (Mali-G31 Panfrost).** All 9 benchmark scenes ran faster, with `0:0` Bifrost register spills across all 20 fragment shaders. At 216p with bloom off, bar panning went from 103.0 to 64.9 ms (1.59x, 9.7 to 15.4 FPS). The hardware AV1 `soak-99` recorded `hw_active=1`, `switches=99`, and `avg_switch_ms=0.008 ms`.
+- **Desktop.** `soak-99` peak RSS fell from 265.34 to 51.04 MiB (5.2x lower), and asset mount time fell from 4492.7 to 1807.0 ms (2.49x faster). Bar panning sped up 1.37x–1.52x, and `restroom_720p` went from 84.2 to 52.2 ms (1.61x). See the [v0.2.4 changelog](CHANGELOG.md#024) for the full benchmark results.
 
 ## v0.2.0 Replayability & Bar Parity
 
@@ -57,24 +62,26 @@ Find these features in the **Extras & Modes** menu. During puzzles and boss play
 - **616 original voiced Femme lines and 15-language subtitle parity.** The voice bank includes 297 banter lines/triggers in 11 languages, 211 bar, 67 endings, 19 reactions, 14 prologue, and 8 first-victory lines. Subtitles cover duels, the bar, the prologue, Wall Mirror keys, the first victory, and all 11 endings. Select the subtitle language with `OPENREFLUX_SUBTITLE_LANGUAGE`, for example `de` for German or `off` to hide subtitles.
 - **Selectable 3D render resolution scaling.** Choose Native, 720p, 540p, 360p, or 216p under Settings. The interface and video stay at output resolution.
 
-## Downloads (`v0.2.3`)
+## Downloads (`v0.2.4`)
+
+RefluxPack stays pinned to `v0.1.5`.
 
 | Target | Packages |
 | --- | --- |
-| Linux x86_64 engine | `openreflux-0.2.3-linux-x86_64.run`, `openreflux-0.2.3-linux-x86_64.tar.gz` |
-| Linux ARM64 engine | `openreflux-0.2.3-linux-aarch64.run`, `openreflux-0.2.3-linux-aarch64.tar.gz` |
-| Windows x64 engine | `openreflux-0.2.3-win-x64.zip` |
-| macOS arm64 engine | `openreflux-0.2.3-macos-arm64.tar.gz` |
-| RefluxPack for Linux x64 | `reflux-pack-0.1.5-linux-x64.tar.gz` (compatible with v0.2.3 packs) |
-| RefluxPack for Windows x64 | `reflux-pack-0.1.5-win-x64.zip` (compatible with v0.2.3 packs) |
-| RefluxPack for macOS arm64 | `reflux-pack-0.1.5-osx-arm64.tar.gz` (compatible with v0.2.3 packs) |
-| Source archive | `openreflux-0.2.3-src.tar.gz` |
+| Linux x86_64 engine | `openreflux-0.2.4-linux-x86_64.run`, `openreflux-0.2.4-linux-x86_64.tar.gz` |
+| Linux ARM64 engine | `openreflux-0.2.4-linux-aarch64.run`, `openreflux-0.2.4-linux-aarch64.tar.gz` |
+| Windows x64 engine | `openreflux-0.2.4-win-x64.zip` |
+| macOS arm64 engine | `openreflux-0.2.4-macos-arm64.tar.gz` |
+| RefluxPack for Linux x64 | `reflux-pack-0.1.5-linux-x64.tar.gz` (compatible with v0.2.4 packs) |
+| RefluxPack for Windows x64 | `reflux-pack-0.1.5-win-x64.zip` (compatible with v0.2.4 packs) |
+| RefluxPack for macOS arm64 | `reflux-pack-0.1.5-osx-arm64.tar.gz` (compatible with v0.2.4 packs) |
+| Source archive | `openreflux-0.2.4-src.tar.gz` |
 
-Find the packages and the combined `openreflux-0.2.3-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.2.3-SHA256SUMS-x86_64.txt`, `openreflux-0.2.3-SHA256SUMS-aarch64.txt`, or `openreflux-0.2.3-SHA256SUMS-src.txt`.
+Find the packages and the combined `openreflux-0.2.4-SHA256SUMS.txt` covering all engine, RefluxPack, and source archives on the [GitHub Releases page](https://github.com/kolim4801/openreflux/releases) and in the [official website download table](https://goodoldgames.dev/en/page/drunken-goddess-reflux). For local builds, `tools/make-release.sh` emits per-target checksum files: `openreflux-0.2.4-SHA256SUMS-x86_64.txt`, `openreflux-0.2.4-SHA256SUMS-aarch64.txt`, or `openreflux-0.2.4-SHA256SUMS-src.txt`.
 
 ## Quickstart (Installer & Packing Your Steam Copy)
 
-1. Download the engine package for your platform and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.2.3-SHA256SUMS.txt`.
+1. Download the engine package for your platform and RefluxPack for the machine where you will generate the asset pack. Verify the downloads using `openreflux-0.2.4-SHA256SUMS.txt`.
 2. Unpack RefluxPack and generate a local pack from your Steam installation. Use `--auto-steam` for one-click Steam game discovery, or set `STEAM_GAME_DIR` to the installed game directory. Set `GAME_USMAP` to the mapping file for that build. On Windows, use `RefluxPack.exe`. Use `--profile vim1s --video-codec av1` for hardware AV1 playback on Khadas VIM1S.
 
    ```sh
@@ -86,7 +93,7 @@ Find the packages and the combined `openreflux-0.2.3-SHA256SUMS.txt` covering al
 3. Run the installer for the target architecture with your pack. For the extracted engine archive, run `sh ./install` with the same options.
 
    ```sh
-   sh ./openreflux-0.2.3-linux-x86_64.run --pak reflux_assets.pak
+   sh ./openreflux-0.2.4-linux-x86_64.run --pak reflux_assets.pak
    "$HOME/.local/bin/openreflux"
    ```
 

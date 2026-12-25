@@ -69,6 +69,7 @@ struct room_dsp {
     float comb[2][4][1640], allpass[2][2][579];
     float comb_filter[2][4];
     unsigned comb_pos[2][4], allpass_pos[2][2];
+    unsigned silent[2];
 };
 
 struct room_params {
@@ -174,6 +175,7 @@ static size_t inflate_used;
 static void dsp_reset(struct room_dsp *d)
 {
     memset(d, 0, sizeof(*d));
+    d->silent[0] = d->silent[1] = 144000u;
 }
 
 static inline float flush_small(float sample_value)
@@ -184,6 +186,19 @@ static inline float flush_small(float sample_value)
 static float room_process(struct room_dsp *d, unsigned c, float input,
                           const struct room_params *params)
 {
+    if (fabsf(input) > 1e-6f)
+        d->silent[c] = 0;
+    else if (d->silent[c] >= 144000u)
+        return 0.0f;
+    else if (++d->silent[c] == 144000u) {
+        memset(d->comb[c], 0, sizeof(d->comb[c]));
+        memset(d->allpass[c], 0, sizeof(d->allpass[c]));
+        memset(d->comb_filter[c], 0, sizeof(d->comb_filter[c]));
+        memset(d->comb_pos[c], 0, sizeof(d->comb_pos[c]));
+        memset(d->allpass_pos[c], 0, sizeof(d->allpass_pos[c]));
+        return 0.0f;
+    }
+
     float wet = 0.0f;
     for (unsigned i = 0; i < 4; ++i) {
         unsigned pos = d->comb_pos[c][i];
