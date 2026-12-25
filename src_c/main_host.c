@@ -547,6 +547,30 @@ static void release_or_defer_video(rfx_render_ctx_t *renderer, rfx_video_ctx_t *
     *have_held = false;
 }
 
+static bool effective_bloom_enabled(enum rfx_render_resolution res, const rfx_host_settings_t *hs)
+{
+#if defined(RFX_BACKEND_KMSDRM)
+    static bool warned = false;
+    if (hs->bloom_enabled && (res == RFX_RES_NATIVE || res == RFX_RES_720P)) {
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "kmsdrm: disabling bloom at 720p/native to prevent Mali-G31 GPU timeout\n");
+        }
+        return false;
+    }
+#else
+    (void)res;
+#endif
+    return hs->bloom_enabled != 0;
+}
+
+static void print_usage(FILE *stream, const char *program)
+{
+    fprintf(stream, "Usage: %s [--pak path] [--save path | --search-reference path] "
+            "[--import-search path] [--ruleset classic|extended] [--seed n] [--pvp-port port] "
+            "[--headless] [--frames n] [--soak-99] [--show-fps] [--help]\n", program);
+}
+
 int main(int argc, char **argv)
 {
     const char *pak_path = NULL, *save_path = NULL, *search_path = NULL, *import_path = NULL;
@@ -555,7 +579,10 @@ int main(int argc, char **argv)
     uint8_t ruleset = RFX_RULESET_EXTENDED;
     bool headless = false, soak = false, explicit_seed = false, cli_show_fps = false;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--headless")) headless = true;
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            print_usage(stdout, argv[0]);
+            return 0;
+        } else if (!strcmp(argv[i], "--headless")) headless = true;
         else if (!strcmp(argv[i], "--soak-99")) soak = true;
         else if (!strcmp(argv[i], "--show-fps")) cli_show_fps = true;
         else if ((!strcmp(argv[i], "--pak") || !strcmp(argv[i], "--save") ||
@@ -1048,8 +1075,9 @@ int main(int argc, char **argv)
             rfx_audio_battle_banter(audio, &state, &hud, &menu, &ui_extra, paused, dt);
             rfx_render_set_banter_line(renderer, rfx_audio_banter_active(audio));
             rfx_render_set_music_time(renderer, rfx_audio_music_time_sec(audio));
-            rfx_render_set_host_options(renderer, host_settings.bloom_enabled != 0, host_settings.show_fps != 0,
-                                        fps_ema, frame_ms_ema, video_ok ? rfx_video_backend_name(video) : "NONE");
+            rfx_render_set_host_options(renderer, effective_bloom_enabled(resolution, &host_settings),
+                                        host_settings.show_fps != 0, fps_ema, frame_ms_ema,
+                                        video_ok ? rfx_video_backend_name(video) : "NONE");
             rfx_render_state_t render_state = state;
             if (accum_sim && rfx_display_refresh_hz(display) > 65.0f && have_prev_state && !paused &&
                 prev_state.scene_mode == state.scene_mode &&
@@ -1148,6 +1176,6 @@ done:
     if (mapped) rfx_mmap_close(&g_pak);
     return result;
 usage:
-    fprintf(stderr, "Usage: %s [--pak path] [--save path | --search-reference path] [--import-search path] [--ruleset classic|extended] [--seed n] [--pvp-port port] [--headless] [--frames n] [--soak-99] [--show-fps]\n", argv[0]);
+    print_usage(stderr, argv[0]);
     return 1;
 }

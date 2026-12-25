@@ -234,6 +234,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/reflux_sim.gpr" AND NOT CMAKE_CROSS
         COMMAND "${GPRBUILD}" -p -P tools/reflux_sim.gpr
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM)
+    if(TARGET openreflux_ada)
+        add_dependencies(reflux_sim openreflux_ada)
+    endif()
     add_test(NAME reflux_sim COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/build/sim/bin/reflux_sim")
 endif()
 
@@ -243,5 +246,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_femme_chooser.gpr" AND NOT CMA
         COMMAND "${GPRBUILD}" -p -P tests/test_femme_chooser.gpr
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         VERBATIM)
+    if(TARGET openreflux_ada)
+        add_dependencies(test_femme_chooser openreflux_ada)
+    endif()
+    if(TARGET reflux_sim)
+        add_dependencies(test_femme_chooser reflux_sim)
+    endif()
     add_test(NAME test_femme_chooser COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/build/femme_test/bin/test_femme_chooser_ada")
 endif()

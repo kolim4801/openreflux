@@ -34,7 +34,10 @@ internal static class EndingAssets
             (520, "Movie/Fam/T_FAM_YES_A_TYPEA.mp4", false),
             (521, "Movie/Fam/T_FAM_YES_A_TYPEB.mp4", false),
             (522, "Movie/Fam/T_FAM_YES_A_TYPEC.mp4", false),
-            (523, "Movie/Fam/T_FAM_STANDBY_A_TYPEC_06.mp4", false)];
+            (523, "Movie/Fam/T_FAM_STANDBY_A_TYPEC_06.mp4", false),
+            (525, "Movie/Fam/STANDBY_A_TYPEA_20261014/T_FAM_STANDBY_A_TYPEA_04/T_FAM_STANDBY_A_TYPEA_04.mp4", true),
+            (526, "Movie/Fam/T_FAM_RESULT_A_TYPEB_02.mp4", false),
+            (527, "Movie/Fam/T_FAM_RESULT_A_TYPEC.mp4", false)];
         Directory.CreateDirectory(work);
         var clips = new List<SourceClip>();
         foreach (var (id, source, loop) in sources)

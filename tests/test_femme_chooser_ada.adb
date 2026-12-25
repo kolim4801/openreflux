@@ -10,6 +10,7 @@ with OpenReflux;
 with OpenReflux.Match;
 with OpenReflux.Pak;
 with OpenReflux.RNG;
+with OpenReflux.Seals;
 
 procedure Test_Femme_Chooser_Ada is
    use OpenReflux;
@@ -18,6 +19,7 @@ procedure Test_Femme_Chooser_Ada is
    use type Interfaces.C.int;
    use type Interfaces.C.long;
    use type System.Address;
+   use type OpenReflux.Match.Match_Outcome;
    package M renames OpenReflux.Match;
    package P renames OpenReflux.Pak;
    package C renames Interfaces.C;
@@ -75,7 +77,46 @@ procedure Test_Femme_Chooser_Ada is
       State.Tray_Consumed_Mask := 0;
       State.Active_Rules := [others => Rule_None];
    end Setup;
+
+   procedure Test_Simultaneous_Bust is
+      Config : M.Match_Config := Cfg;
+      Bout : M.Match_State;
+      RNG : OpenReflux.RNG.RNG_State;
+
+      procedure Pick_With_Splash (Iron_Ready : Boolean; Rule : Rule_Id) is
+      begin
+         M.Begin_Match (Bout, Config, RNG);
+         Bout.Phase := Phase_Glass_Pick;
+         Bout.Player_Intox := Bout.Player_Max - 5;
+         Bout.Femme_Intox := Bout.Femme_Max - 2;
+         Bout.Iron_Stomach_Ready := Iron_Ready;
+         Bout.Active_Rules := [Rule, Rule_None];
+         Bout.Tray_Count := 2;
+         Bout.Tray_Drinks := [1 => Drink_Hellmouth, 2 => Drink_Hellquila, others => Drink_None];
+         Bout.Tray_Base_ABVs := [1 => 5, 2 => 1, others => 0];
+         Bout.Tray_Effective_ABVs := Bout.Tray_Base_ABVs;
+         OpenReflux.Seals.Evaluate_Tray_Adjacency
+           (Bout.Tray_Drinks, Bout.Tray_Base_ABVs, Bout.Tray_Count, True, Bout.Chemistry);
+         M.Pick_Player_Glass (Bout, RNG, 1);
+      end Pick_With_Splash;
+   begin
+      Config.Mode := Reflux_Extended;
+      OpenReflux.RNG.Init (RNG, Interfaces.Unsigned_32'(1), Config.Mode);
+
+      Pick_With_Splash (False, Rule_None);
+      Check (Bout.Outcome = M.Outcome_Draw, "simultaneous bust draws");
+      Check (Bout.Coins > Config.Coins, "simultaneous bust awards coins");
+
+      Pick_With_Splash (True, Rule_None);
+      Check (Bout.Outcome = M.Outcome_Player_Win and then Bout.Player_Intox < Bout.Player_Max
+             and then not Bout.Iron_Stomach_Ready, "Iron Stomach saves the player");
+
+      Pick_With_Splash (False, Rule_Last_Call);
+      Check (Bout.Outcome = M.Outcome_Player_Loss and then Bout.Femme_Intox < Bout.Femme_Max,
+             "Last Call saves Femme");
+   end Test_Simultaneous_Bust;
 begin
+   Test_Simultaneous_Bust;
    OpenReflux.RNG.Init (Random, Interfaces.Unsigned_32'(1), Classic_101);
    for Stage in 1 .. 5 loop
       for Round_Index of Rounds loop

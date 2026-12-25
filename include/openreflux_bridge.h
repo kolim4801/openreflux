@@ -306,7 +306,7 @@ typedef struct {
     uint8_t one_drink_chat_buff; /* 0/1 */
     uint8_t key_flags; /* bit0=Silver, bit1=Golden, bit2=Swallowed, bit3=Fragment */
     uint8_t tray_consumed_mask;
-    uint8_t match_outcome; /* 0=ongoing, 1=win, 2=overkill_win, 3=loss, 4=overkill_loss, 5=self_pollution */
+    uint8_t match_outcome; /* 0=ongoing, 1=win, 2=overkill_win, 3=loss, 4=overkill_loss, 5=self_pollution, 6=draw */
     uint8_t rule_gauge;
     uint8_t free_changes_left;
     uint8_t ui_cursor;
@@ -321,6 +321,14 @@ typedef struct {
     uint8_t first_win_line;
     uint8_t search_after_loss; /* Selects the free-bar atmosphere after a loss. */
 } rfx_hud_state_t;
+
+static inline bool rfx_match_is_draw(const rfx_render_state_t *state, const rfx_hud_state_t *hud)
+{
+    /* The drink animation can delay the displayed player intoxication. */
+    return hud->match_phase == RFX_PHASE_MATCH_OVER &&
+           (hud->match_outcome == 6 || (state->player_intox >= state->player_max_intox &&
+                                        state->femme_intox >= state->femme_max_intox));
+}
 
 typedef struct {
     enum rfx_menu_page menu_page;

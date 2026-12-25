@@ -47,7 +47,9 @@ internal static class OriginalAudio
         ("SE", "Trick_Breakthrough_Shatter", 0x8_0023), ("SE", "Trick_DemonBlessing_Effect", 0x8_0024),
         ("SE", "Trick_HeavenHell_Spirytus", 0x8_0025), ("SE", "Trick_HeavenHell_Water", 0x8_0026),
         ("SE", "Trick_MadnessBell_Fail", 0x8_0027), ("SE", "Cointoss_Decided", 0x8_0028),
-        ("SE", "TrickCardServe", 0x8_0029), ("SE", "TrickCardError", 0x8_002A)
+        ("SE", "TrickCardServe", 0x8_0029), ("SE", "TrickCardError", 0x8_002A),
+        ("SE", "LEVEL4_OVERKILL_PUKE_SE", 0x8_002B), ("SE", "Blackout", 0x8_002C),
+        ("SE", "PlayerVomit_Toilet", 0x8_002D)
     ];
 
     public static List<PackAsset> Import(DefaultFileProvider provider, string work)
@@ -59,7 +61,7 @@ internal static class OriginalAudio
         {
             string assetName = group == "Voice"
                 ? FormattableString.Invariant($"reaction_{id - ReactionDialogue.AudioBase:000}.pcm")
-                : id >= 0x8_0001u && id <= 0x8_002Au
+                : id >= 0x8_0001u && id <= 0x8_002Du
                     ? FormattableString.Invariant($"sfx_{id - 0x8_0000u:00}.pcm")
                     : $"{name}.pcm";
             if (decoded.TryGetValue(name, out string? previous))

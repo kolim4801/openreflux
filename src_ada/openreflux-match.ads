@@ -5,7 +5,7 @@ with OpenReflux.Seals;
 package OpenReflux.Match is
    type Match_Outcome is
      (Outcome_Ongoing, Outcome_Player_Win, Outcome_Player_Overkill_Win,
-      Outcome_Player_Loss, Outcome_Player_Overkill_Loss, Outcome_Self_Pollution);
+      Outcome_Player_Loss, Outcome_Player_Overkill_Loss, Outcome_Self_Pollution, Outcome_Draw);
 
    type Hand_Slot_Entry is record
       Card   : Card_Id := Card_None;

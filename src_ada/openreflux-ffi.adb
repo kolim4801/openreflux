@@ -801,6 +801,8 @@ package body OpenReflux.FFI is
       E.Prev_Match_Clip := 0;
       E.Prev_Femme_Drink := 0;
       E.Overkill_Pending_Ms := 0;
+      E.Video_Timer_Ms := 0;
+      E.One_Shot_Clip := 0;
       E.Femme_Reaction_Left := 0;
       E.Femme_Result_Clip := 0;
       E.Femme_Result_Sound_Pending := False;
@@ -1600,6 +1602,13 @@ package body OpenReflux.FFI is
       Triggered : Boolean;
       Ending : Ending_Id;
    begin
+      if M.Outcome = Match.Outcome_Draw and then E.Run_Kind /= 1 then
+         -- Start syncs the reward before rebuilding this round in the current run.
+         if E.Run_Kind = 6 then E.Pass_Play_Turn := 3; end if;
+         E.Challenger_Timer := 0;
+         Start (E);
+         return;
+      end if;
       Sync (E);
       E.Run_Turns := E.Run_Turns + Natural'Min (M.Turn_Number, Natural'Last - E.Run_Turns);
       if Run_Won then
@@ -2642,11 +2651,13 @@ package body OpenReflux.FFI is
                begin
                   Pak.Lookup_Cue (E.Pak, Pak.Extras_Reel, Trick_Clip, Found, Cue);
                   if Found then
-                     One_Shot (E, U8 (Pak.Extras_Reel), Trick_Clip);
+                     One_Shot_Exact (E, U8 (Pak.Extras_Reel), Trick_Clip);
                   else
-                     One_Shot (E, 0, M.Active_Clip_Id);
+                     One_Shot_Exact (E, 0, M.Active_Clip_Id);
                   end if;
                end;
+            elsif M.Active_Clip_Id in 21 .. 32 then
+               One_Shot_Exact (E, 0, M.Active_Clip_Id);
             elsif Is_Cheers_Clip (M.Active_Clip_Id) then
                declare
                   Ch : constant Pak.Fam_Clip_Ref :=
@@ -2668,7 +2679,7 @@ package body OpenReflux.FFI is
             elsif M.Active_Clip_Id = 10 and then M.Outcome /= Match.Outcome_Ongoing then
                if E.Victory.Cues.Reaction.Clip_Id = 0 and then Win_Ref.Clip = 0
                  and then E.Overkill_Pending_Ms = 0
-                 and then not (M.Outcome = Match.Outcome_Player_Overkill_Win
+                 and then not (M.Outcome in Match.Outcome_Player_Overkill_Win | Match.Outcome_Draw
                                and then U32 (E.One_Shot_Reel) = Pak.Extras_Reel
                                and then E.Video_Timer_Ms > 0)
                then
@@ -2723,6 +2734,11 @@ package body OpenReflux.FFI is
             end if;
             Reel := E.One_Shot_Reel;
             Clip := E.One_Shot_Clip;
+         elsif M.Phase = Phase_Match_Over and then M.Outcome = Match.Outcome_Draw
+           and then E.Video_Timer_Ms = 0 and then Cue_Exists (E, (U8 (Pak.Extras_Reel), 525))
+         then
+            Reel := U8 (Pak.Extras_Reel);
+            Clip := 525;
          elsif M.Phase = Phase_Lineup_And_Change and then E.Femme_Result_Clip /= 0 then
             Clip := E.Femme_Result_Clip;
             if E.Pause_Page = Menu_Closed and then E.Femme_Result_Sound_Pending then
@@ -3574,6 +3590,21 @@ package body OpenReflux.FFI is
          E.Tick_Counter := E.Tick_Counter + 1;
          if (Pressed and Confirm) /= 0 or else Pointer in Pointer_Resolution then Sound (E, 2); end if;
          if (Pressed and Cancel) /= 0 then Sound (E, 4); end if;
+         if E.Pause_Page = Menu_Closed and then E.Scene = Scene_Tabletop
+           and then E.Video_Timer_Ms > 0
+           and then (E.One_Shot_Clip in 21 .. 32
+                     or else (U32 (E.One_Shot_Reel) = Pak.Extras_Reel
+                              and then E.One_Shot_Clip in 501 | 502 | 509))
+           and then ((Pressed and Cancel) /= 0
+                     or else (E.One_Shot_Clip = 32 and then (Pressed and Confirm) /= 0))
+         then
+            E.Video_Timer_Ms := 0;
+            if E.One_Shot_Clip = 32 then
+               Pressed := Pressed and not Confirm;
+            end if;
+            E.One_Shot_Clip := 0;
+            Pressed := Pressed and not Cancel;
+         end if;
          if Old_Ending /= 0 then
             if (Pressed and Cancel) /= 0 then
                E.Selected_Ending := 0;
@@ -4155,8 +4186,9 @@ package body OpenReflux.FFI is
                if M.Outcome = Match.Outcome_Self_Pollution then
                   E.Cutin_Pulse_Seq := (E.Cutin_Pulse_Seq + 1) and 15;
                   E.Cutin_Sfx_Pulse := Shift_Left (E.Cutin_Pulse_Seq, 4) or 6;
-               elsif M.Outcome = Match.Outcome_Player_Overkill_Win
-                 and then E.PvP.Connected_Mask = 0 and then not E.First_Win_Active
+               elsif M.Outcome = Match.Outcome_Draw
+                 or else (M.Outcome = Match.Outcome_Player_Overkill_Win
+                          and then E.PvP.Connected_Mask = 0 and then not E.First_Win_Active)
                then
                   declare
                      High_Tier : constant Boolean := Match_Stage (M) = 4
@@ -4164,22 +4196,14 @@ package body OpenReflux.FFI is
                      Specials : constant Pak.Fam_Special_Clips := Pak.Read_Fam_Specials (E.Pak);
                      Ref : Pak.Fam_Clip_Ref :=
                        (if High_Tier then Specials.Overkill_High else Specials.Overkill_Low);
-                     Found : Boolean;
-                     Cue : Pak.Video_Cue;
                   begin
                      if Ref.Clip = 0 then
                         Ref := (Reel => U8 (Pak.Extras_Reel), Clip => (if High_Tier then 511 else 510));
                      end if;
-                     Pak.Lookup_Cue (E.Pak, U32 (Ref.Reel), Ref.Clip, Found, Cue);
-                     if Found then
-                        One_Shot (E, Ref.Reel, Ref.Clip);
-                        if Cue.End_PTS > Cue.Start_PTS then
-                           E.Video_Timer_Ms := U32 (U64'Min (U64 (U32'Last),
-                                                             (Cue.End_PTS - Cue.Start_PTS) / 1_000));
-                        end if;
-                        -- The one-shot starts after any active Femme drink reaction.
-                        E.Overkill_Pending_Ms := E.Video_Timer_Ms;
-                     end if;
+                     if not Cue_Exists (E, Ref) then Ref := (0, 10); end if;
+                     One_Shot_Exact (E, Ref.Reel, Ref.Clip);
+                     -- The one-shot starts after any active Femme drink reaction.
+                     E.Overkill_Pending_Ms := E.Video_Timer_Ms;
                   end;
                end if;
                if not E.First_Win_Active and then M.Outcome = Match.Outcome_Player_Win

@@ -335,6 +335,7 @@ struct bar_uniforms {
 struct ui_uniforms {
     GLint glyph;
     GLint resolution;
+    GLint time;
 };
 
 #if defined(__linux__)
@@ -351,6 +352,7 @@ enum { UI_VBO_CAP = 16384u };
 
 struct rfx_render_ctx {
     size_t ui_vbo_cursor;
+    float ui_time;
     struct menu_region menu_regions[32];
     unsigned menu_region_count;
     bool menu_captures_pointer;
@@ -870,6 +872,7 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     c->ui_u = (struct ui_uniforms){
         .glyph = glGetUniformLocation(c->ui, "u_glyph"),
         .resolution = glGetUniformLocation(c->ui, "u_resolution"),
+        .time = glGetUniformLocation(c->ui, "u_time"),
     };
     glUseProgram(c->ui);
     glUniform1i(glGetUniformLocation(c->ui, "u_duel_fg"), 1);
@@ -2845,6 +2848,7 @@ static void flush_ui(rfx_render_ctx_t *c, float w, float h, GLuint texture)
     if (!ui_count) return;
     glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(c->ui); glUniform2f(c->ui_u.resolution,w,h);
+    if (c->ui_u.time >= 0) glUniform1f(c->ui_u.time, c->ui_time);
     if (c->ui_duel_fg) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, c->ui_duel_fg);
@@ -4345,6 +4349,7 @@ static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s
     GLint world_field = c->video_u.sprite_world;
     GLint uv_field = c->video_u.video_uv_rect;
     const float tw = FLAME_COLUMNS * FLAME_TILE_W, th = (float)c->flames.height;
+    const float halo_uv[4] = {1,1,0,0};
     for (unsigned i = 0; i < c->flames.count; ++i) {
         unsigned index = order[i];
         if (distance[index] < -.5f) continue;
@@ -4356,6 +4361,27 @@ static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s
         const float *b = c->flames.frame[frame].bounds;
         const float cx = .5f * (b[0] + b[2]), cy = .5f * (b[1] + b[3]);
         const float hw = .5f * (b[2] - b[0]), hh = .5f * (b[3] - b[1]);
+        const float halo_hw = hw * 2.6f, halo_hh = hh * 2.2f;
+        const float halo[16] = {
+            right[0]*halo_hw,right[1]*halo_hw,right[2]*halo_hw,0,
+            up[0]*halo_hh,up[1]*halo_hh,up[2]*halo_hh,0, 0,0,1,0,
+            origin[0],origin[1],origin[2],1,
+        };
+        const float flicker = 0.84f + 0.16f *
+            (0.65f * sinf(time * 7.1f + (float)index * 2.3f) +
+             0.35f * sinf(time * 13.7f + (float)index * 1.1f));
+        // The procedural core is nearly opaque. Attenuate its additive RGB and preserve destination alpha.
+        const float glow = 0.16f * flicker;
+        glBindTexture(GL_TEXTURE_2D, c->white);
+        glUniform1i(c->video_u.sprite_flame, 1);
+        glUniform3f(c->video_u.sprite_tint, 0.95f * glow, 0.56f * glow, 0.24f * glow);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+        room_sprite_quad(placement_field,world_field,uv_field,room,halo,halo_uv);
+
+        glBindTexture(GL_TEXTURE_2D, c->flames.texture);
+        glUniform1i(c->video_u.sprite_flame, 0);
+        glUniform3f(c->video_u.sprite_tint, 1.0f, 1.0f, 1.0f);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
         const float world[16] = {
             right[0]*hw,right[1]*hw,right[2]*hw,0, up[0]*hh,up[1]*hh,up[2]*hh,0, 0,0,1,0,
             origin[0]+right[0]*cx+up[0]*cy, origin[1]+right[1]*cx+up[1]*cy, origin[2]+right[2]*cx+up[2]*cy,1,
@@ -4365,6 +4391,7 @@ static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s
             (frame / FLAME_COLUMNS * FLAME_TILE_H + 2.5f) / th};
         room_sprite_quad(placement_field,world_field,uv_field,room,world,uv);
     }
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
 }
@@ -5021,7 +5048,7 @@ static void title_menu(rfx_render_ctx_t *c,const rfx_hud_state_t *h)
     LABEL(262,649,15.f/(7.f*1.45f),"A / Enter   Select");
 }
 
-static void phase_banner(rfx_render_ctx_t *c,const rfx_hud_state_t *h,uint8_t player_hand,bool femme_reaction)
+static void phase_banner(rfx_render_ctx_t *c,const rfx_hud_state_t *h,uint8_t player_hand,bool femme_reaction,bool is_draw)
 {
     static const char *const outcomes[]={"MATCH OVER","VICTORY","OVERKILL WIN!",
         "DEFEAT","OVERKILL LOSS!","SELF POLLUTION"};
@@ -5052,6 +5079,10 @@ static void phase_banner(rfx_render_ctx_t *c,const rfx_hud_state_t *h,uint8_t pl
         prompt = german ? "FEMME IST DRAN" : "FEMME TURN";
         break;
     case RFX_PHASE_MATCH_OVER:
+        if (is_draw) {
+            prompt = german ? "UNENTSCHIEDEN - RUNDE NEU" : "DRAW - REPLAY ROUND";
+            break;
+        }
         snprintf(message,sizeof message,"%s - [ENTER] CONTINUE",outcomes[h->match_outcome<=5 ? h->match_outcome : 0]);
         prompt=message;
         break;
@@ -5789,10 +5820,11 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
     const bool femme_idle = is_femme_idle_clip(h);
     const bool duel_cutscene = femme_reaction || h->active_reel_id == 7 ||
         (h->active_reel_id == 0 && !femme_idle && h->active_clip_id >= 4 && h->active_clip_id <= 33);
-    const bool defeat_pose = h->match_phase == RFX_PHASE_MATCH_OVER && !player_hand &&
+    const bool is_draw = rfx_match_is_draw(s,h);
+    const bool result_pose = h->match_phase == RFX_PHASE_MATCH_OVER && !player_hand &&
         !femme_reaction && h->active_reel_id == 7 &&
-        (h->active_clip_id == 512 || h->active_clip_id == 524);
-    if (!h->pvp_connected_mask && (player_hand || (duel_cutscene && !defeat_pose))) {
+        (is_draw ? h->active_clip_id == 525 : (h->active_clip_id == 512 || h->active_clip_id == 524));
+    if (!h->pvp_connected_mask && (player_hand || (duel_cutscene && !result_pose))) {
         unsigned n = h->tray_count ? h->tray_count : s->tray_count;
         if (n > RFX_MAX_TRAY_SLOTS) n = RFX_MAX_TRAY_SLOTS;
         unsigned cursor = n && h->cursor_slot >= n ? n - 1 : h->cursor_slot;
@@ -5903,7 +5935,7 @@ static void tabletop(rfx_render_ctx_t *c,const rfx_render_state_t *s,const rfx_h
         draw_centered_text(c,1,112,coin_y + 32.f,34,1,.94f,.75f,text);
         duel_help_badge(c,224,coin_y - 2.f);
     }
-    if (show_banner) phase_banner(c,h,player_hand,femme_reaction);
+    if (show_banner) phase_banner(c,h,player_hand,femme_reaction,is_draw);
     if (h->active_bluff_emote!=RFX_BLUFF_NONE && h->active_bluff_emote<=RFX_BLUFF_FLUSTERED) {
         if (styled) {
             panel(992,326,248,40);
@@ -8399,6 +8431,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
                       uint8_t player_hand, uint8_t subtitle, const rfx_video_frame_t *frame, float time_sec)
 {
     if (!c || !c->gl_ready || !s) return;
+    c->ui_time = time_sec;
     if (s->scene_mode != RFX_SCENE_TABLETOP || !h) {
         c->prep_prev_phase = RFX_PHASE_LINEUP_AND_CHANGE;
         c->prep_card_count = 0;

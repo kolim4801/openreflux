@@ -27,7 +27,7 @@
 #define BATTLE_STEM_END UINT32_C(0x10700)
 #define REACTION_VOICE_BASE UINT32_C(0x30000)
 #define EXTRA_SFX_BASE UINT32_C(0x80001)
-#define EXTRA_SFX_COUNT 42u
+#define EXTRA_SFX_COUNT 45u
 #define BANTER_MAX_LINES 1024u
 #define PI_F 3.14159265358979323846f
 
@@ -47,7 +47,8 @@ enum extra_sfx {
     SFX_FOOTSTEP_BAR_L = 27, SFX_FOOTSTEP_TOILET_L = 29,
     SFX_PLAYER_LIMIT = 31, SFX_PLAYER_VOMIT, SFX_EXTINGUISH_LIFE, SFX_TRICK_IGNITE,
     SFX_TRICK_SHATTER, SFX_TRICK_BLESSING, SFX_TRICK_SPIRYTUS, SFX_TRICK_WATER,
-    SFX_TRICK_MADNESSBELL_FAIL = 39, SFX_COINTOSS_DECIDED = 40, SFX_TRICK_CARD_SERVE = 41
+    SFX_TRICK_MADNESSBELL_FAIL = 39, SFX_COINTOSS_DECIDED = 40, SFX_TRICK_CARD_SERVE = 41,
+    SFX_LEVEL4_OVERKILL_PUKE = 43, SFX_BLACKOUT = 44, SFX_PLAYER_VOMIT_TOILET = 45
 };
 
 struct pcm_effect {
@@ -158,7 +159,7 @@ struct rfx_audio_ctx {
     uint32_t banter_rng;
     uint16_t banter_voice_id, banter_last_voice, prev_sfx_mask;
     bool banter_initialized, pending_bar_greeting;
-    bool pending_duel_win;
+    bool pending_duel_win, pending_duel_draw;
     uint8_t prev_painting_line;
     uint8_t prev_scene, prev_phase, prev_tray_count, prev_hand_count, prev_menu_page, prev_cutin_pulse;
     uint8_t prev_lineup[RFX_MAX_TRAY_SLOTS], prev_hand_cards[RFX_MAX_HAND_CARDS];
@@ -588,6 +589,7 @@ static bool mount_pak_locked(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->banter_initialized = false;
     ctx->pending_bar_greeting = false;
     ctx->pending_duel_win = false;
+    ctx->pending_duel_draw = false;
     ctx->idle_silence_sec = 0.0;
     ctx->dump_accum_frames = 0.0;
     ctx->banter_last_voice = 0;
@@ -1005,6 +1007,7 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
     const bool tabletop = state->scene_mode == RFX_SCENE_TABLETOP;
     const bool entering = tabletop && (!ctx->banter_initialized || ctx->prev_scene != RFX_SCENE_TABLETOP);
     const bool phase_changed = phase != ctx->prev_phase;
+    const bool is_draw = rfx_match_is_draw(state, hud);
     const uint16_t edges = hud->sfx_event_mask & ~ctx->prev_sfx_mask;
     const uint8_t tray_count = hud->tray_count > RFX_MAX_TRAY_SLOTS ? RFX_MAX_TRAY_SLOTS : hud->tray_count;
     const uint8_t hand_count = hud->hand_count > RFX_MAX_HAND_CARDS ? RFX_MAX_HAND_CARDS : hud->hand_count;
@@ -1030,6 +1033,8 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
             play_extra(ctx, SFX_DOOR_BELL);
             play_extra(ctx, SFX_CLICK_IMPORTANT);
         }
+        if (!same_scene && scene == RFX_SCENE_RESTROOM3D && ctx->prev_scene == RFX_SCENE_TABLETOP)
+            play_extra(ctx, SFX_PLAYER_VOMIT_TOILET);
         if (tabletop) {
             if (!same_scene) {
                 play_extra(ctx, SFX_SIT_DOWN);
@@ -1069,8 +1074,14 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
             if (edges & RFX_SFX_CARD) play_extra(ctx, SFX_CLICK_HAND);
             if (edges & RFX_SFX_LOSS) {
                 play_extra(ctx, SFX_PLAYER_LIMIT);
-                play_extra(ctx, SFX_PLAYER_VOMIT);
+                if (!is_draw) {
+                    play_extra(ctx, SFX_PLAYER_VOMIT);
+                    play_extra(ctx, SFX_BLACKOUT);
+                }
             }
+            if ((edges & RFX_SFX_WIN) && hud->story_level >= 4 &&
+                state->femme_intox >= state->femme_max_intox + 5)
+                play_extra(ctx, SFX_LEVEL4_OVERKILL_PUKE);
             if (!same_scene || ux->active_vfx_kind != ctx->prev_vfx_kind ||
                 (ux->active_vfx_frame == 0 && ctx->prev_vfx_frame != 0)) {
                 if (ux->active_vfx_kind == 6) play_extra(ctx, SFX_TRICK_WATER);
@@ -1140,6 +1151,10 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
         ctx->pending_duel_win = false;
     if (tabletop && (edges & RFX_SFX_WIN) && (speech || ctx->banter_voice_id || paused))
         ctx->pending_duel_win = true;
+    if (!tabletop || !is_draw)
+        ctx->pending_duel_draw = false;
+    else if (phase_changed || (edges & RFX_SFX_LOSS))
+        ctx->pending_duel_draw = true;
 
     if (speech || ctx->banter_voice_id || !battle || paused || phase_changed)
         ctx->idle_silence_sec = 0.0;
@@ -1210,9 +1225,9 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
             sub_id = hud->active_rule_id;
         }
         if (!event && (edges & RFX_SFX_WIN)) event = DUEL_WIN;
+        if (!event && ctx->pending_duel_draw) event = DUEL_DRAW;
         if (!event && (edges & RFX_SFX_LOSS)) event = DUEL_LOSE;
-        if (!event && phase_changed && phase == RFX_PHASE_MATCH_OVER &&
-            !((hud->sfx_event_mask | edges) & (RFX_SFX_WIN | RFX_SFX_LOSS))) event = DUEL_DRAW;
+        if (event == DUEL_DRAW) ctx->pending_duel_draw = false;
         if (!event && ctx->pending_duel_win && !ctx->banter_voice_id && !paused)
             event = DUEL_WIN;
         if (event == DUEL_WIN) ctx->pending_duel_win = false;

@@ -122,7 +122,15 @@ internal static class BattleBanter
                 {
                     string voiceKey = row.Key.StartsWith("SYS_SETTINGS_", StringComparison.Ordinal) &&
                         row.Key.EndsWith("_TEXT", StringComparison.Ordinal) ? row.Key[..^5] : row.Key;
-                    string pcm = OriginalAudio.DecodePcm(provider, "Voice", voiceKey, work, 1);
+                    string pcm;
+                    if (voiceKey.StartsWith("BATTLE_TRICK_PUKEYKISS_", StringComparison.Ordinal))
+                    {
+                        try { pcm = OriginalAudio.DecodePcm(provider, "SE", voiceKey, work, 1); }
+                        catch (Exception ex) when (ex is KeyNotFoundException || OriginalAudio.ReadFailure(ex))
+                        { pcm = OriginalAudio.DecodePcm(provider, "Voice", voiceKey, work, 1); }
+                    }
+                    else
+                        pcm = OriginalAudio.DecodePcm(provider, "Voice", voiceKey, work, 1);
                     if (!HasSignal(pcm)) continue;
                     voices.Add(pcm);
                     rows.Add(row);

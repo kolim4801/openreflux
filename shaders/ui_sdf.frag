@@ -7,6 +7,7 @@ flat in vec2 v_size;
 flat in vec4 v_params;
 uniform sampler2D u_glyph;
 uniform sampler2D u_duel_fg;
+uniform float u_time;
 out vec4 frag_color;
 
 // Modes: 0 filled rounded rectangle, 1 outline/glow, 2 bitmap glyph,
@@ -32,8 +33,11 @@ void main() {
         vec2 pixel = v_params.xy * 128.0 + mix(vec2(0.5), vec2(127.5), v_uv);
         vec4 tex = texture(u_glyph, pixel / vec2(textureSize(u_glyph, 0)));
         vec3 col = tex.rgb;
+        float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
+        float cycle = fract(u_time * 0.21 + v_params.x * 0.17 + v_params.y * 0.09);
+        float diag = (v_uv.x * 0.85 + v_uv.y * 0.55) - (cycle * 3.4 - 0.6);
+        float glint = exp(-diag * diag * 72.0) * smoothstep(0.16, 0.58, lum) * (1.0 - 0.40 * v_uv.y);
         if (v_params.z > 0.5 && v_params.z < 1.5) {
-            float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
             col = pow(max(tex.rgb, vec3(0.0)), vec3(0.81)) * vec3(1.02, 0.94, 0.94);
             float top_light = mix(1.0, 0.78, v_uv.y);
             col += vec3(0.24, 0.14, 0.19) * top_light;
@@ -41,15 +45,16 @@ void main() {
             col += vec3(0.26, 0.06, 0.18) * edge_sheen;
             float spec = smoothstep(0.18, 0.65, lum) * (1.0 - 0.30 * v_uv.y);
             col += vec3(0.12, 0.085, 0.095) * spec;
+            col += vec3(0.16, 0.13, 0.15) * glint;
             col = col / (vec3(1.0) + max(col - vec3(0.84), vec3(0.0)) * 0.45);
         } else if (v_params.z >= 1.5) {
-            float lum = dot(tex.rgb, vec3(0.299, 0.587, 0.114));
             float pinkness = clamp(tex.r - tex.g, 0.0, 1.0);
             float rim = smoothstep(0.76, 0.95, lum) * (1.0 - 0.25 * v_uv.y);
             col = pow(max(tex.rgb, vec3(0.0)), vec3(0.84)) * vec3(1.28, 0.95, 1.10);
             col += vec3(0.36, 0.04, 0.18) * pinkness + vec3(0.24, 0.21, 0.23) * rim;
             float meniscus = smoothstep(0.62, 0.88, lum) * (1.0 - smoothstep(0.22, 0.45, v_uv.y));
             col += vec3(0.22, 0.14, 0.18) * meniscus;
+            col += vec3(0.20, 0.17, 0.21) * glint;
             col = clamp(col, 0.0, 1.0);
         }
         frag_color = vec4(col, tex.a) * v_color;

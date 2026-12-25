@@ -165,7 +165,7 @@ package body OpenReflux.Match is
 
    procedure End_Match (State : in out Match_State; Outcome : Match_Outcome) is
    begin
-      if Outcome in Outcome_Player_Win | Outcome_Player_Overkill_Win then
+      if Outcome in Outcome_Player_Win | Outcome_Player_Overkill_Win | Outcome_Draw then
          declare
             Reward : Natural := (State.Player_Intox + State.Femme_Intox) * 2;
             Miser_Mult : constant Positive := (if State.Config.Next_Round_Miser then 2 else 1);
@@ -189,24 +189,29 @@ package body OpenReflux.Match is
    end End_Match;
 
    procedure Resolve_KO (State : in out Match_State) is
+      Player_Overkill : constant Boolean := State.Player_Intox >= State.Player_Max + Overkill_Offset;
+      Femme_Overkill : constant Boolean := State.Femme_Intox >= State.Femme_Max + Overkill_Offset;
+      Player_Bust, Femme_Bust : Boolean;
    begin
-      if State.Player_Intox >= State.Player_Max + Overkill_Offset then
+      if not Player_Overkill and then State.Player_Intox >= State.Player_Max and then State.Iron_Stomach_Ready then
+         State.Iron_Stomach_Ready := False;
+         State.Player_Intox := Intox_Value'Max (0, State.Player_Max - 1);
+      end if;
+      if not Femme_Overkill and then State.Femme_Intox >= State.Femme_Max and then Has_Rule (State, Rule_Last_Call) then
+         State.Femme_Intox := Intox_Value'Max (0, State.Femme_Max - 6);
+      end if;
+      Player_Bust := State.Player_Intox >= State.Player_Max;
+      Femme_Bust := State.Femme_Intox >= State.Femme_Max;
+      if Player_Bust and then Femme_Bust then
+         End_Match (State, Outcome_Draw);
+      elsif Player_Overkill then
          End_Match (State, Outcome_Player_Overkill_Loss);
-      elsif State.Femme_Intox >= State.Femme_Max + Overkill_Offset then
+      elsif Femme_Overkill then
          End_Match (State, Outcome_Player_Overkill_Win);
-      elsif State.Player_Intox >= State.Player_Max then
-         if State.Iron_Stomach_Ready then
-            State.Iron_Stomach_Ready := False;
-            State.Player_Intox := Intox_Value'Max (0, State.Player_Max - 1);
-         else
-            End_Match (State, Outcome_Player_Loss);
-         end if;
-      elsif State.Femme_Intox >= State.Femme_Max then
-         if Has_Rule (State, Rule_Last_Call) then
-            State.Femme_Intox := Intox_Value'Max (0, State.Femme_Max - 6);
-         else
-            End_Match (State, Outcome_Player_Win);
-         end if;
+      elsif Player_Bust then
+         End_Match (State, Outcome_Player_Loss);
+      elsif Femme_Bust then
+         End_Match (State, Outcome_Player_Win);
       end if;
    end Resolve_KO;
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.6]
+
+2026-12-25
+
+- Parallel CMake builds make `reflux_sim` and `test_femme_chooser` wait for the `openreflux_ada` gprbuild dependency.
+- `--help` and `-h` print usage to stdout and exit `0`; invalid flags print to stderr and exit `1`.
+- KMSDRM `720p` and native modes automatically disable bloom to avoid Mali-G31 Panfrost GPU timeouts.
+- `One_Shot_Exact` trick animations play in full, including `Pukey Kiss`. `Cancel` skips any trick clip; `Confirm` skips `Pukey Kiss` while still advancing short trick cards.
+- Simultaneous-bust `CS_Battle_Draw` awards coins, gives non-overkill `Iron Stomach` and `Last Call` priority, plays the Femme puke one-shot and exhausted standby clip `525` when present, and triggers `BATTLE_DRAW` voice banter. The draw banner reads `DRAW - REPLAY ROUND` / `UNENTSCHIEDEN - RUNDE NEU`; replay starts at Turn 1 with candles and round progress preserved.
+- Bar candles cast gently flickering amber halos over the cached room. Restroom candle lighting adds a second flicker harmonic.
+- Animated specular glints sweep across tabletop shot glasses and shelf bottles.
+- Match coverage exercises simultaneous busts, draw coin rewards, and saves by Iron Stomach or Last Call.
+- RefluxPack 0.1.6 adds three optional Femme clips and three extra SFX. Packs generated with RefluxPack 0.1.5 remain compatible.
+
 ## v0.2.5
 
 2026-12-25

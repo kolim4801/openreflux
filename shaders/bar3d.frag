@@ -345,7 +345,8 @@ void main() {
                     for (int i = 0; i < u_restroom_candles; ++i) {
                         vec3 off = v_pos - vec3((float(i) - 1.0) * 0.27, i == 1 ? 2.68 : 2.56, -2.50);
                         illumination += exp(-2.8 * dot(off, off)) * vec3(0.14, 0.08, 0.04)
-                                      * (0.78 + 0.22 * sin(u_time * 7.3 + float(i) * 2.4));
+                                      * (0.78 + 0.15 * sin(u_time * 7.3 + float(i) * 2.4)
+                                              + 0.09 * sin(u_time * 13.1 + float(i) * 4.1));
                     }
                 } else
 #endif
@@ -417,7 +418,8 @@ void main() {
         for (int i = 0; i < u_restroom_candles; ++i) {
             vec3 offset = v_pos - vec3((float(i) - 1.0) * 0.27, i == 1 ? 2.68 : 2.56, -2.50);
             candle += exp(-1.9 * dot(offset, offset)) *
-                      (0.78 + 0.22 * sin(u_time * 7.3 + float(i) * 2.4));
+                      (0.78 + 0.15 * sin(u_time * 7.3 + float(i) * 2.4)
+                            + 0.09 * sin(u_time * 13.1 + float(i) * 4.1));
         }
         vec3 lighting = vec3(0.085, 0.080, 0.185) + vec3(0.16, 0.09, 0.04) * candle;
         bool left_wall = !horizontal && side_wall && v_pos.x < -1.85;
