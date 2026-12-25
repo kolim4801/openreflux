@@ -62,6 +62,10 @@ in vec2 v_uv;
 out vec4 frag_color;
 
 #ifndef RFX_VIDEO_KEYED_OVERLAY
+float ign_dither(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5;
+}
+
 vec3 pandemonium_backdrop(vec2 uv, float t) {
     float folds = 0.5 + 0.5 * cos(uv.x * 50.0);
     float arches = pow(max(0.0, cos(uv.x * 18.0)), 12.0);
@@ -230,16 +234,13 @@ void main() {
             float danger = smoothstep(0.55, 1.38, radius2) * (0.26 + 0.12 * sin(u_time * 5.0)) * clamp(u_rim_glow, 0.0, 1.0);
             backdrop = mix(backdrop, vec3(0.36, 0.015, 0.045), danger);
         }
-        frag_color = vec4(backdrop, 1.0);
+        frag_color = vec4(clamp(backdrop + ign_dither(gl_FragCoord.xy) / 255.0, 0.0, 1.0), 1.0);
         return;
     }
 #endif
 #ifndef RFX_VIDEO_BACKDROP_ONLY
     // Frame the performer independently of the backdrop effects.
     vec2 foreground_uv = (v_uv - 0.5 - u_foreground_offset) / u_foreground_scale + 0.5;
-    if (u_keyed_overlay &&
-        (foreground_uv.x < 0.0 || foreground_uv.x > 1.0 || foreground_uv.y < 0.0 || foreground_uv.y > 1.0))
-        discard;
     vec2 sample_uv = foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw;
     float m_w = 0.0;
     if (u_story_stage >= 4 && !u_mosaic_off && !u_place_in_room && !u_plain_video) {
@@ -254,6 +255,15 @@ void main() {
         vec4 mosaic = sample_video_rgb(m_uv * u_video_uv_rect.xy + u_video_uv_rect.zw);
         texel = m_w < 0.999 ? mix(texel, mosaic, m_w) : mosaic;
     }
+    vec3 foreground = texel.rgb;
+    float rb = max(foreground.r, foreground.b);
+    float green_diff = foreground.g - rb;
+    float key = smoothstep(0.12, 0.32, green_diff) * smoothstep(0.26, 0.48, foreground.g);
+    // Evaluate the derivative before the foreground bounds and key discards.
+    float k_aa = max(fwidth(key), 0.02);
+    if (u_keyed_overlay &&
+        (foreground_uv.x < 0.0 || foreground_uv.x > 1.0 || foreground_uv.y < 0.0 || foreground_uv.y > 1.0))
+        discard;
     if (u_plain_video) {
         frag_color = vec4(texel.rgb, 1.0);
         return;
@@ -275,13 +285,11 @@ void main() {
         return;
     }
 #endif
-    vec3 foreground = texel.rgb;
-    float rb = max(foreground.r, foreground.b);
-    float green_diff = foreground.g - rb;
-    float key = smoothstep(0.12, 0.32, green_diff) * smoothstep(0.26, 0.48, foreground.g);
     float spill = smoothstep(0.02, 0.20, green_diff);
-    foreground.g = min(foreground.g, mix(foreground.g, rb, spill));
-    foreground.rb += vec2(0.06, 0.05) * spill * (1.0 - key);
+    float new_g = min(foreground.g, mix(foreground.g, rb, spill));
+    float g_drop = foreground.g - new_g;
+    foreground.g = new_g;
+    foreground.rb += vec2(0.06, 0.05) * spill * (1.0 - key) + vec2(0.22, 0.18) * g_drop * (1.0 - key);
     float edge = key * (1.0 - key) * 4.0;
     float lum = dot(foreground, vec3(0.299, 0.587, 0.114));
     float hair_rim = smoothstep(0.72, 0.96, lum);
@@ -291,7 +299,8 @@ void main() {
         if (key >= 0.999) discard;
         if (u_keyed_overlay && !u_place_in_room)
             foreground = grade_level_fam(foreground, u_story_stage, v_uv, u_time);
-        frag_color = vec4(foreground, 1.0 - key);
+        float alpha = 1.0 - smoothstep(0.0, 1.0, clamp((key - 0.5) / max(1.0 - 0.5 * k_aa, 0.5) + 0.5, 0.0, 1.0));
+        frag_color = vec4(foreground, alpha);
         return;
     }
 
@@ -303,7 +312,7 @@ void main() {
         float danger = smoothstep(0.55, 1.38, radius2) * (0.26 + 0.12 * sin(u_time * 5.0)) * clamp(u_rim_glow, 0.0, 1.0);
         color = mix(color, vec3(0.36, 0.015, 0.045), danger);
     }
-    frag_color = vec4(color, 1.0);
+    frag_color = vec4(clamp(color + ign_dither(gl_FragCoord.xy) / 255.0, 0.0, 1.0), 1.0);
 #endif
 #endif
 }

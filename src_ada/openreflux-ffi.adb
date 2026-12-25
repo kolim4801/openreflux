@@ -2462,9 +2462,7 @@ package body OpenReflux.FFI is
          E.Femme_Reaction_Turbo := Turbo;
          E.Femme_Reaction_Left := E.Femme_Reaction_Length -
            (if Turbo then E.Femme_Reaction_Outcome else 0);
-         if Cue.Clip_Id = Target_Clip and then
-           (E.Match.Femme_Drink_ABV <= 1 or else E.Match.Femme_Drink_ABV >= 5)
-         then
+         if Cue.Clip_Id = Target_Clip then
             E.Femme_Reaction_Voice := Pak.Find_Reaction_Voice
               (E.Pak, Cue.Clip_Id, Voice_Stage, E.Femme_Reaction_Length, E.Tick_Counter);
          end if;

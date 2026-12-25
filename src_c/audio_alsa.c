@@ -42,12 +42,12 @@ enum extra_sfx {
     SFX_BOTTLE_CHANGE = 1, SFX_RACK_DOWN, SFX_ROUND_START, SFX_CHALLENGE_BONUS,
     SFX_SWITCH_PHASE, SFX_FRAMEIN, SFX_FOCUS_HAND, SFX_CLICK_HAND, SFX_ROTATE_BOARD,
     SFX_JUDGE_BOTTLE_SLOTIN, SFX_NUMBER_UP = 12, SFX_NUMBER_DOWN, SFX_GAIN_COINS,
-    SFX_LOSE_COINS, SFX_LEVEL_UP, SFX_OPEN_MENU = 18, SFX_SWITCH_TAB,
+    SFX_LOSE_COINS, SFX_LEVEL_UP, SFX_OPEN_MENU = 18, SFX_SWITCH_TAB, SFX_OPEN_DIALOG = 20,
     SFX_DOOR_BELL = 22, SFX_CLICK_IMPORTANT, SFX_SIT_DOWN,
     SFX_FOOTSTEP_BAR_L = 27, SFX_FOOTSTEP_TOILET_L = 29,
     SFX_PLAYER_LIMIT = 31, SFX_PLAYER_VOMIT, SFX_EXTINGUISH_LIFE, SFX_TRICK_IGNITE,
     SFX_TRICK_SHATTER, SFX_TRICK_BLESSING, SFX_TRICK_SPIRYTUS, SFX_TRICK_WATER,
-    SFX_TRICK_CARD_SERVE = 41
+    SFX_TRICK_MADNESSBELL_FAIL = 39, SFX_COINTOSS_DECIDED = 40, SFX_TRICK_CARD_SERVE = 41
 };
 
 struct pcm_effect {
@@ -62,13 +62,16 @@ struct sfx_voice {
 };
 
 /* Stereo delay lengths in samples at 48 kHz. */
+#define ER_LEN 2048u
 static const unsigned room_comb_len[2][4] = {{1557, 1617, 1491, 1422}, {1580, 1640, 1514, 1445}};
 static const unsigned room_allpass_len[2][2] = {{225, 556}, {248, 579}};
 
 struct room_dsp {
     float comb[2][4][1640], allpass[2][2][579];
     float comb_filter[2][4];
+    float er_buf[2][ER_LEN];
     unsigned comb_pos[2][4], allpass_pos[2][2];
+    unsigned er_pos[2];
     unsigned silent[2];
 };
 
@@ -102,6 +105,8 @@ struct rfx_audio_ctx {
     _Atomic uint8_t scene_mode;
     _Atomic float drunk_pct;
     struct room_dsp room_sfx, room_voice;
+    float smooth_vb, smooth_vs, smooth_vv, smooth_reverb_wet;
+    bool smooth_init;
     _Atomic size_t atomic_cursor;
     _Atomic uint16_t atomic_banter_id;
     _Atomic uint8_t atomic_reaction_id;
@@ -153,6 +158,7 @@ struct rfx_audio_ctx {
     uint32_t banter_rng;
     uint16_t banter_voice_id, banter_last_voice, prev_sfx_mask;
     bool banter_initialized, pending_bar_greeting;
+    bool pending_duel_win;
     uint8_t prev_painting_line;
     uint8_t prev_scene, prev_phase, prev_tray_count, prev_hand_count, prev_menu_page, prev_cutin_pulse;
     uint8_t prev_lineup[RFX_MAX_TRAY_SLOTS], prev_hand_cards[RFX_MAX_HAND_CARDS];
@@ -186,7 +192,8 @@ static inline float flush_small(float sample_value)
 static float room_process(struct room_dsp *d, unsigned c, float input,
                           const struct room_params *params)
 {
-    if (fabsf(input) > 1e-6f)
+    const bool active = fabsf(input) > 1e-6f;
+    if (active)
         d->silent[c] = 0;
     else if (d->silent[c] >= 144000u)
         return 0.0f;
@@ -196,8 +203,19 @@ static float room_process(struct room_dsp *d, unsigned c, float input,
         memset(d->comb_filter[c], 0, sizeof(d->comb_filter[c]));
         memset(d->comb_pos[c], 0, sizeof(d->comb_pos[c]));
         memset(d->allpass_pos[c], 0, sizeof(d->allpass_pos[c]));
+        memset(d->er_buf[c], 0, sizeof(d->er_buf[c]));
+        d->er_pos[c] = 0;
         return 0.0f;
     }
+
+    unsigned er_pos = d->er_pos[c];
+    unsigned tap1 = c == 0 ? 528u : 816u;
+    unsigned tap2 = c == 0 ? 1104u : 1488u;
+    float er = 0.16f * d->er_buf[c][(er_pos + ER_LEN - tap1) % ER_LEN]
+             + 0.10f * d->er_buf[c][(er_pos + ER_LEN - tap2) % ER_LEN];
+    d->er_buf[c][er_pos] = active ? flush_small(input) : 0.0f;
+    d->er_pos[c] = (er_pos + 1u) % ER_LEN;
+    float comb_input = input + er * 0.45f;
 
     float wet = 0.0f;
     for (unsigned i = 0; i < 4; ++i) {
@@ -205,7 +223,7 @@ static float room_process(struct room_dsp *d, unsigned c, float input,
         float delayed = d->comb[c][i][pos];
         float filtered = delayed * (1.0f - params->damp) + d->comb_filter[c][i] * params->damp;
         d->comb_filter[c][i] = flush_small(filtered);
-        d->comb[c][i][pos] = flush_small(input + params->feedback * d->comb_filter[c][i]);
+        d->comb[c][i][pos] = flush_small(comb_input + params->feedback * d->comb_filter[c][i]);
         d->comb_pos[c][i] = pos + 1 == room_comb_len[c][i] ? 0 : pos + 1;
         wet += delayed;
     }
@@ -217,7 +235,7 @@ static float room_process(struct room_dsp *d, unsigned c, float input,
         d->allpass_pos[c][i] = pos + 1 == room_allpass_len[c][i] ? 0 : pos + 1;
         wet = output;
     }
-    return wet;
+    return wet + er;
 }
 
 static inline bool audio_device_open(const rfx_audio_ctx_t *ctx)
@@ -353,6 +371,8 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
 {
     if (!ctx) return false;
     memset(ctx, 0, sizeof(*ctx));
+    dsp_reset(&ctx->room_sfx);
+    dsp_reset(&ctx->room_voice);
     if (pthread_mutex_init(&ctx->lock, NULL) != 0) return false;
     if (pthread_cond_init(&ctx->decode_done, NULL) != 0) { pthread_mutex_destroy(&ctx->lock); return false; }
     if (pthread_cond_init(&ctx->bar_req, NULL) != 0) {
@@ -425,8 +445,6 @@ void rfx_audio_set_volumes(rfx_audio_ctx_t *ctx, uint8_t master, uint8_t bgm, ui
     atomic_store(&ctx->vol_bgm, (bgm > 100 ? 100 : bgm) / 100.0f);
     atomic_store(&ctx->vol_sfx, (sfx > 100 ? 100 : sfx) / 100.0f);
     atomic_store(&ctx->vol_voice, (voice > 100 ? 100 : voice) / 100.0f);
-    if (master == 0 || sfx == 0) dsp_reset(&ctx->room_sfx);
-    if (master == 0 || voice == 0) dsp_reset(&ctx->room_voice);
     pthread_mutex_unlock(&ctx->lock);
 }
 
@@ -435,10 +453,6 @@ void rfx_audio_set_enhanced(rfx_audio_ctx_t *ctx, bool enabled)
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
     atomic_store(&ctx->room_reverb, enabled);
-    if (!enabled) {
-        dsp_reset(&ctx->room_sfx);
-        dsp_reset(&ctx->room_voice);
-    }
     pthread_mutex_unlock(&ctx->lock);
 }
 
@@ -573,6 +587,7 @@ static bool mount_pak_locked(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->banter_count = ctx->banter_voice_count = 0;
     ctx->banter_initialized = false;
     ctx->pending_bar_greeting = false;
+    ctx->pending_duel_win = false;
     ctx->idle_silence_sec = 0.0;
     ctx->dump_accum_frames = 0.0;
     ctx->banter_last_voice = 0;
@@ -772,6 +787,7 @@ void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scen
         case RFX_CARD_CHECK: play_extra(ctx, SFX_TRICK_IGNITE); break;
         case RFX_CARD_BREAKTHROUGH: play_extra(ctx, SFX_TRICK_SHATTER); break;
         case RFX_CARD_DEMONS_BLESSING: play_extra(ctx, SFX_TRICK_BLESSING); break;
+        case RFX_CARD_BELL_OF_CONFUSION: play_extra(ctx, SFX_TRICK_MADNESSBELL_FAIL); break;
         }
     }
     if (scene->active) {
@@ -1059,6 +1075,8 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
                 (ux->active_vfx_frame == 0 && ctx->prev_vfx_frame != 0)) {
                 if (ux->active_vfx_kind == 6) play_extra(ctx, SFX_TRICK_WATER);
                 if (ux->active_vfx_kind == 7) play_extra(ctx, SFX_TRICK_SPIRYTUS);
+                if (ux->active_vfx_kind == 6 || ux->active_vfx_kind == 7)
+                    play_extra(ctx, SFX_COINTOSS_DECIDED);
             }
         }
         if (ctx->extra_init) {
@@ -1079,7 +1097,18 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
     }
     if (ctx->extra_init && menu->menu_page != RFX_MENU_CLOSED) {
         if (ctx->prev_menu_page == RFX_MENU_CLOSED) {
-            if (!rule_menu) play_extra(ctx, SFX_OPEN_MENU);
+            switch (menu->menu_page) {
+            case RFX_MENU_RULE_SUGGEST:
+            case RFX_MENU_QUIT:
+            case RFX_MENU_RETURN_TO_TITLE:
+            case RFX_MENU_SEARCH_OFFER:
+            case RFX_MENU_BAD_END_CHOICE:
+                play_extra(ctx, SFX_OPEN_DIALOG);
+                break;
+            default:
+                play_extra(ctx, SFX_OPEN_MENU);
+                break;
+            }
         } else if (menu->menu_cursor != ctx->prev_menu_cursor) {
             play_extra(ctx, SFX_SWITCH_TAB);
         }
@@ -1106,6 +1135,11 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
     const unsigned stage = hud->story_level < 1 ? 1 : hud->story_level > 5 ? 5 : hud->story_level;
     enum banter_event event = 0;
     uint8_t sub_id = 0;
+
+    if (!tabletop || entering)
+        ctx->pending_duel_win = false;
+    if (tabletop && (edges & RFX_SFX_WIN) && (speech || ctx->banter_voice_id || paused))
+        ctx->pending_duel_win = true;
 
     if (speech || ctx->banter_voice_id || !battle || paused || phase_changed)
         ctx->idle_silence_sec = 0.0;
@@ -1137,6 +1171,9 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
         event = SYS_PAUSE;
     else if (menu->menu_page == RFX_MENU_SETTINGS && ctx->prev_menu_page != RFX_MENU_SETTINGS)
         event = SYS_SETTINGS;
+    else if ((menu->menu_page == RFX_MENU_QUIT || menu->menu_page == RFX_MENU_RETURN_TO_TITLE) &&
+             ctx->prev_menu_page != menu->menu_page)
+        event = SYS_EXIT;
     else if (painting && hud->ui_cursor && (!same_scene || hud->ui_cursor != ctx->prev_painting_line)) {
         event = PAINTING_LINE;
         sub_id = hud->ui_cursor;
@@ -1155,9 +1192,8 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
             if (phase_changed) event = BOTTLE_WAIT;
             else if (tray_count != ctx->prev_tray_count ||
                      memcmp(ctx->prev_lineup, hud->tray_drink_ids, tray_count)) event = BOTTLE_CHANGE;
-        } else if (ctx->prev_phase == RFX_PHASE_LINEUP_AND_CHANGE) {
-            event = phase == RFX_PHASE_GLASS_PICK ? GLASS_WAIT :
-                phase == RFX_PHASE_PREP_CARDS ? TRICK_WAIT : BOTTLE_CONFIRM;
+        } else if (ctx->prev_phase == RFX_PHASE_LINEUP_AND_CHANGE && phase != RFX_PHASE_LINEUP_AND_CHANGE) {
+            event = BOTTLE_CONFIRM;
         } else if (phase_changed && phase == RFX_PHASE_PREP_CARDS) {
             event = TRICK_WAIT;
         }
@@ -1166,9 +1202,9 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
             if (sub_id || (edges & RFX_SFX_CARD)) event = TRICK_CARD;
         }
         if (!event && phase_changed && phase == RFX_PHASE_GLASS_PICK) event = GLASS_WAIT;
+        if (!event && (edges & RFX_SFX_CHEERS)) event = CHEERS;
         if (!event && ((ctx->prev_phase == RFX_PHASE_GLASS_PICK && phase == RFX_PHASE_RESOLUTION_AND_RULES) ||
                        (phase == RFX_PHASE_GLASS_PICK && (edges & RFX_SFX_GLASS)))) event = GLASS_SELECTED;
-        if (!event && (edges & RFX_SFX_CHEERS)) event = CHEERS;
         if (!event && rule_edge) {
             event = FAM_RULE;
             sub_id = hud->active_rule_id;
@@ -1177,6 +1213,9 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
         if (!event && (edges & RFX_SFX_LOSS)) event = DUEL_LOSE;
         if (!event && phase_changed && phase == RFX_PHASE_MATCH_OVER &&
             !((hud->sfx_event_mask | edges) & (RFX_SFX_WIN | RFX_SFX_LOSS))) event = DUEL_DRAW;
+        if (!event && ctx->pending_duel_win && !ctx->banter_voice_id && !paused)
+            event = DUEL_WIN;
+        if (event == DUEL_WIN) ctx->pending_duel_win = false;
         if (!event && !ctx->banter_voice_id && !paused && menu->menu_page == RFX_MENU_CLOSED &&
             (phase == RFX_PHASE_LINEUP_AND_CHANGE || phase == RFX_PHASE_PREP_CARDS ||
              phase == RFX_PHASE_GLASS_PICK) && dt_sec > 0.0) {
@@ -1290,14 +1329,25 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
     const uint8_t *pcm_data = freeze_narrative ? NULL : ctx->music;
     if (!freeze_narrative && turbo != ctx->turbo) { ctx->turbo = turbo; ctx->ws_ready = false; ctx->ws_pos = WS_HOP; }
     const bool enhanced = atomic_load(&ctx->room_reverb);
+    const float target_wet = enhanced ? 1.0f : 0.0f;
+    if (!ctx->smooth_init) {
+        ctx->smooth_vb = vb;
+        ctx->smooth_vs = vs;
+        ctx->smooth_vv = vv;
+        ctx->smooth_reverb_wet = target_wet;
+        ctx->smooth_init = true;
+    }
+
     const struct room_params *room = NULL;
+    uint8_t scene = atomic_load(&ctx->scene_mode);
+    if ((enhanced || ctx->smooth_reverb_wet > 0.0f) &&
+        scene < sizeof(room_presets) / sizeof(room_presets[0]) && room_presets[scene].sfx_wet > 0.0f)
+        room = &room_presets[scene];
+
     float eff_muffle = muffle;
     float pan_gain[2] = {1.0f, 1.0f};
     if (enhanced) {
         eff_muffle = fminf(1.0f, muffle + 0.38f * atomic_load(&ctx->drunk_pct));
-        uint8_t scene = atomic_load(&ctx->scene_mode);
-        if (scene < sizeof(room_presets) / sizeof(room_presets[0]) && room_presets[scene].sfx_wet > 0.0f)
-            room = &room_presets[scene];
         if (scene == RFX_SCENE_TABLETOP) {
             uint8_t slot = atomic_load(&ctx->pan_slot);
             float pan = slot == 0 ? -0.35f : slot == 2 ? 0.35f : 0.0f;
@@ -1312,6 +1362,25 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
     float b0 = (1.0f - cosine) * 0.5f * inv, b1 = 2.0f * b0;
     float a1 = -2.0f * cosine * inv, a2 = (1.0f - alpha) * inv;
         for (unsigned i = 0; i < chunk_frames; ++i) {
+            ctx->smooth_vb += (vb - ctx->smooth_vb) * 0.002f;
+            ctx->smooth_vs += (vs - ctx->smooth_vs) * 0.002f;
+            ctx->smooth_vv += (vv - ctx->smooth_vv) * 0.002f;
+            ctx->smooth_reverb_wet += (target_wet - ctx->smooth_reverb_wet) * 0.002f;
+            /* Clear muted tails once their gains have faded to silence. */
+            if (vb == 0.0f && ctx->smooth_vb < 1e-4f) ctx->smooth_vb = 0.0f;
+            if (vs == 0.0f && ctx->smooth_vs > 0.0f && ctx->smooth_vs < 1e-4f) {
+                ctx->smooth_vs = 0.0f;
+                dsp_reset(&ctx->room_sfx);
+            }
+            if (vv == 0.0f && ctx->smooth_vv > 0.0f && ctx->smooth_vv < 1e-4f) {
+                ctx->smooth_vv = 0.0f;
+                dsp_reset(&ctx->room_voice);
+            }
+            if (target_wet == 0.0f && ctx->smooth_reverb_wet > 0.0f && ctx->smooth_reverb_wet < 1e-4f) {
+                ctx->smooth_reverb_wet = 0.0f;
+                dsp_reset(&ctx->room_sfx);
+                dsp_reset(&ctx->room_voice);
+            }
             if (pcm_data && turbo && ctx->ws_pos == WS_HOP) wsola_next(ctx, pcm_data);
             float effects[2] = {0.0f, 0.0f};
             for (unsigned v = 0; v < sizeof(ctx->voices) / sizeof(ctx->voices[0]); ++v) {
@@ -1358,28 +1427,27 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
                     y = b0 * x + b1 * ctx->x1[c] + b0 * ctx->x2[c] - a1 * ctx->y1[c] - a2 * ctx->y2[c];
                     ctx->x2[c] = ctx->x1[c]; ctx->x1[c] = x;
                     ctx->y2[c] = ctx->y1[c]; ctx->y1[c] = y;
-                    y *= (1.0f - ctx->reaction_duck) * vb;
+                    y *= (1.0f - ctx->reaction_duck) * ctx->smooth_vb;
                 }
                 if (enhanced) effects[c] *= pan_gain[c];
-                y += effects[c] * (0.28f * 32767.0f) * vs;
-                y += 0.8f * speech * vv;
+                y += effects[c] * (0.28f * 32767.0f) * ctx->smooth_vs;
+                y += 0.8f * speech * ctx->smooth_vv;
                 float reaction = 0.0f;
                 if (reaction_active) {
                     reaction = sample(ctx->reaction.data, ctx->reaction.frames, ctx->reaction_cursor, c);
-                    y += 0.8f * reaction * vv;
+                    y += 0.8f * reaction * ctx->smooth_vv;
                 }
-                if (room) {
-                    float speech_total = speech + reaction;
-                    float sfx_in = effects[c] * (0.28f * 32767.0f) * room->sfx_wet;
-                    float voice_in = 0.8f * speech_total * room->voice_wet;
-                    if (vs != 0.0f) y += room_process(&ctx->room_sfx, c, sfx_in, room) * vs;
-                    if (vv != 0.0f) y += room_process(&ctx->room_voice, c, voice_in, room) * vv;
+                if (room && ctx->smooth_reverb_wet > 0.0f) {
+                    float sfx_in = enhanced ? effects[c] * (0.28f * 32767.0f) * room->sfx_wet : 0.0f;
+                    float voice_in = enhanced ? 0.8f * (speech + reaction) * room->voice_wet : 0.0f;
+                    if (ctx->smooth_vs > 0.0f)
+                        y += room_process(&ctx->room_sfx, c, sfx_in, room) * ctx->smooth_vs * ctx->smooth_reverb_wet;
+                    if (ctx->smooth_vv > 0.0f)
+                        y += room_process(&ctx->room_voice, c, voice_in, room) * ctx->smooth_vv * ctx->smooth_reverb_wet;
                 }
-                if (enhanced) {
-                    const float knee = 0.82f * 32767.0f, room_left = 32767.0f - knee;
-                    if (fabsf(y) > knee)
-                        y = copysignf(knee + room_left * tanhf((fabsf(y) - knee) / room_left), y);
-                }
+                const float knee = 0.82f * 32767.0f, room_left = 32767.0f - knee;
+                if (fabsf(y) > knee)
+                    y = copysignf(knee + room_left * tanhf((fabsf(y) - knee) / room_left), y);
                 if (y > 32767.0f) y = 32767.0f;
                 if (y < -32768.0f) y = -32768.0f;
                 out[i * 2u + c] = (int16_t)y;
@@ -1399,7 +1467,8 @@ void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
     if (!isfinite(muffle) || muffle < 0.0f) muffle = 0.0f;
     if (muffle > 1.0f) muffle = 1.0f;
     pthread_mutex_lock(&ctx->lock);
-    if (atomic_load(&ctx->room_reverb) && atomic_load(&ctx->scene_mode) != state->scene_mode) {
+    if ((atomic_load(&ctx->room_reverb) || ctx->smooth_reverb_wet > 0.0f) &&
+        atomic_load(&ctx->scene_mode) != state->scene_mode) {
         dsp_reset(&ctx->room_sfx);
         dsp_reset(&ctx->room_voice);
     }

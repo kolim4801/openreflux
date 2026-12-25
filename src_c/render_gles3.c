@@ -195,6 +195,7 @@ struct bar_bloom {
 
 struct bar_framebuffer {
     GLuint fbo, color, depth;
+    GLuint color_tex;
     GLint width, height, samples;
     GLenum color_fmt, depth_fmt;
     GLuint blit_draw_fbo;
@@ -1379,6 +1380,7 @@ static void release_bar_framebuffer(struct bar_framebuffer *target)
 {
     if (target->fbo) glDeleteFramebuffers(1, &target->fbo);
     if (target->color) glDeleteRenderbuffers(1, &target->color);
+    if (target->color_tex) glDeleteTextures(1, &target->color_tex);
     if (target->depth) glDeleteRenderbuffers(1, &target->depth);
     *target = (struct bar_framebuffer){0};
 }
@@ -1964,7 +1966,7 @@ static bool mount_bar_rabbits(rfx_render_ctx_t *c,const uint8_t *data,uint64_t s
     }
     c->rabbits.mask = 0x9f;
     if (c->gl_ready &&
-        !upload_etc2(c, &c->rabbits.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header,false)) return false;
+        !upload_etc2(c, &c->rabbits.texture,(GLsizei)width,(GLsizei)height,(GLsizei)(size - header),data + header,true)) return false;
     return true;
 }
 
@@ -2044,7 +2046,7 @@ static bool mount_standing_actor(rfx_render_ctx_t *c, const uint8_t *data, size_
           actor->alpha_clip > 0 && actor->alpha_clip < 1.0f))
         return false;
     if (c->gl_ready) {
-        if (!upload_etc2(c, &actor->texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 28, false)) return false;
+        if (!upload_etc2(c, &actor->texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 28, true)) return false;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (glGetError() != GL_NO_ERROR) return false;
@@ -2076,7 +2078,7 @@ static bool mount_prologue_wave(rfx_render_ctx_t *c, const uint8_t *data, uint64
         c->wave.up[i] = up;
     }
     if (c->gl_ready) {
-        if (!upload_etc2(c, &c->wave.texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 104, false)) return false;
+        if (!upload_etc2(c, &c->wave.texture, (GLsizei)width, (GLsizei)height, (GLsizei)bytes, data + 104, true)) return false;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (glGetError() != GL_NO_ERROR) return false;
@@ -3581,7 +3583,7 @@ static void draw_bar_bloom(rfx_render_ctx_t *c, const rfx_render_state_t *s, flo
 static void draw_bar_flames_mvp(rfx_render_ctx_t *c, const rfx_render_state_t *s,
                                const float room[16], float time);
 static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GLint height,
-                                 GLenum color_fmt, GLenum depth_fmt, GLint samples);
+                                 GLenum color_fmt, GLenum depth_fmt, GLint samples, bool use_tex_color);
 #if !defined(RFX_BACKEND_KMSDRM)
 static void soften_duel_backdrop(rfx_render_ctx_t *c, GLuint texture);
 #endif
@@ -3602,13 +3604,17 @@ static void draw_scene3d(rfx_render_ctx_t *c, const rfx_render_state_t *s, float
             draw == c->bar_cache.target.fbo && draw ? c->bar_cache.target.depth_fmt :
             c->default_depth_bits == 16 ? GL_DEPTH_COMPONENT16 : GL_DEPTH_COMPONENT24;
         const bool resolve_depth = !duel || c->duel_fg_pass;
-        bool ready = bind_bar_framebuffer(msaa, right, top, color_fmt, depth_fmt, c->max_msaa_samples);
+        const bool write_hint_ids = c->soul_hints_active && !duel;
+        bool ready = bind_bar_framebuffer(msaa, right, top, color_fmt, depth_fmt, c->max_msaa_samples, false);
         bool depth_ready = false;
         if (ready) {
             c->cur_draw_fbo = c->cur_read_fbo = msaa->fbo;
             glDepthMask(GL_TRUE);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            // Leave uncovered pixels at the clear alpha after the single-sample ID pass.
+            if (write_hint_ids) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
             scene3d(c, s, aspect, time_sec, duel, active_candles);
+            if (write_hint_ids) glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
             c->cur_draw_fbo = draw;
             if (msaa->blit_draw_fbo != draw) {
@@ -3649,6 +3655,15 @@ static void draw_scene3d(rfx_render_ctx_t *c, const rfx_render_state_t *s, float
                 // Sprites still need scene depth when the destination depth format differs.
                 glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
                 scene3d(c, s, aspect, time_sec, duel, active_candles);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            }
+            if (write_hint_ids) {
+                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+                glDepthFunc(GL_LEQUAL);
+                glDepthMask(GL_FALSE);
+                scene3d(c, s, aspect, time_sec, duel, active_candles);
+                glDepthFunc(GL_LESS);
+                glDepthMask(GL_TRUE);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
             }
             return;
@@ -3821,12 +3836,16 @@ static bool bake_duel_pair(rfx_render_ctx_t *c, const struct duel_view *view,
 static void cache_duel_backdrop(rfx_render_ctx_t *c, uint8_t match_phase, const rfx_game_menu_state_t *menu, bool prewarm_one)
 {
     enum { EYE_FAILED = 1, TABLE_FAILED = 2, PICK_FAILED = 4 };
+#if defined(RFX_BACKEND_KMSDRM)
+    (void)menu;
+    const int w = 1280;
+#else
     const enum rfx_render_resolution resolution = selected_resolution(menu);
     int w = (int)render_resolutions[resolution].width;
-    if (w <= 0 || w > 1280) w = 1280;
-#if !defined(RFX_BACKEND_KMSDRM)
     if (resolution == RFX_RES_NATIVE && c->cur_viewport[2] > 0)
-        w = c->cur_viewport[2] > 1920 ? 1920 : c->cur_viewport[2];
+        w = c->cur_viewport[2] > 2560 ? 2560 : c->cur_viewport[2];
+    else if (w < 1280)
+        w = 1280;
 #endif
     const int h = w * 9 / 16;
     if (h <= 0) return;
@@ -4388,7 +4407,6 @@ static void draw_restroom_flames(rfx_render_ctx_t *c, const rfx_render_state_t *
         room_sprite_quad(placement,world_field,uv_field,room,world,uv);
     }
     glBlendColor(0,0,0,0);
-    glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
     glUniform1i(flame,1);
     GLint tint = c->video_u.sprite_tint;
     for (unsigned i = 0; i < active_candles && i < 3; ++i) {
@@ -4397,9 +4415,18 @@ static void draw_restroom_flames(rfx_render_ctx_t *c, const rfx_render_state_t *
         float x = ((int)i - 1)*.27f, y = i == 1 ? 2.68f : 2.56f, z = -2.50f;
         float yaw = atan2f(s->cam_pos[0]-x,s->cam_pos[2]-z);
         float hw = .085f + .009f*flicker, hh = .14f + .020f*flicker;
-        const float world[16] = {
-            cosf(yaw)*hw,0,-sinf(yaw)*hw,0, 0,hh,0,0, 0,0,1,0, x,y,z,1,
+        const float right_x = cosf(yaw) * hw, right_z = -sinf(yaw) * hw;
+        const float halo[16] = {
+            right_x*2.8f,0,right_z*2.8f,0, 0,hh*2.4f,0,0, 0,0,1,0, x,y,z,1,
         };
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glUniform3f(tint,.98f,.62f,.28f);
+        room_sprite_quad(placement,world_field,uv_field,room,halo,uv);
+
+        const float world[16] = {
+            right_x,0,right_z,0, 0,hh,0,0, 0,0,1,0, x,y,z,1,
+        };
+        glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
         glUniform3f(tint,.94f + .06f*flicker,.86f,.73f);
         room_sprite_quad(placement,world_field,uv_field,room,world,uv);
     }
@@ -8082,26 +8109,35 @@ static void finish_static_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, 
 }
 
 static bool bind_bar_framebuffer(struct bar_framebuffer *target, GLint width, GLint height,
-                                 GLenum color_fmt, GLenum depth_fmt, GLint samples)
+                                 GLenum color_fmt, GLenum depth_fmt, GLint samples, bool use_tex_color)
 {
 #if !defined(__linux__)
     if (samples > 0 && !glRenderbufferStorageMultisample) return false;
 #endif
+    const bool color_is_texture = use_tex_color && samples == 0;
     if (target->fbo && target->width == width && target->height == height &&
-        target->color_fmt == color_fmt && target->depth_fmt == depth_fmt && target->samples == samples) {
+        target->color_fmt == color_fmt && target->depth_fmt == depth_fmt && target->samples == samples &&
+        (target->color_tex != 0) == color_is_texture) {
         glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
         return true;
     }
     release_bar_framebuffer(target);
     glGenFramebuffers(1, &target->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
-    glGenRenderbuffers(1, &target->color);
-    glBindRenderbuffer(GL_RENDERBUFFER, target->color);
-    if (samples > 0)
-        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_fmt, width, height);
-    else
-        glRenderbufferStorage(GL_RENDERBUFFER, color_fmt, width, height);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target->color);
+    if (color_is_texture) {
+        glGenTextures(1, &target->color_tex);
+        texture_setup(GL_TEXTURE_2D, target->color_tex, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target->color_tex, 0);
+    } else {
+        glGenRenderbuffers(1, &target->color);
+        glBindRenderbuffer(GL_RENDERBUFFER, target->color);
+        if (samples > 0)
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, color_fmt, width, height);
+        else
+            glRenderbufferStorage(GL_RENDERBUFFER, color_fmt, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target->color);
+    }
     glGenRenderbuffers(1, &target->depth);
     glBindRenderbuffer(GL_RENDERBUFFER, target->depth);
     if (samples > 0)
@@ -8145,7 +8181,7 @@ static bool begin_scene_resolution(rfx_render_ctx_t *c, const GLint viewport[4],
         (c->scene_failed_width == (GLint)width && c->scene_failed_height == height)) return false;
     previous[0] = (GLint)c->cur_draw_fbo;
     previous[1] = (GLint)c->cur_read_fbo;
-    if (!bind_bar_framebuffer(&c->scene_target, (GLint)width, height, GL_RGBA8, GL_DEPTH_COMPONENT16, 0)) {
+    if (!bind_bar_framebuffer(&c->scene_target, (GLint)width, height, GL_RGBA8, GL_DEPTH_COMPONENT16, 0, true)) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previous[0]);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous[1]);
         c->scene_failed_width = (GLint)width;
@@ -8166,11 +8202,26 @@ static bool begin_scene_resolution(rfx_render_ctx_t *c, const GLint viewport[4],
 static void end_scene_resolution(rfx_render_ctx_t *c, const GLint viewport[4], const GLint scene[4], const GLint previous[2])
 {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)previous[0]);
-    glBlitFramebuffer(0, 0, scene[2], scene[3], viewport[0], viewport[1],
-        viewport[0] + viewport[2], viewport[1] + viewport[3], GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, c->scene_target.fbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    if (c->scene_target.color_tex && c->post_fx_prog && scene[2] < viewport[2]) {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glUseProgram(c->post_fx_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, c->scene_target.color_tex);
+        glUniform1i(c->post_fx_tex, 0);
+        glUniform1i(c->post_fx_mode, 5);
+        glUniform2f(c->post_fx_res, (float)scene[2], (float)scene[3]);
+        glBindVertexArray(c->screen_vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glEnable(GL_DEPTH_TEST);
+    } else {
+        glBlitFramebuffer(0, 0, scene[2], scene[3], viewport[0], viewport[1],
+            viewport[0] + viewport[2], viewport[1] + viewport[3], GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
     rfx_invalidate_fbo(GL_READ_FRAMEBUFFER, 2, (const GLenum[]){GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT});
     glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)previous[1]);
-    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
     c->cur_draw_fbo = (GLuint)previous[0]; c->cur_read_fbo = (GLuint)previous[1];
     memcpy(c->cur_viewport, viewport, sizeof c->cur_viewport);
 }
@@ -8219,7 +8270,7 @@ static bool draw_cached_bar(rfx_render_ctx_t *c, const rfx_render_state_t *s, co
         GLint saved_viewport[4];
         memcpy(saved_viewport, c->cur_viewport, sizeof saved_viewport);
         cache->blit_checked = false;
-        bool ready = bind_bar_framebuffer(&cache->target, viewport[2], viewport[3], GL_RGBA8, depth_fmt, 0);
+        bool ready = bind_bar_framebuffer(&cache->target, viewport[2], viewport[3], GL_RGBA8, depth_fmt, 0, false);
         if (ready) {
             glViewport(0, 0, viewport[2], viewport[3]);
             c->cur_draw_fbo = c->cur_read_fbo = cache->target.fbo;
@@ -8527,7 +8578,7 @@ void rfx_render_frame(rfx_render_ctx_t *c,const rfx_render_state_t *s,
         }
         struct bar_framebuffer *msaa = NULL;
 #if !defined(RFX_BACKEND_KMSDRM)
-        if (s->scene_mode == RFX_SCENE_BAR3D && !soul_hints) msaa = &c->msaa_target;
+        if (s->scene_mode == RFX_SCENE_BAR3D || s->scene_mode == RFX_SCENE_RESTROOM3D) msaa = &c->msaa_target;
 #endif
         if (!draw_cached_bar(c, s, scene, msaa))
         {

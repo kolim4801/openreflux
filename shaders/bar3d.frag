@@ -114,6 +114,10 @@ uniform vec4 u_shaft_profile;
 uniform vec2 u_shaft_fades;
 out vec4 frag_color;
 
+float ign_dither(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5;
+}
+
 vec3 spotlight(vec3 base, vec3 albedo) {
     vec3 surface = cross(dFdx(v_pos), dFdy(v_pos));
     vec3 ray = u_spot_position - v_pos;
@@ -269,6 +273,7 @@ void main() {
         return;
     }
 #endif
+    float dither = ign_dither(gl_FragCoord.xy) / 255.0;
     if (u_hide_entry_overlap && u_mobile_layout && (v_material.y & 8u) != 0u) discard;
     vec4 diffuse = vec4(1.0);
     if (u_is_prop || u_room_id != 1 || !u_has_restroom_tex)
@@ -293,7 +298,7 @@ void main() {
             }
             vec3 glow = pow(radiance / (1.0 + compression), vec3(1.0 / 2.2));
             vec3 out_glow = room_atmosphere(glow, v_pos);
-            frag_color = vec4(bar_finish(out_glow, true), 1.0);
+            frag_color = vec4(clamp(bar_finish(out_glow, true) + dither, 0.0, 1.0), 1.0);
             return;
         }
 #ifdef RFX_FREE_BAR_LIT
@@ -315,7 +320,7 @@ void main() {
                             (albedo * vec3(1.40, 1.19, 1.10) + vec3(0.15, 0.27, 0.24));
             }
             vec3 ambient = u_has_room_fog ? room_atmosphere(reflected, v_pos) : mix(reflected, fog_color, fog);
-            frag_color = vec4(bar_finish(ambient, false), 1.0);
+            frag_color = vec4(clamp(bar_finish(ambient, false) + dither, 0.0, 1.0), 1.0);
             return;
         }
         vec3 illumination = vec3(1.0);
@@ -397,7 +402,7 @@ void main() {
             float outline = max(sil * 0.72, edge_c * 0.55) * vis;
             ambient *= (1.0 - 0.58 * outline);
         }
-        frag_color = vec4(bar_finish(ambient, false), coverage);
+        frag_color = vec4(clamp(bar_finish(ambient, false) + dither, 0.0, 1.0), coverage);
         return;
     }
     vec3 lightmap = texture(u_tex_lm, v_lm_uv).rgb;
@@ -459,7 +464,8 @@ void main() {
                          (1.0 - smoothstep(1.04, 1.10, abs(pane.x)));
             lit = mix(lit, vec3(0.008, 0.008, 0.018), sill);
         }
-        frag_color = vec4(mix(lit, vec3(0.04, 0.04, 0.09), fog * 0.18), 1.0);
+        vec3 color = mix(lit, vec3(0.04, 0.04, 0.09), fog * 0.18);
+        frag_color = vec4(clamp(color + dither, 0.0, 1.0), 1.0);
         return;
     }
 #endif
@@ -530,5 +536,5 @@ void main() {
     }
     vec3 color = detail * mix(vec3(0.65), diffuse.rgb * lightmap, 0.55);
     color = mix(color, fog_color, fog);
-    frag_color = vec4(color, diffuse.a);
+    frag_color = vec4(clamp(color + dither, 0.0, 1.0), diffuse.a);
 }

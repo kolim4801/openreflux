@@ -1,11 +1,11 @@
 #version 300 es
-precision mediump float;
+precision highp float;
 
 in highp vec2 v_uv;
 flat in int v_focused_hint;
-flat in vec2 v_focused_hint_range;
+flat in mediump vec2 v_focused_hint_range;
 flat in highp ivec2 v_hint_mask_size;
-flat in vec3 v_hint_hue, v_focus_hue;
+flat in mediump vec3 v_hint_hue, v_focus_hue;
 out vec4 frag_color;
 
 uniform sampler2D u_source;
@@ -15,13 +15,17 @@ uniform int u_pass;
 uniform highp vec2 u_radius;
 uniform bool u_soul_hints, u_hint_overlay;
 uniform vec4 u_hint_motion;
-uniform vec4 u_hint_color;
+uniform mediump vec4 u_hint_color;
 uniform vec4 u_hint_params;
 uniform bool u_encoded_hint_mask;
 uniform vec4 u_hint_bounds;
 uniform int u_visible_hint_slots;
-uniform vec4 u_focus_color;
+uniform mediump vec4 u_focus_color;
 uniform vec4 u_focus_params;
+
+float ign_dither(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) - 0.5;
+}
 
 vec3 bright(highp vec2 uv) {
     vec3 color = texture(u_source, uv).rgb;
@@ -87,6 +91,8 @@ void main() {
             if (v_focused_hint >= 0)
                 light += soul_hint(uv, true, v_focus_hue, u_focus_color.a, u_focus_params);
         }
+        if (!u_hint_overlay)
+            light = max(vec3(0.0), light + ign_dither(gl_FragCoord.xy) / 255.0);
         frag_color = vec4(light, 0.0);
         return;
     }

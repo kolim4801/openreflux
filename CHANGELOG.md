@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.2.5
+
+2026-12-25
+
+- **Duel backdrops.** Baked backdrop resolution is independent of walking resolution. KMSDRM on VIM1S bakes at `720p`, desktop `NATIVE` bakes up to `2560` pixels wide, and fixed desktop modes bake at least `1280` pixels wide.
+- **Desktop 4x MSAA.** Restored multisampling during bar exploration with soul hints active and in `RFX_SCENE_RESTROOM3D`. A single-sample, alpha-only pass accepts depth-equal fragments (`GL_LEQUAL`) to keep soul-hint IDs crisp.
+- **Dithering.** Sub-LSB Interleaved Gradient Noise (IGN) in `bar3d.frag`, `bar_bloom.frag`, and `video_drunk.frag` smooths banding in dark gradients while preserving soul-hint alpha IDs.
+- **Upscaling.** A 5-tap Contrast Adaptive Sharpening (CAS/RCAS) shader in `post_fx.frag` (`u_mode == 5`) sharpens scaled `216p`, `360p`, and `540p` rendering.
+- **Sprite filtering.** Desktop bar sprites (`rabbits`, `standing_actor`, `wave`) now use trilinear mipmaps and maximum anisotropy alongside UI chrome and cards. KMSDRM retains ETC2 textures without mipmaps.
+- **Performer chroma key.** Luminance-preserving green despill and anti-aliased silhouette smoothing in uniform control flow clean up keyed edges.
+- **CRT and candle glow.** CRT post-FX runs at `highp` with 4-tap phosphor bloom and halation, subtle edge-weighted RGB convergence, and smooth SDF rounded bezel corners. The Restroom gains warm additive candle glow halos.
+- **Audio.** An always-on soft-knee `tanh` ceiling limiter controls peaks. Per-sample exponential gain ramps keep BGM, SFX, voice, and reverb-wet changes click-free. A 2-tap stereo early-reflection ring buffer feeds the Schroeder reverb tail and clears when the silence bypass kicks in after 3 seconds.
+- **Femme reaction audio.** Play `BOTTLE_CONFIRM` on leaving lineup, prioritize `CHEERS` over `GLASS_SELECTED`, queue `DUEL_WIN`, and trigger `SYS_EXIT` on quit and return-to-title dialogs. Enable intermediate-ABV drink reactions and play MadnessBell swirl, coin-toss, and modal dialog SFX.
+
+### Verification
+
+- **Khadas VIM1S.** All 19 compiled fragment shaders recorded `0:0` Bifrost fragment register spills. Hardware AV1 `soak-99` recorded `hw_active=1`, `switches=99`, `avg_switch_ms=0.007 ms`, and `total_mb=77.99 MiB`.
+- **Desktop.** `7/7` CTests passed in `1.67s`.
+
 ## 0.2.4
 
 2026-12-25
