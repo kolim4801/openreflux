@@ -5412,10 +5412,15 @@ static void draw_v2_tabletop_hud(rfx_render_ctx_t *c, const rfx_hud_state_t *h)
         const unsigned index = v2->puzzle_index;
         if (index < 1 || index > 24) return;
         const char *title = puzzles[index - 1].title;
+        const float strip_x = prep ? 166.f : 276.f;
+        const float strip_w = prep ? 654.f : 728.f;
         const float strip_y = v2->speed_clock_sec > 0 ? (prep ? 90.f : 38.f) : (prep ? 54.f : 10.f);
-        draw_dialogue_banner(c,276,strip_y,728,34);
+        draw_dialogue_banner(c,strip_x,strip_y,strip_w,34);
         snprintf(text,sizeof text,"PUZZLE #%02u/24 - %s   [R] RESET  [F2] HINT",index,title);
-        draw_centered_text(c,0,640,strip_y+17,18,1,.94f,.84f,text);
+        const float max_tw = strip_w - 36.f;
+        const float tw = ui_text_width(c,18,text);
+        const float tpx = tw > max_tw ? 18.f * max_tw / tw : 18.f;
+        draw_centered_text(c,0,strip_x+strip_w*.5f,strip_y+17,tpx,1,.94f,.84f,text);
         if (v2->puzzle_hint_open) {
             draw_torn_panel(c,24,212,310,104,false);
             draw_centered_text(c,0,179,232,18,1,.84f,.58f,"HINT");
@@ -7181,10 +7186,10 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
         return;
     }
     const char *const main_actions[] = {
-        german ? "RAUSCHTRICKS" : "DRUNKEN DECEPTION",
-        german ? "EINSTELLUNGEN" : "SETTINGS",
-        german ? "TITELBILDSCHIRM" : "RETURN TO TITLE",
-        german ? "SPIEL BEENDEN" : "QUIT"
+        german ? "Rauschtricks" : "Drunken Deception",
+        german ? "Einstellungen" : "Settings",
+        german ? "Titelbildschirm" : "Title Screen",
+        german ? "Spiel beenden" : "Quit Game"
     };
     const char *const settings[] = {
         german ? "KAMERATEMPO" : "LOOK SPEED",
@@ -7348,30 +7353,33 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
     }
     if (c->ui_chrome[3]) {
         const char *heading = settings_page ? (german ? "EINSTELLUNGEN" : "SETTINGS") :
-            (menu->menu_page == RFX_MENU_RESTORE_ERROR ? "ERROR" :
-             (menu->menu_page == RFX_MENU_QUIT ? "QUIT" : "RETURN TO TITLE"));
+            (menu->menu_page == RFX_MENU_RESTORE_ERROR ? (german ? "Fehler" : "Error") :
+             (menu->menu_page == RFX_MENU_QUIT ? (german ? "Spiel beenden" : "Quit Game") :
+              (german ? "Titelbildschirm" : "Title Screen")));
         draw_gothic_frame(c,heading);
         if (settings_page) rect(150,126,980,488,.10f,.075f,.09f,.95f);
     } else {
         rect(0,0,1280,720,0,0,0,.68f);
-        panel(260,104,760,512);
-        rect(260,104,760,3,.94f,.65f,.34f,1);
+        if (selecting) {
+            panel(260,104,760,512);
+            rect(260,104,760,3,.94f,.65f,.34f,1);
+        }
     }
     if (menu->menu_page == RFX_MENU_RESTORE_ERROR) {
-        centered(c,184,3,"COULD NOT RETURN TO TITLE");
-        choice(410,302,460,48,true);
-        menu_region(c,410,302,460,48,0,RFX_POINTER_ACTIVATE);
-        centered(c,318,2,"BACK");
+        draw_torn_panel(c,336,152,608,344,false);
+        draw_centered_text(c,0,640,184,28,1,.94f,.86f,"Could not return to Title");
+        draw_torn_button(c,434,302,412,48,true,"Back",22);
+        menu_region(c,434,302,412,48,0,RFX_POINTER_ACTIVATE);
     } else if (!selecting) {
         const bool quit = menu->menu_page == RFX_MENU_QUIT;
-        centered(c,184,3,quit ? "QUIT OPENREFLUX?" : "RETURN TO TITLE?");
+        draw_torn_panel(c,336,152,608,344,false);
+        draw_centered_text(c,0,640,184,28,1,.94f,.86f,quit ? "Quit OpenReflux?" : "Return to Title?");
         if (s->scene_mode == RFX_SCENE_TABLETOP)
-            centered(c,240,2,"THE CURRENT ROUND WILL END");
+            draw_centered_text(c,0,640,240,18,.88f,.82f,.76f,"The current round will end.");
         for (unsigned i = 0; i < 2; ++i) {
             float y = 302 + i * 64;
-            choice(410,y,460,48,cursor == i);
-            menu_region(c,410,y,460,48,i,RFX_POINTER_ACTIVATE);
-            centered(c,y+16,2,i == 0 ? "CANCEL" : (quit ? "QUIT" : "RETURN TO TITLE"));
+            draw_torn_button(c,434,y,412,48,cursor == i,i == 0 ? "Cancel" : (quit ? "Quit Game" : "Title Screen"),22);
+            menu_region(c,434,y,412,48,i,RFX_POINTER_ACTIVATE);
         }
     } else {
         const char *const *labels = settings_page ? settings : main_actions;

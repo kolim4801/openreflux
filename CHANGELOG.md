@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.2
+
+- Narrowed and shifted the timed-puzzle `PREP_CARDS` title banner (`x=166, w=654, y=90`) to clear the top-left `ESC` icon, top `Speed Clock`, and top-right scoreboard.
+- Applied gothic torn-parchment styling and mixed-case labels to `RFX_MENU_QUIT`, `RFX_MENU_RETURN_TO_TITLE`, `RFX_MENU_RESTORE_ERROR`, and fallback pause labels: `Quit Game`, `Title Screen`, `Cancel`, `Back`, `Drunken Deception`, and `Settings`.
+- Updated README performance table byte sizes and live v9 [Deep-Dive](https://youtu.be/ely6_V_2OS0) and [Companion Short](https://youtube.com/shorts/8a8NGaKM5I8) links.
+
 ## v0.2.1
 
 - Applied 1:1 gothic torn-parchment UI polish across all v0.2.0 menus and HUD: centered seventh Extras Hub button, Relic Shop icons and layout without a duplicate coin or top line, non-overlapping left-side Puzzle hint card, bright emerald checkmarks, dark pill behind the speed clock, and Pit-Stop GoddessKey sizing.
