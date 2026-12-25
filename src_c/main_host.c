@@ -387,6 +387,7 @@ static bool load_settings(const char *path, const char *legacy, enum rfx_render_
         {"fullscreen", &hs->fullscreen, 1}, {"bloom", &hs->bloom_enabled, 1},
         {"rumble", &hs->rumble_enabled, 1}, {"show_fps", &hs->show_fps, 1},
         {"language", &hs->language_index, 15},
+        {"room_reverb", &hs->room_reverb, 1},
     };
     char line[512];
     while (fgets(line, sizeof line, f)) {
@@ -472,11 +473,12 @@ static bool store_settings(const char *path, enum rfx_render_resolution resoluti
     char bytes[512];
     int n = snprintf(bytes, sizeof bytes,
         "resolution=%u\nmaster_volume=%u\nbgm_volume=%u\nsfx_volume=%u\nvoice_volume=%u\n"
-        "fullscreen=%u\nbloom=%u\nrumble=%u\nshow_fps=%u\nlanguage=%u\nshader_mode=%u\n",
+        "fullscreen=%u\nbloom=%u\nrumble=%u\nshow_fps=%u\nlanguage=%u\nshader_mode=%u\nroom_reverb=%u\n",
         (unsigned)resolution, (unsigned)hs->master_volume, (unsigned)hs->bgm_volume,
         (unsigned)hs->sfx_volume, (unsigned)hs->voice_volume, (unsigned)hs->fullscreen,
         (unsigned)hs->bloom_enabled, (unsigned)hs->rumble_enabled, (unsigned)hs->show_fps,
-        (unsigned)hs->language_index, (unsigned)(hs->visual_shader_mode > 4 ? 4 : hs->visual_shader_mode));
+        (unsigned)hs->language_index, (unsigned)(hs->visual_shader_mode > 4 ? 4 : hs->visual_shader_mode),
+        (unsigned)(hs->room_reverb != 0));
     if (n < 0 || (size_t)n >= sizeof bytes) return false;
     uint8_t existing[sizeof bytes];
     size_t size;
@@ -732,6 +734,7 @@ int main(int argc, char **argv)
     }
     rfx_audio_set_volumes(audio, host_settings.master_volume, host_settings.bgm_volume,
                           host_settings.sfx_volume, host_settings.voice_volume);
+    rfx_audio_set_enhanced(audio, host_settings.room_reverb != 0);
     if (!headless && host_settings.fullscreen) rfx_display_set_fullscreen(display, true);
     uint8_t active_lang = host_settings.language_index;
     if (mapped && active_lang) rfx_render_set_language(renderer, &g_pak, active_lang);
@@ -900,10 +903,11 @@ int main(int argc, char **argv)
                 if (hud.ui_flags & RFX_UI_QUIT_REQUESTED) { quit_sim = true; break; }
                 rfx_host_settings_t cur_hs = {0};
                 if (openreflux_ada_query_host_settings(&cur_hs) != RFX_OK) { failed = true; break; }
-                if (menu.render_resolution != resolution || memcmp(&cur_hs, &host_settings, 10) != 0) {
+                if (menu.render_resolution != resolution || memcmp(&cur_hs, &host_settings, 11) != 0) {
                     resolution = menu.render_resolution;
                     rfx_audio_set_volumes(audio, cur_hs.master_volume, cur_hs.bgm_volume,
                                           cur_hs.sfx_volume, cur_hs.voice_volume);
+                    rfx_audio_set_enhanced(audio, cur_hs.room_reverb != 0);
                     if (cur_hs.fullscreen != host_settings.fullscreen)
                         rfx_display_set_fullscreen(display, cur_hs.fullscreen != 0);
                     host_settings = cur_hs;
@@ -1084,6 +1088,7 @@ int main(int argc, char **argv)
             if (suppress_audio) audio_state.prologue_sounds = 0;
             if (ran_sim_tick) {
                 uint8_t audio_turbo = scene_blocks_turbo(&state, &hud) ? 0 : input.turbo_hold;
+                rfx_audio_set_pan_slot(audio, hud.cursor_slot);
                 for (unsigned ai = 0; ai < ticks; ++ai) {
                     if (ai > 0) audio_state.prologue_sounds = 0;
                     rfx_audio_update(audio, &audio_state, hud.audio_stem_id,

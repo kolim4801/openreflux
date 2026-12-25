@@ -191,6 +191,7 @@ package body OpenReflux.FFI is
       Bloom_Enabled : Boolean := True;
       Rumble_Enabled : Boolean := True;
       Show_Fps : Boolean := False;
+      Room_Reverb : Boolean := False;
       Pending_Pointer : U8 := Pointer_Focus;
       Has_Player_Drink, Has_Player_Toast, Has_Round_Results : Boolean := False;
       Player_Hand_Left : U32 := 0;
@@ -2783,7 +2784,7 @@ package body OpenReflux.FFI is
    function Menu_Rows (E : Engine_State; Page : Menu_Page) return Positive is
      (case Page is when Menu_Pause => (if E.Has_Ui_Extras then 6 else 5),
                    when Menu_Settings => (if E.Has_Ui_Extras then 8 else 6),
-                   when Menu_Audio_Video => 9,
+                   when Menu_Audio_Video => 10,
                    when Menu_Difficulty => 4, when Menu_Tips => 17,
                    when Menu_Credits => 1, when Menu_Language => 16, when Menu_Tricks => 10,
                    when Menu_Restore_Error | Menu_Progress | Menu_Trick_Detail | Menu_Closed => 1,
@@ -2807,7 +2808,7 @@ package body OpenReflux.FFI is
       begin
          if Action in Pointer_Left | Pointer_Right and then
            not ((E.Pause_Page = Menu_Settings and then Row <= (if E.Has_Ui_Extras then 5 else 3))
-                or else (E.Pause_Page = Menu_Audio_Video and then Row <= 7)
+                or else (E.Pause_Page = Menu_Audio_Video and then Row <= 8)
                 or else (E.Pause_Page = Menu_Custom_Run and then Row <= 2)
                 or else (E.Pause_Page = Menu_Endless_Setup and then Row = 0)
                 or else (E.Pause_Page = Menu_Trophies and then Row <= 4))
@@ -3272,6 +3273,8 @@ package body OpenReflux.FFI is
                   when 7 =>
                      if Step /= 0 then E.Show_Fps := not E.Show_Fps; end if;
                   when 8 =>
+                     if Step /= 0 then E.Room_Reverb := not E.Room_Reverb; end if;
+                  when 9 =>
                      if (Pressed and Confirm) /= 0 then
                         E.Pause_Page := Menu_Settings;
                         E.Pause_Cursor := Audio_Video_Row;
@@ -4558,7 +4561,7 @@ package body OpenReflux.FFI is
                Fullscreen => Flag (E.Fullscreen_Enabled), Bloom_Enabled => Flag (E.Bloom_Enabled),
                Rumble_Enabled => Flag (E.Rumble_Enabled), Show_Fps => Flag (E.Show_Fps),
                Language_Index => E.Language_Index, Visual_Shader_Mode => E.Save.Visual_Shader_Mode,
-               Pad1 => 0, Pad2 => 0);
+               Room_Reverb => Flag (E.Room_Reverb), Pad2 => 0);
       end;
       return OK;
    end Query_Host_Settings;
@@ -4579,6 +4582,7 @@ package body OpenReflux.FFI is
          E.Bloom_Enabled := S.Bloom_Enabled /= 0;
          E.Rumble_Enabled := S.Rumble_Enabled /= 0;
          E.Show_Fps := S.Show_Fps /= 0;
+         E.Room_Reverb := S.Room_Reverb /= 0;
          if S.Language_Index <= 15 then E.Language_Index := S.Language_Index; end if;
          if S.Visual_Shader_Mode = 0
            or else (S.Visual_Shader_Mode <= 4

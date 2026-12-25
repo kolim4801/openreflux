@@ -210,16 +210,18 @@ void main() {
         (foreground_uv.x < 0.0 || foreground_uv.x > 1.0 || foreground_uv.y < 0.0 || foreground_uv.y > 1.0))
         discard;
     vec2 sample_uv = foreground_uv * u_video_uv_rect.xy + u_video_uv_rect.zw;
-    vec4 texel = sample_video_rgb(sample_uv);
+    float m_w = 0.0;
     if (u_story_stage >= 4 && !u_mosaic_off && !u_place_in_room && !u_plain_video) {
         vec2 d_m = (v_uv - vec2(0.5156, 0.5111)) / vec2(0.3229, 0.4444);
-        float m_w = 1.0 - smoothstep(0.55, 1.0, length(d_m));
-        if (m_w > 0.001) {
-            vec2 m_grid = vec2(20.0 * 1.777778, 20.0);
-            vec2 m_uv = (floor(foreground_uv * m_grid) + 0.5) / m_grid;
-            m_uv = clamp(m_uv, 0.0, 1.0);
-            texel = mix(texel, sample_video_rgb(m_uv * u_video_uv_rect.xy + u_video_uv_rect.zw), m_w);
-        }
+        m_w = 1.0 - smoothstep(0.55, 1.0, length(d_m));
+    }
+    vec4 texel = m_w < 0.999 ? sample_video_rgb(sample_uv) : vec4(0.0);
+    if (m_w > 0.001) {
+        vec2 m_grid = vec2(20.0 * 1.777778, 20.0);
+        vec2 m_uv = (floor(foreground_uv * m_grid) + 0.5) / m_grid;
+        m_uv = clamp(m_uv, 0.0, 1.0);
+        vec4 mosaic = sample_video_rgb(m_uv * u_video_uv_rect.xy + u_video_uv_rect.zw);
+        texel = m_w < 0.999 ? mix(texel, mosaic, m_w) : mosaic;
     }
     if (u_plain_video) {
         frag_color = vec4(texel.rgb, 1.0);
@@ -261,8 +263,8 @@ void main() {
     }
 
     foreground = grade_level_fam(foreground, u_story_stage, v_uv, u_time);
-    vec3 backdrop = compute_backdrop(v_uv, p, radius2, vignette, strength);
-    vec3 color = mix(foreground, backdrop, key);
+    vec3 color = key <= 0.001 ? foreground :
+        mix(foreground, compute_backdrop(v_uv, p, radius2, vignette, strength), key);
     if (u_rim_glow > 0.0) {
         float danger = smoothstep(0.55, 1.38, radius2) * (0.26 + 0.12 * sin(u_time * 5.0)) * clamp(u_rim_glow, 0.0, 1.0);
         color = mix(color, vec3(0.36, 0.015, 0.045), danger);

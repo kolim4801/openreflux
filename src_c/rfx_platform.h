@@ -74,6 +74,8 @@ double rfx_audio_music_time_sec(const rfx_audio_ctx_t *ctx);
 bool rfx_audio_mount_pak(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak);
 void rfx_audio_set_paused(rfx_audio_ctx_t *ctx, bool paused, uint32_t next_stem);
 void rfx_audio_set_volumes(rfx_audio_ctx_t *ctx, uint8_t master, uint8_t bgm, uint8_t sfx, uint8_t voice);
+void rfx_audio_set_enhanced(rfx_audio_ctx_t *ctx, bool enabled);
+void rfx_audio_set_pan_slot(rfx_audio_ctx_t *ctx, uint8_t slot);
 void rfx_audio_soul_events(rfx_audio_ctx_t *ctx, uint8_t events);
 void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
                       uint32_t stem_id, uint16_t sfx_event_mask,

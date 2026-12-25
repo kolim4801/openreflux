@@ -100,7 +100,7 @@ package OpenReflux.FFI is
    type Host_Settings is record
       Master_Volume, Bgm_Volume, Sfx_Volume, Voice_Volume : Unsigned_8;
       Fullscreen, Bloom_Enabled, Rumble_Enabled, Show_Fps : Unsigned_8;
-      Language_Index, Visual_Shader_Mode, Pad1, Pad2 : Unsigned_8;
+      Language_Index, Visual_Shader_Mode, Room_Reverb, Pad2 : Unsigned_8;
    end record with Convention => C;
 
    type Ending_Scene_State is record

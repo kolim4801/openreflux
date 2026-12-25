@@ -21,6 +21,7 @@ out mediump vec3 v_entry_normal;
 out mediump vec4 v_entry_light;
 flat out mediump int v_surface_layer;
 flat out vec3 v_material_tint;
+flat out vec3 v_material_tint_srgb;
 flat out uvec2 v_material;
 #ifdef RFX_FREE_MOBILE_BAR
 #include "room_fog.glsl"
@@ -51,5 +52,6 @@ void main() {
     v_surface_layer = int(round(127.0 * a_entry_normal.w)) - 1;
     v_entry_light = a_entry_light;
     v_material_tint = a_material_tint;
+    v_material_tint_srgb = pow(max(a_material_tint, vec3(0.0)), vec3(1.0 / 2.2));
     v_material = a_material;
 }

@@ -169,6 +169,8 @@ struct bar_framebuffer {
     GLuint fbo, color, depth;
     GLint width, height, samples;
     GLenum color_fmt, depth_fmt;
+    GLuint blit_draw_fbo;
+    bool blit_checked, depth_blit_checked, depth_blit_ready;
 };
 
 struct bar_view_cache {
@@ -790,11 +792,15 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
     glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &c->max_aniso);
     if (glGetError() != GL_NO_ERROR || c->max_aniso < 2.0f) c->max_aniso = 0.0f;
     else c->max_aniso = fminf(c->max_aniso, 8.0f);
+    const char *gl_renderer = (const char *)glGetString(GL_RENDERER);
 #if defined(RFX_BACKEND_KMSDRM)
     c->max_msaa_samples = 0;
 #else
     glGetIntegerv(GL_MAX_SAMPLES, &c->max_msaa_samples);
     c->max_msaa_samples = (glGetError() == GL_NO_ERROR && c->max_msaa_samples >= 4) ? 4 : 0;
+    if (gl_renderer && (strstr(gl_renderer, "llvmpipe") || strstr(gl_renderer, "SwiftShader") ||
+                        strstr(gl_renderer, "softpipe")))
+        c->max_msaa_samples = 0;
 #endif
     const char *ver = (const char *)glGetString(GL_VERSION);
     c->is_gles = ver && strncmp(ver, "OpenGL ES", 9) == 0;
@@ -913,10 +919,9 @@ bool rfx_render_init(rfx_render_ctx_t *c, rfx_display_ctx_t *display)
         c->post_fx_prog = 0;
         while (glGetError() != GL_NO_ERROR) {}
     }
-    const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *version = (const char *)glGetString(GL_VERSION);
     fprintf(stderr, "render: gl_ready=1 renderer=%s version=%s\n",
-            renderer ? renderer : "unknown", version ? version : "unknown");
+            gl_renderer ? gl_renderer : "unknown", version ? version : "unknown");
     return true;
 }
 static uint64_t read_le(const uint8_t *p, unsigned n)
@@ -3456,13 +3461,30 @@ static void draw_scene3d(rfx_render_ctx_t *c, const rfx_render_state_t *s, float
             scene3d(c, s, aspect, time_sec, duel, active_candles);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
             c->cur_draw_fbo = draw;
-            glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            ready = glGetError() == GL_NO_ERROR;
-            if (ready && resolve_depth) {
-                glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top,
-                                  GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-                depth_ready = glGetError() == GL_NO_ERROR;
+            if (msaa->blit_draw_fbo != draw) {
+                msaa->blit_draw_fbo = draw;
+                msaa->blit_checked = msaa->depth_blit_checked = false;
             }
+            const bool blit_depth = resolve_depth && (!msaa->depth_blit_checked || msaa->depth_blit_ready);
+            const GLbitfield mask = GL_COLOR_BUFFER_BIT | (blit_depth ? GL_DEPTH_BUFFER_BIT : 0);
+            glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top, mask, GL_NEAREST);
+            if (!msaa->blit_checked || (blit_depth && !msaa->depth_blit_checked)) {
+                ready = glGetError() == GL_NO_ERROR;
+                if (blit_depth) {
+                    msaa->depth_blit_checked = true;
+                    msaa->depth_blit_ready = ready;
+                    if (!ready) {
+                        // Keep the color resolve when the destination rejects the depth resolve.
+                        glBlitFramebuffer(vp[0], vp[1], right, top, vp[0], vp[1], right, top,
+                                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                        ready = glGetError() == GL_NO_ERROR;
+                    }
+                }
+                msaa->blit_checked = ready;
+            } else {
+                ready = true;
+            }
+            depth_ready = blit_depth && msaa->depth_blit_ready;
         } else {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
         }
@@ -7300,24 +7322,25 @@ static void pause_overlay(rfx_render_ctx_t *c, const rfx_render_state_t *s,
         const char *const labels[] = {german ? "GESAMT" : "MASTER", german ? "MUSIK" : "MUSIC",
             german ? "EFFEKTE" : "SFX", german ? "STIMME" : "VOICE",
             german ? "VOLLBILD" : "FULLSCREEN", "BLOOM", german ? "VIBRATION" : "RUMBLE",
-            german ? "FPS-ANZEIGE" : "FPS HUD"};
+            german ? "FPS-ANZEIGE" : "FPS HUD", german ? "RAUMKLANG" : "ROOM AUDIO"};
         const unsigned values[] = {hs.master_volume, hs.bgm_volume, hs.sfx_volume, hs.voice_volume,
-                                   hs.fullscreen, hs.bloom_enabled, hs.rumble_enabled, hs.show_fps};
+                                   hs.fullscreen, hs.bloom_enabled, hs.rumble_enabled, hs.show_fps,
+                                   hs.room_reverb};
         if (c->ui_chrome[3]) draw_gothic_frame(c,"AUDIO & VIDEO");
         else { rect(0,0,1280,720,0,0,0,.68f); panel(260,104,760,512); centered(c,112,2,"AUDIO & VIDEO"); }
-        for (unsigned i = 0; i < 8; ++i) {
-            float y = 144 + i * 44;
-            choice(312,y,656,38,cursor == i);
-            menu_region(c,312,y,656,38,i,RFX_POINTER_ACTIVATE);
-            menu_region(c,680,y,35,38,i,RFX_POINTER_LEFT);
-            menu_region(c,928,y,40,38,i,RFX_POINTER_RIGHT);
+        for (unsigned i = 0; i < 9; ++i) {
+            float y = 138 + i * 40;
+            choice(312,y,656,34,cursor == i);
+            menu_region(c,312,y,656,34,i,RFX_POINTER_ACTIVATE);
+            menu_region(c,680,y,35,34,i,RFX_POINTER_LEFT);
+            menu_region(c,928,y,40,34,i,RFX_POINTER_RIGHT);
             LABEL(330,y+12,1.7f,"%s",labels[i]);
             LABEL(690,y+12,1.7f,"<"); LABEL(936,y+12,1.7f,">");
             if (i < 4) { LABEL(754,y+12,1.7f,"%u%%",values[i]); }
             else { LABEL(754,y+12,1.7f,"%s",values[i] ? (german ? "AN" : "ON") : (german ? "AUS" : "OFF")); }
         }
-        draw_torn_button(c,312,508,656,44,cursor==8,german ? "ZURUECK" : "BACK",22);
-        menu_region(c,312,508,656,44,8,RFX_POINTER_ACTIVATE);
+        draw_torn_button(c,312,508,656,44,cursor==9,german ? "ZURUECK" : "BACK",22);
+        menu_region(c,312,508,656,44,9,RFX_POINTER_ACTIVATE);
         centered(c,568,1.4f,german ? "HOCH/RUNTER   LINKS/RECHTS AENDERN   B / ESC ZURUECK" : "UP/DOWN   LEFT/RIGHT ADJUST   B / ESC BACK");
         return;
     }

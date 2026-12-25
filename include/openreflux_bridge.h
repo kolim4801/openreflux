@@ -331,7 +331,7 @@ typedef struct {
 typedef struct {
     uint8_t master_volume, bgm_volume, sfx_volume, voice_volume;
     uint8_t fullscreen, bloom_enabled, rumble_enabled, show_fps;
-    uint8_t language_index, visual_shader_mode, pad1, pad2;
+    uint8_t language_index, visual_shader_mode, room_reverb, pad2;
 } rfx_host_settings_t;
 static_assert(sizeof(rfx_host_settings_t) == 12, "rfx_host_settings_t size");
 static_assert(offsetof(rfx_host_settings_t, visual_shader_mode) == 9, "shader mode ABI");

@@ -387,6 +387,15 @@ static void check_pause_menu(void)
     CHECK(query_menu().menu_page == RFX_MENU_AUDIO_VIDEO && query_menu().menu_cursor == 0);
     CHECK(openreflux_ada_menu_pointer(8, RFX_POINTER_ACTIVATE) == RFX_OK);
     tick((rfx_input_frame_t){0});
+    rfx_host_settings_t hs = {0};
+    CHECK(openreflux_ada_query_host_settings(&hs) == RFX_OK);
+    CHECK(hs.room_reverb == 1);
+    CHECK(openreflux_ada_menu_pointer(8, RFX_POINTER_ACTIVATE) == RFX_OK);
+    tick((rfx_input_frame_t){0});
+    CHECK(openreflux_ada_query_host_settings(&hs) == RFX_OK);
+    CHECK(hs.room_reverb == 0);
+    CHECK(openreflux_ada_menu_pointer(9, RFX_POINTER_ACTIVATE) == RFX_OK);
+    tick((rfx_input_frame_t){0});
     CHECK(query_menu().menu_page == RFX_MENU_SETTINGS && query_menu().menu_cursor == 4);
     CHECK(openreflux_ada_menu_pointer(5, RFX_POINTER_ACTIVATE) == RFX_OK);
     tick((rfx_input_frame_t){0});

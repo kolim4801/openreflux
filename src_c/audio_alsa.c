@@ -61,6 +61,26 @@ struct sfx_voice {
     bool active;
 };
 
+/* Stereo delay lengths in samples at 48 kHz. */
+static const unsigned room_comb_len[2][4] = {{1557, 1617, 1491, 1422}, {1580, 1640, 1514, 1445}};
+static const unsigned room_allpass_len[2][2] = {{225, 556}, {248, 579}};
+
+struct room_dsp {
+    float comb[2][4][1640], allpass[2][2][579];
+    float comb_filter[2][4];
+    unsigned comb_pos[2][4], allpass_pos[2][2];
+};
+
+struct room_params {
+    float feedback, damp, sfx_wet, voice_wet;
+};
+
+static const struct room_params room_presets[] = {
+    [RFX_SCENE_BAR3D] = {0.78f, 0.42f, 0.22f, 0.07f},
+    [RFX_SCENE_RESTROOM3D] = {0.85f, 0.20f, 0.32f, 0.14f},
+    [RFX_SCENE_TABLETOP] = {0.66f, 0.48f, 0.12f, 0.03f},
+};
+
 struct rfx_audio_ctx {
     pthread_mutex_t lock;
 #if defined(RFX_BACKEND_SDL3)
@@ -76,6 +96,11 @@ struct rfx_audio_ctx {
     _Atomic bool stop_thread;
     _Atomic bool pcm_failed;
     _Atomic float vol_master, vol_bgm, vol_sfx, vol_voice;
+    _Atomic bool room_reverb;
+    _Atomic uint8_t pan_slot;
+    _Atomic uint8_t scene_mode;
+    _Atomic float drunk_pct;
+    struct room_dsp room_sfx, room_voice;
     _Atomic size_t atomic_cursor;
     _Atomic uint16_t atomic_banter_id;
     _Atomic uint8_t atomic_reaction_id;
@@ -145,6 +170,40 @@ static uint8_t bar_voice_pcm[2u * BAR_VOICE_MAX_FRAMES];
 static uint8_t bar_voice_staging[2u * BAR_VOICE_MAX_FRAMES];
 static union { max_align_t align; uint8_t bytes[131072]; } inflate_arena;
 static size_t inflate_used;
+
+static void dsp_reset(struct room_dsp *d)
+{
+    memset(d, 0, sizeof(*d));
+}
+
+static inline float flush_small(float sample_value)
+{
+    return fabsf(sample_value) < 1e-18f ? 0.0f : sample_value;
+}
+
+static float room_process(struct room_dsp *d, unsigned c, float input,
+                          const struct room_params *params)
+{
+    float wet = 0.0f;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned pos = d->comb_pos[c][i];
+        float delayed = d->comb[c][i][pos];
+        float filtered = delayed * (1.0f - params->damp) + d->comb_filter[c][i] * params->damp;
+        d->comb_filter[c][i] = flush_small(filtered);
+        d->comb[c][i][pos] = flush_small(input + params->feedback * d->comb_filter[c][i]);
+        d->comb_pos[c][i] = pos + 1 == room_comb_len[c][i] ? 0 : pos + 1;
+        wet += delayed;
+    }
+    wet *= 0.25f;
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned pos = d->allpass_pos[c][i];
+        float output = flush_small(d->allpass[c][i][pos] - 0.5f * wet);
+        d->allpass[c][i][pos] = flush_small(wet + 0.5f * output);
+        d->allpass_pos[c][i] = pos + 1 == room_allpass_len[c][i] ? 0 : pos + 1;
+        wet = output;
+    }
+    return wet;
+}
 
 static inline bool audio_device_open(const rfx_audio_ctx_t *ctx)
 {
@@ -293,6 +352,10 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
     atomic_init(&ctx->vol_bgm, 1.0f);
     atomic_init(&ctx->vol_sfx, 1.0f);
     atomic_init(&ctx->vol_voice, 1.0f);
+    atomic_init(&ctx->room_reverb, false);
+    atomic_init(&ctx->pan_slot, 1);
+    atomic_init(&ctx->scene_mode, 0);
+    atomic_init(&ctx->drunk_pct, 0.0f);
     atomic_init(&ctx->atomic_cursor, 0);
     atomic_init(&ctx->atomic_has_music, false);
     atomic_init(&ctx->atomic_banter_id, 0);
@@ -342,10 +405,31 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
 void rfx_audio_set_volumes(rfx_audio_ctx_t *ctx, uint8_t master, uint8_t bgm, uint8_t sfx, uint8_t voice)
 {
     if (!ctx) return;
+    pthread_mutex_lock(&ctx->lock);
     atomic_store(&ctx->vol_master, (master > 100 ? 100 : master) / 100.0f);
     atomic_store(&ctx->vol_bgm, (bgm > 100 ? 100 : bgm) / 100.0f);
     atomic_store(&ctx->vol_sfx, (sfx > 100 ? 100 : sfx) / 100.0f);
     atomic_store(&ctx->vol_voice, (voice > 100 ? 100 : voice) / 100.0f);
+    if (master == 0 || sfx == 0) dsp_reset(&ctx->room_sfx);
+    if (master == 0 || voice == 0) dsp_reset(&ctx->room_voice);
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void rfx_audio_set_enhanced(rfx_audio_ctx_t *ctx, bool enabled)
+{
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->lock);
+    atomic_store(&ctx->room_reverb, enabled);
+    if (!enabled) {
+        dsp_reset(&ctx->room_sfx);
+        dsp_reset(&ctx->room_voice);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void rfx_audio_set_pan_slot(rfx_audio_ctx_t *ctx, uint8_t slot)
+{
+    if (ctx) atomic_store(&ctx->pan_slot, slot <= 2 ? slot : 1);
 }
 
 double rfx_audio_music_time_sec(const rfx_audio_ctx_t *ctx)
@@ -1190,7 +1274,23 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
     float vv = atomic_load(&ctx->vol_voice) * vm;
     const uint8_t *pcm_data = freeze_narrative ? NULL : ctx->music;
     if (!freeze_narrative && turbo != ctx->turbo) { ctx->turbo = turbo; ctx->ws_ready = false; ctx->ws_pos = WS_HOP; }
-    float cutoff = 20000.0f * powf(350.0f / 20000.0f, muffle);
+    const bool enhanced = atomic_load(&ctx->room_reverb);
+    const struct room_params *room = NULL;
+    float eff_muffle = muffle;
+    float pan_gain[2] = {1.0f, 1.0f};
+    if (enhanced) {
+        eff_muffle = fminf(1.0f, muffle + 0.38f * atomic_load(&ctx->drunk_pct));
+        uint8_t scene = atomic_load(&ctx->scene_mode);
+        if (scene < sizeof(room_presets) / sizeof(room_presets[0]) && room_presets[scene].sfx_wet > 0.0f)
+            room = &room_presets[scene];
+        if (scene == RFX_SCENE_TABLETOP) {
+            uint8_t slot = atomic_load(&ctx->pan_slot);
+            float pan = slot == 0 ? -0.35f : slot == 2 ? 0.35f : 0.0f;
+            pan_gain[0] = 1.0f - fmaxf(0.0f, pan * 0.5f);
+            pan_gain[1] = 1.0f + fminf(0.0f, pan * 0.5f);
+        }
+    }
+    float cutoff = 20000.0f * powf(350.0f / 20000.0f, eff_muffle);
     float omega = 2.0f * PI_F * cutoff / 48000.0f;
     float cosine = cosf(omega), alpha = sinf(omega) * 0.70710678118f;
     float inv = 1.0f / (1.0f + alpha);
@@ -1245,10 +1345,26 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
                     ctx->y2[c] = ctx->y1[c]; ctx->y1[c] = y;
                     y *= (1.0f - ctx->reaction_duck) * vb;
                 }
+                if (enhanced) effects[c] *= pan_gain[c];
                 y += effects[c] * (0.28f * 32767.0f) * vs;
                 y += 0.8f * speech * vv;
-                if (reaction_active)
-                    y += 0.8f * sample(ctx->reaction.data, ctx->reaction.frames, ctx->reaction_cursor, c) * vv;
+                float reaction = 0.0f;
+                if (reaction_active) {
+                    reaction = sample(ctx->reaction.data, ctx->reaction.frames, ctx->reaction_cursor, c);
+                    y += 0.8f * reaction * vv;
+                }
+                if (room) {
+                    float speech_total = speech + reaction;
+                    float sfx_in = effects[c] * (0.28f * 32767.0f) * room->sfx_wet;
+                    float voice_in = 0.8f * speech_total * room->voice_wet;
+                    if (vs != 0.0f) y += room_process(&ctx->room_sfx, c, sfx_in, room) * vs;
+                    if (vv != 0.0f) y += room_process(&ctx->room_voice, c, voice_in, room) * vv;
+                }
+                if (enhanced) {
+                    const float knee = 0.82f * 32767.0f, room_left = 32767.0f - knee;
+                    if (fabsf(y) > knee)
+                        y = copysignf(knee + room_left * tanhf((fabsf(y) - knee) / room_left), y);
+                }
                 if (y > 32767.0f) y = 32767.0f;
                 if (y < -32768.0f) y = -32768.0f;
                 out[i * 2u + c] = (int16_t)y;
@@ -1268,6 +1384,13 @@ void rfx_audio_update(rfx_audio_ctx_t *ctx, const rfx_render_state_t *state,
     if (!isfinite(muffle) || muffle < 0.0f) muffle = 0.0f;
     if (muffle > 1.0f) muffle = 1.0f;
     pthread_mutex_lock(&ctx->lock);
+    if (atomic_load(&ctx->room_reverb) && atomic_load(&ctx->scene_mode) != state->scene_mode) {
+        dsp_reset(&ctx->room_sfx);
+        dsp_reset(&ctx->room_voice);
+    }
+    atomic_store(&ctx->scene_mode, state->scene_mode);
+    atomic_store(&ctx->drunk_pct, isfinite(state->drunk_shader_pct)
+        ? fmaxf(0.0f, fminf(1.0f, state->drunk_shader_pct)) : 0.0f);
     const bool freeze_narrative = ctx->paused;
     const bool async_active = audio_async_active(ctx);
     if (!freeze_narrative) {

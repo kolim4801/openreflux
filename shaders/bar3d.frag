@@ -52,6 +52,7 @@ in mediump vec3 v_entry_normal;
 in mediump vec4 v_entry_light;
 flat in mediump int v_surface_layer;
 flat in vec3 v_material_tint;
+flat in vec3 v_material_tint_srgb;
 flat in highp uvec2 v_material;
 uniform sampler2D u_tex_diff;
 uniform mediump sampler2DArray u_tex_array;
@@ -260,7 +261,7 @@ void main() {
             frag_color = vec4(bar_finish(out_glow, true), 1.0);
             return;
         }
-        vec3 tint = pow(max(base_tint, vec3(0.0)), vec3(1.0 / 2.2));
+        vec3 tint = u_mobile_layout ? v_material_tint_srgb : pow(max(u_material_tint, vec3(0.0)), vec3(1.0 / 2.2));
         vec3 albedo = diffuse.rgb * tint;
         if (u_bar_look == 1 && (flags & 48) != 0) {
             float reflection = mirror_reflection();

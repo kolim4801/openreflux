@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.3
+
+- Added optional pure-C23, zero-dependency **Room Audio / DSP** under `Settings -> Audio & Video -> ROOM AUDIO`. Default `OFF` preserves exact 1:1 dry parity; `room_reverb` persists in `settings.cfg` via `rfx_host_settings_t` byte 10 with zero ABI change. Scene-aware Schroeder/Freeverb-lite stereo reverb adds a warm `BAR3D` lounge, tiled `RESTROOM3D` mirror slapback, and subtle `TABLETOP` intimacy, alongside intoxication-linked biquad low-pass warmth, subtle L/C/R glass panning (`pan_slot`), and a smooth `tanhf` soft bus limiter.
+- Optimized shaders and GL sync (`61ca74d`): panning `bar3d` is `2.01x` faster (`332.12 ms -> 164.86 ms`), CRT post-FX `1.54x` faster (`15.02 ms -> 9.78 ms`), and `PREP_CARDS` `1.16x` faster (`33.18 ms -> 28.72 ms`). Cached MSAA blit validation removes the per-frame `glGetError()` pipeline stall; other changes skip MSAA on software rasterizers, precompute sRGB tint per vertex, skip opaque `compute_backdrop()`, remove discarded CRT/Retro fetches, and use integer `bayer4()` bit ops.
+
 ## v0.2.2
 
 - Narrowed and shifted the timed-puzzle `PREP_CARDS` title banner (`x=166, w=654, y=90`) to clear the top-left `ESC` icon, top `Speed Clock`, and top-right scoreboard.

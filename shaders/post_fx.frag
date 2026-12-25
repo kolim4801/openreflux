@@ -9,16 +9,13 @@ uniform float u_time;
 uniform vec2 u_res;
 
 float bayer4(vec2 pos) {
-    vec2 p = mod(floor(pos), 4.0);
-    vec2 lo = mod(p, 2.0);
-    vec2 hi = floor(p * 0.5);
-    float a = mod(2.0 * lo.x + 3.0 * lo.y, 4.0);
-    float b = mod(2.0 * hi.x + 3.0 * hi.y, 4.0);
-    return (4.0 * a + b + 0.5) / 16.0;
+    highp ivec2 q = ivec2(floor(pos)) & 3;
+    int a = ((q.x & 1) << 1) + ((q.y & 1) * 3);
+    int b = ((q.x >> 1) << 1) + ((q.y >> 1) * 3);
+    return (float((a & 3) * 4 + (b & 3)) + 0.5) * 0.0625;
 }
 
 void main() {
-    vec4 c = texture(u_tex, v_uv);
     if (u_mode == 1) {
         vec2 p = v_uv * 2.0 - 1.0;
         vec2 uv = (p * (1.0 + 0.06 * dot(p, p)) + 1.0) * 0.5;
@@ -26,7 +23,7 @@ void main() {
             frag_color = vec4(0.0, 0.0, 0.0, 1.0);
             return;
         }
-        c = texture(u_tex, uv);
+        vec4 c = texture(u_tex, uv);
         float scan = 0.94 + 0.06 * sin(uv.y * u_res.y * 3.14159);
         float stripe = mod(floor(uv.x * u_res.x), 3.0);
         vec3 mask = vec3(stripe < 1.0 ? 1.0 : 0.94,
@@ -35,6 +32,7 @@ void main() {
         float vignette = 1.0 - 0.12 * clamp(dot(p, p), 0.0, 1.0);
         frag_color = vec4(c.rgb * scan * mask * vignette, c.a);
     } else if (u_mode == 2) {
+        vec4 c = texture(u_tex, v_uv);
         float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114));
         vec3 ink = mix(vec3(0.015, 0.01, 0.015), vec3(1.0, 0.96, 0.85), step(bayer4(v_uv * u_res), lum));
         if (c.r - max(c.g, c.b) > 0.22 && c.r > 0.28) ink = c.rgb;
@@ -42,10 +40,11 @@ void main() {
     } else if (u_mode == 3) {
         vec2 size = vec2(384.0, 216.0);
         vec2 cell = floor(v_uv * size);
-        c = texture(u_tex, (cell + 0.5) / size);
+        vec4 c = texture(u_tex, (cell + 0.5) / size);
         vec3 col = clamp(c.rgb + (bayer4(cell) - 0.5) / 31.0, 0.0, 1.0);
         frag_color = vec4(floor(col * 31.0 + 0.5) / 31.0, c.a);
     } else if (u_mode == 4) {
+        vec4 c = texture(u_tex, v_uv);
         vec2 px = 1.0 / max(u_res, vec2(1.0));
         vec3 neighbors = (texture(u_tex, v_uv + vec2(px.x, 0.0)).rgb +
                           texture(u_tex, v_uv - vec2(px.x, 0.0)).rgb +
@@ -58,6 +57,6 @@ void main() {
         float pulse = 0.97 + 0.03 * sin(v_uv.y * 80.0 - u_time * 2.0);
         frag_color = vec4(clamp((mix(c.rgb, split, 0.55) + glow) * pulse, 0.0, 1.0), c.a);
     } else {
-        frag_color = c;
+        frag_color = texture(u_tex, v_uv);
     }
 }
