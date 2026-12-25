@@ -1080,7 +1080,7 @@ void rfx_audio_battle_banter(rfx_audio_ctx_t *ctx, const rfx_render_state_t *sta
                 }
             }
             if ((edges & RFX_SFX_WIN) && hud->story_level >= 4 &&
-                state->femme_intox >= state->femme_max_intox + 5)
+                (hud->match_outcome == 2 || state->femme_intox >= state->femme_max_intox + 5))
                 play_extra(ctx, SFX_LEVEL4_OVERKILL_PUKE);
             if (!same_scene || ux->active_vfx_kind != ctx->prev_vfx_kind ||
                 (ux->active_vfx_frame == 0 && ctx->prev_vfx_frame != 0)) {

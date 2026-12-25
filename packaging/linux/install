@@ -13,7 +13,7 @@ Usage: install (--engine-only | --pak FILE | --steam-dir DIR | --auto-steam) [op
   --packer BIN               RefluxPack executable (default: package bin or PATH)
   --profile vim1s|1080p      Video profile for a new pack
   --video-codec h264|av1     Video codec for a new pack
-  --ruleset classic|extended Default game rules (default: classic)
+  --ruleset classic|extended Default game rules (default: extended)
   --game-dir DIR             Also write a console launch.sh in DIR
   --no-launcher              Skip the desktop entry
   --force                    Replace an existing pack or console launch.sh
@@ -73,12 +73,32 @@ write_launcher() {
     printf '#!/bin/sh\nset -eu\n'
     shell_value OPENREFLUX_BIN "$engine"
     shell_value PAK_PATH "$pak_path"
+    shell_value SAVE_PATH "$save_path"
     shell_value RULESET "$ruleset"
     cat <<'LAUNCHER'
-if [ -f "$PAK_PATH" ]; then
-    exec "$OPENREFLUX_BIN" --pak "$PAK_PATH" --ruleset "$RULESET" "$@"
+has_pak=0; has_save=0; has_ruleset=0; passthrough=0; skip_save=0
+for arg in "$@"; do
+    case $arg in
+        --pak) has_pak=1 ;;
+        --save) has_save=1 ;;
+        --ruleset) has_ruleset=1 ;;
+        --help|-h) passthrough=1 ;;
+        --soak-99|--search-reference|--import-search) skip_save=1 ;;
+    esac
+done
+if [ "$passthrough" = 1 ]; then
+    exec "$OPENREFLUX_BIN" "$@"
 fi
-exec "$OPENREFLUX_BIN" --ruleset "$RULESET" "$@"
+if [ "$has_ruleset" = 0 ] && [ "$skip_save" = 0 ]; then
+    set -- --ruleset "$RULESET" "$@"
+fi
+if [ "$has_save" = 0 ] && [ "$skip_save" = 0 ]; then
+    set -- --save "$SAVE_PATH" "$@"
+fi
+if [ "$has_pak" = 0 ] && [ -f "$PAK_PATH" ]; then
+    set -- --pak "$PAK_PATH" "$@"
+fi
+exec "$OPENREFLUX_BIN" "$@"
 LAUNCHER
 }
 
@@ -125,7 +145,7 @@ usmap=
 packer=
 profile=
 codec=
-ruleset=classic
+ruleset=extended
 game_dir=
 launcher=1
 force=0
@@ -192,7 +212,7 @@ case $mode in
             if [ -x "$PKG_DIR/bin/RefluxPack" ]; then
                 packer=$PKG_DIR/bin/RefluxPack
             else
-                packer=$(command -v RefluxPack) || die 'RefluxPack not found (use --packer)'
+                packer=$(command -v RefluxPack || command -v reflux_pack || command -v reflux-pack) || die 'RefluxPack not found (use --packer)'
             fi
         fi
         [ -f "$packer" ] && [ -x "$packer" ] || die 'RefluxPack must be an executable file'
@@ -205,6 +225,7 @@ case $data_home in /*) ;; *) die 'XDG_DATA_HOME must be an absolute path' ;; esa
 install_dir=$data_home/openreflux
 engine=$install_dir/bin/openreflux
 pak_path=$install_dir/reflux_assets.pak
+save_path=$install_dir/openreflux.sav
 wrapper=$HOME/.local/bin/openreflux
 desktop=$data_home/applications/openreflux.desktop
 

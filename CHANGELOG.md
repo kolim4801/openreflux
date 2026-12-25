@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.7]
+
+2026-12-25
+
+- Fix Linux installer save persistence and launcher argument handling; default to the extended ruleset.
+- Find RefluxPack on PATH as `RefluxPack`, `reflux_pack`, or `reflux-pack`.
+- Fix the Level 4/5 overkill puke SFX race using `hud->match_outcome == 2` when intoxication updates are delayed.
+
 ## [0.2.6]
 
 2026-12-25
