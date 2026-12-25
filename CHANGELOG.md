@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.1
+
+- Applied 1:1 gothic torn-parchment UI polish across all v0.2.0 menus and HUD: centered seventh Extras Hub button, Relic Shop icons and layout without a duplicate coin or top line, non-overlapping left-side Puzzle hint card, bright emerald checkmarks, dark pill behind the speed clock, and Pit-Stop GoddessKey sizing.
+- Matched original UE5 `PREP_CARDS` card-view and hover-popup behavior 1:1: turn start, post-card-play, Cancel, and mouse-off show unobstructed fanned cards with a glowing `Pick a Shot` and no popup; hover or keyboard/gamepad navigation through `rfx_render_prep_focus_card` lifts the focused card and shows the bottom torn-parchment popup. Added inverse-rotated card hit-testing and popup hit-test exclusion, and cleaned up the HUD by hiding `CROWD VOTE` and tucking `Speed Clock` / `2ND RULE` inside the frame.
+
 ## v0.2.0
 
 - Restored exact 1:1 original UE5 Bar Scene parity across 54 souls: 35 Sin, 2 Key, 3 Cursed (`10c`) at the Restroom Mirror on loss (`+5/+8/+12` cumulative, `+25` maximum intoxication), 3 Lost (`50c`) ranking up Check/Double-Fist/Cool Off, 7 Virtue (`50c`, `+5` maximum intoxication each), 4 Common next-round buffs (`50c`), Black Bunny (`+50c` plus trophy), and Bar Drink (`Rule_Gauge=1`). Added animated floating 3D soul ghosts, active buff chips, and `RFX_MENU_SEARCH_OFFER` details.

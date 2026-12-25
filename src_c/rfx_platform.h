@@ -152,6 +152,9 @@ void rfx_render_frame(rfx_render_ctx_t *ctx, const rfx_render_state_t *state,
                       uint8_t player_hand, uint8_t subtitle, const rfx_video_frame_t *video_frame, float time_sec);
 /* The most recently rendered choices own pointer input even in the gaps. */
 bool rfx_render_menu_pointer(const rfx_render_ctx_t *ctx, float x, float y, rfx_menu_hit_t *hit);
+void rfx_render_prep_clear_focus(rfx_render_ctx_t *ctx);
+void rfx_render_prep_focus_card(rfx_render_ctx_t *ctx, uint8_t card_index);
+bool rfx_render_prep_pointer(rfx_render_ctx_t *ctx, float x, float y, bool activate, uint32_t *out_buttons);
 void rfx_render_shutdown(rfx_render_ctx_t *ctx);
 
 typedef struct rfx_pvp_net_ctx rfx_pvp_net_ctx_t;

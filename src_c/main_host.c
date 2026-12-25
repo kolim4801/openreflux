@@ -830,13 +830,24 @@ int main(int argc, char **argv)
             }
             pending_yaw += input.look_yaw_delta;
             pending_pitch += input.look_pitch_delta;
+            const bool prep = !soak && menu.menu_page == RFX_MENU_CLOSED &&
+                state.scene_mode == RFX_SCENE_TABLETOP && hud.match_phase == RFX_PHASE_PREP_CARDS;
             if (pointer.present && !soak) {
                 rfx_menu_hit_t hit = {RFX_POINTER_NO_ROW, RFX_POINTER_FOCUS};
-                bool captured = rfx_render_menu_pointer(renderer, pointer.x, pointer.y, &hit);
+                const bool captured = rfx_render_menu_pointer(renderer, pointer.x, pointer.y, &hit);
+                if (prep && captured) rfx_render_prep_clear_focus(renderer);
                 if (hit.action != RFX_POINTER_FOCUS)
                     (void)openreflux_ada_menu_pointer(hit.row, pointer.activate ? hit.action : RFX_POINTER_FOCUS);
-                else if (pointer.activate && !captured)
-                    input.buttons_pressed |= RFX_BTN_CONFIRM;
+                else if (!captured) {
+                    const bool handled = prep && rfx_render_prep_pointer(renderer, pointer.x, pointer.y,
+                                                                        pointer.activate, &input.buttons_pressed);
+                    if (pointer.activate && !handled) input.buttons_pressed |= RFX_BTN_CONFIRM;
+                }
+            }
+            if (prep && ((input.buttons_pressed & RFX_BTN_CANCEL) != 0 || input.move_x > 0.5f))
+                rfx_render_prep_clear_focus(renderer);
+            else if (prep && hud.hand_count > 0 && (input.move_y < -0.5f || input.move_y > 0.5f || input.move_x < -0.5f)) {
+                rfx_render_prep_focus_card(renderer, hud.ui_cursor < hud.hand_count ? hud.ui_cursor : 0u);
             }
             if (soak) {
                 input.buttons_pressed = (count & 1) ? RFX_BTN_CONFIRM : 0U;
