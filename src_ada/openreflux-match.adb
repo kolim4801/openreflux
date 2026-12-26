@@ -532,7 +532,7 @@ package body OpenReflux.Match is
       end if;
       declare
          Upgrade : constant Card_Tier :=
-           (if Extended (State) then State.Config.Soul_Trick_Ranks (C) else 0);
+           State.Config.Soul_Trick_Ranks (C);
       begin
          Add_Card (State, C, Card_Tier'Max (Base_Tier, Upgrade));
       end;
@@ -540,7 +540,7 @@ package body OpenReflux.Match is
 
    function Base_Check_Tier (State : Match_State) return Play_Tier is
      (Card_Tier'Max (State.Config.Active_Lost_Tier + 1,
-       (if Extended (State) then State.Config.Soul_Trick_Ranks (Card_Check) else 0)));
+       State.Config.Soul_Trick_Ranks (Card_Check)));
 
    function Random_Card (RNG : in out Random.RNG_State) return Card_Id is
       Choices : constant array (1 .. 10) of Card_Id :=
@@ -666,8 +666,7 @@ package body OpenReflux.Match is
                if C = Card_None then
                   Deal_Basic_Card (State, RNG);
                else
-                  Add_Card (State, C, (if Extended (State)
-                    then Card_Tier'Max (1, State.Config.Soul_Trick_Ranks (C)) else 1));
+                  Add_Card (State, C, Card_Tier'Max (1, State.Config.Soul_Trick_Ranks (C)));
                end if;
             end;
          end if;

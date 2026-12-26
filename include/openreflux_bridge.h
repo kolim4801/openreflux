@@ -459,7 +459,8 @@ uint8_t openreflux_ada_query_ending_scene(rfx_ending_scene_t *out);
 uint8_t openreflux_ada_query_ui_extra(rfx_ui_extra_state_t *out);
 /* Copies an SRO1 reference into a fresh isolated session after mounting the local pack. */
 enum rfx_status openreflux_ada_mount_search_reference(const rfx_mmap_view_t *view);
-/* Imports the same reference into the active native save on a fresh instance. */
+/* Both persistent entry points accept OPF1 or legacy SRO1 on a fresh instance. */
+enum rfx_status openreflux_ada_import_profile(const rfx_mmap_view_t *view);
 enum rfx_status openreflux_ada_import_search_reference(const rfx_mmap_view_t *view);
 enum rfx_status openreflux_ada_query_search_offer(rfx_search_offer_ui_t *offer);
 enum rfx_status openreflux_ada_query_bar_soul(rfx_bar_soul_ui_t *out);

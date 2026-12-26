@@ -119,7 +119,13 @@ package body OpenReflux.Save is
       for Snapshot of Save.Snapshots loop
          Version := Unsigned_8'Max (Version, Search_Reference.Save_Version (Snapshot.Stored_Search));
       end loop;
-      if Save.Lust_Tip then Version := 4; end if;
+      -- Preserve an explicit false tip even when a room visit would trigger legacy migration.
+      if Save.Lust_Tip or else (Save.Mode = Reflux_Extended and then
+        (Save.Active.Room_Visits > 0 or else
+         (for some S of Save.Snapshots => S.Occupied and then S.Room_Visits > 0)))
+      then
+         Version := 4;
+      end if;
       if Has_V5 then Version := 5; end if;
       Put (Blob, 4, 2, Unsigned_64 (Version));
       Put (Blob, Lust_Tip_Offset, 1, Bit (Save.Lust_Tip));

@@ -163,6 +163,8 @@ package OpenReflux.FFI is
      with Export, Convention => C, External_Name => "openreflux_ada_mount_search_reference";
    function Import_Search_Reference (View_Ptr : System.Address) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_import_search_reference";
+   function Import_Profile (View_Ptr : System.Address) return Unsigned_8
+     with Export, Convention => C, External_Name => "openreflux_ada_import_profile";
    function Query_Search_Offer (Offer_Ptr : System.Address) return Unsigned_8
      with Export, Convention => C, External_Name => "openreflux_ada_query_search_offer";
    function Query_Bar_Soul (Out_Ptr : System.Address) return Unsigned_8

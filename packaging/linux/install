@@ -83,7 +83,7 @@ for arg in "$@"; do
         --save) has_save=1 ;;
         --ruleset) has_ruleset=1 ;;
         --help|-h) passthrough=1 ;;
-        --soak-99|--search-reference|--import-search) skip_save=1 ;;
+        --soak-99|--search-reference|--import-search|--import-profile) skip_save=1 ;;
     esac
 done
 if [ "$passthrough" = 1 ]; then

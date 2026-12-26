@@ -185,6 +185,21 @@ AV1 packs use the same RPK1 clip IDs and timestamps. Flag bit 2 identifies IVF v
 
 `reflux_pack --inspect-search-save /path/to/GameData.sav` reads an original UE 5.8 game save and prints the recorded bar assignments, acquired souls and coin balance as JSON. Add `--steam-dir` and `--usmap` to resolve those soul IDs against the installed definitions and include prices, acquisition effects and placed interaction geometry where the map provides it. The command opens the input read-only. Keep local saves and inspection output outside version control.
 
+### Transferring an original profile
+
+RefluxPack 0.1.7 reads UE 5.8 `GameData.sav` files without modifying them. Omit `--profile-out` to inspect the profile as JSON. For a profile without an active search, use two unused output paths.
+
+```sh
+RefluxPack --inspect-profile /path/to/GameData.sav --profile-out /path/to/profile.opf
+openreflux --ruleset classic --import-profile /path/to/profile.opf --save /path/to/native.sav
+```
+
+For an active search with bar offers or nonzero alcohol after a win, add `--steam-dir /path/to/game --usmap /path/to/game.usmap` to RefluxPack and `--pak /path/to/reflux_assets.pak` to OpenReflux. The 128-byte `OPF1` header can carry a trailing `SRO1`, `SRO2` or `SRO3` record. Only transfers with this record require a navigation pack.
+
+Both `--import-profile` and `--import-search` accept `OPF1` or legacy `SRO1` with `--ruleset classic` or `--ruleset extended`. Resume with the same `--save` path and omit the import option. The native save retains the chosen ruleset and exact verified coin balance, XP, level, candles, stage, round, endings, keys, soul unlocks, trick ranks, pending effects and search offers.
+
+Unsupported data, including nonempty `SeenPaintingIDs` with unverified identifiers, stops conversion before output creation. Neither step overwrites an existing file. Keep original and native saves, transfer files, inspection output, mappings and local packs outside version control.
+
 ### Isolated first-win search preview
 
 Generate a reference from a local save recorded during the bar search after the first win.
@@ -215,7 +230,7 @@ build/x86_64_rel/openreflux --pak /path/to/reflux_assets.pak --save build/import
 
 The import creates the destination atomically and requires a new path. It starts with the recorded alcohol, coins, offers and supported acquired souls. The standard save holds those offers together with the target geometry. A purchase checkpoints the new balance and unlock before the acquisition presentation. Resume the native save from the title menu. The recorded offers remain available through exploration and are cleared when the next duel finishes. The imported save can continue normal play. The separate `--search-reference` option still runs the resettable preview in memory.
 
-A native save remains 2,560 bytes. A marked record at byte 86 of a run snapshot occupies its existing 170-byte reserved tail. The native coin and unlock fields are authoritative. An all-zero tail carries no pending offers. The runtime reads v1 through v4 saves. It writes the earliest compatible version for the recorded features. Rank V searches require v3 and keep their purchased boosts in the search tail. The persistent room tip requires v4. An older extended save that records a room visit receives the tip on load. Use a binary that supports the saved version.
+A native save remains 2,560 bytes. A marked record at byte 86 of a run snapshot occupies its existing 170-byte reserved tail. The native coin and unlock fields are authoritative. An all-zero tail carries no pending offers. The runtime reads v1 through v5 saves. It writes the earliest compatible version for the recorded features. Rank V searches require v3 and keep their purchased boosts in the search tail. The persistent room tip requires v4. An older extended save that records a room visit receives the tip on load. Version 5 stores pending buffs, stat and buff offers, the virtue mask and search capacity and usage.
 
 ### Offers after solo victories
 

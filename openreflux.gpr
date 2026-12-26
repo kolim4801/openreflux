@@ -24,6 +24,7 @@ library project OpenReflux is
      ("OpenReflux", "OpenReflux.FFI", "OpenReflux.Pak", "OpenReflux.RNG",
       "OpenReflux.Match", "OpenReflux.Bar3D", "OpenReflux.Seals",
       "OpenReflux.PvP", "OpenReflux.Save", "OpenReflux.Search_Reference",
+      "OpenReflux.Profile_Transfer",
       "OpenReflux.Puzzles", "OpenReflux.Challenges");
    for Library_Auto_Init use "false";
 

@@ -5,6 +5,7 @@ with OpenReflux.Bar3D;
 with OpenReflux.Challenges;
 with OpenReflux.Match;
 with OpenReflux.Pak;
+with OpenReflux.Profile_Transfer;
 with OpenReflux.PvP;
 with OpenReflux.Puzzles;
 with OpenReflux.RNG;
@@ -1066,7 +1067,7 @@ package body OpenReflux.FFI is
       E.Bloom_Enabled := True;
       E.Rumble_Enabled := True;
       E.Fresh_Starter := Save_Bytes = System.Null_Address;
-      E.Reference_Eligible := E.Fresh_Starter and then Ruleset_Mode = 1;
+      E.Reference_Eligible := E.Fresh_Starter;
       E.Prologue_Next := (if E.Fresh_Starter then 1 else 0);
       Save.Init_Fresh (E.Save, OpenReflux.Ruleset_Mode'Val (Ruleset_Mode));
       if Save_Bytes /= System.Null_Address then
@@ -1610,6 +1611,7 @@ package body OpenReflux.FFI is
          return;
       end if;
       Sync (E);
+      A.Souls_Swallowed := A.Souls_Swallowed and not Profile_Transfer.Rank_V_Mask;
       E.Run_Turns := E.Run_Turns + Natural'Min (M.Turn_Number, Natural'Last - E.Run_Turns);
       if Run_Won then
          if E.Run_Wins < Natural'Last then E.Run_Wins := E.Run_Wins + 1; end if;
@@ -1961,13 +1963,64 @@ package body OpenReflux.FFI is
      (E.Search.Enabled and then E.Scene = Scene_Bar3D and then E.Navigation.Cells /= System.Null_Address
       and then not E.Save.Active.Search_After_Loss);
 
+   procedure Apply_Profile (S : in out Save.Save_State; P : Profile_Transfer.Profile_Data) is
+      A renames S.Active;
+   begin
+      S.Strong_1_5x_Unlocked := P.Strong_Unlocked;
+      S.Total_XP_Drunk := P.Total_XP;
+      S.Player_Level := P.Player_Level;
+      S.Earned_Candles := P.Earned_Candles;
+      S.Persistent_Coins := P.Coins;
+      S.Endings_Unlocked_Mask := P.Endings_Mask;
+      S.Seen_Riveder := Save.Is_Ending_Unlocked (S, Ending_Riveder_Le_Stelle);
+      S.Darling_Died_Unlocked := Save.Is_Ending_Unlocked (S, Ending_Darling_Died);
+      S.Earned_Souls_Bitset := P.Earned_Souls_Mask;
+      S.Goddess_Fragment_Ever_Seen := P.Fragment_Seen;
+      S.Lust_Tip := P.Lust_Tip;
+      S.Earned_Cursed_Count := P.Earned_Cursed;
+      S.Earned_Lost_Tier := P.Earned_Lost;
+      S.Earned_Virtue_Count := P.Earned_Virtue;
+      S.Virtue_Earned_Mask := P.Virtue_Mask;
+      S.Win_Count := P.Win_Count;
+      S.Trick_Ranks := P.Trick_Ranks;
+      S.Soul_Trick_Ranks := P.Soul_Trick_Ranks;
+      S.Next_Round_Soul_Flags := P.Next_Round_Buffs;
+      S.Stat_Soul_Offer_Id := P.Stat_Soul_Offer_Id;
+      S.Buff_Soul_Offer_Id := P.Buff_Soul_Offer_Id;
+      S.Search_Used_And_Cap := P.Search_Used_And_Cap;
+      A.Story_Stage := P.Story_Stage;
+      A.Round_Index := P.Round_Index;
+      A.Location := P.Location;
+      A.Difficulty := (if P.Difficulty_Strong then Diff_Strong else Diff_Straight);
+      A.Max_Intox_Delta := P.Max_Intox_Delta;
+      A.Cursed_Count := P.Earned_Cursed;
+      A.Lost_Tier := P.Earned_Lost;
+      A.Candles_Left := P.Active_Candles;
+      A.Virtue_Count := P.Earned_Virtue;
+      A.Key_Flags := P.Key_Flags;
+      A.Room_Visits := P.Room_Visits;
+      A.Triptych_Progress := P.Triptych_Progress;
+      A.Chat_Buff := P.Chat_Buff;
+      A.Souls_Swallowed := P.Active_Souls_Mask;
+      for D in Search_Reference.Drink_Index loop
+         if (P.Pending_Rank5_Boosts and Shift_Left (U8'(1), D)) /= 0 then
+            A.Souls_Swallowed := A.Souls_Swallowed or Search_Reference.Unlock (D, Search_Reference.Boost_Rank);
+         end if;
+      end loop;
+      A.Has_Lost_This_Run := P.Has_Lost_This_Run;
+      A.Search_After_Loss := P.Search_After_Loss;
+      A.Occupied := True;
+      A.Stored_Search := P.Stored_Search;
+   end Apply_Profile;
+
    function Load_Search_Reference (View_Ptr : System.Address; Persist : Boolean) return U8 is
       View : Mmap_View with Import, Address => View_Ptr;
       use Search_Reference;
    begin
       if not Ready then return Not_Ready; end if;
       if View_Ptr = System.Null_Address or else View.Base_Ptr = System.Null_Address or else
-        View.Byte_Length not in Header_Size .. Max_File_Size
+        View.Byte_Length not in Header_Size .. Profile_Transfer.Max_File_Size
+        or else (not Persist and then View.Byte_Length > Max_File_Size)
       then
          return Invalid_Argument;
       end if;
@@ -1975,32 +2028,61 @@ package body OpenReflux.FFI is
          E renames Pointers.To_Pointer (Engine_Addr).all;
          Data : Search_Reference.Bytes (1 .. Natural (View.Byte_Length))
            with Import, Address => View.Base_Ptr;
-         State : constant Reference := Read (Data);
+         Previous_Save : constant Save.Save_State := E.Save;
+         Previous_Search : constant Reference := E.Search;
+         Previous_Preview : constant Boolean := E.Search_Preview;
+         Candidate : Save.Save_State := Previous_Save;
+         State : Reference;
          Valid : Boolean;
       begin
          if not E.Reference_Eligible or else E.Tick_Counter /= 0 or else E.Scene /= Scene_Title
-           or else E.Navigation.Cells = System.Null_Address
+           or else (not Persist and then E.Save.Mode /= Reflux_Extended)
          then
             return Invalid_Argument;
          end if;
-         if not State.Enabled then return Invalid_Data; end if;
+         if Persist and then Data (1 .. 4) = [79, 80, 70, 49] then  -- OPF1
+            declare
+               P : constant Profile_Transfer.Profile_Data := Profile_Transfer.Read (Data);
+            begin
+               if not P.Valid then return Invalid_Data; end if;
+               if P.Has_Search and then E.Navigation.Cells = System.Null_Address then
+                  return Invalid_Argument;
+               end if;
+               Apply_Profile (Candidate, P);
+               State := P.Search;
+            end;
+         else
+            if E.Navigation.Cells = System.Null_Address or else View.Byte_Length > Max_File_Size then
+               return Invalid_Argument;
+            end if;
+            State := Read (Data);
+            if not State.Enabled then return Invalid_Data; end if;
+            if Persist then Candidate.Active.Stored_Search := Store (Data); end if;
+            Candidate.Persistent_Coins := State.Coins;
+            Candidate.Active.Round_Index := 1;
+            Candidate.Win_Count := 1;
+            Candidate.Earned_Souls_Bitset := State.Acquired;
+            Candidate.Active.Souls_Swallowed := State.Acquired;
+         end if;
+         Candidate.Snapshot_Occupied_Mask := 0;
+         Candidate.Snapshots := [others => (others => <>)];
+         E.Save := Candidate;
          E.Search := State;
          E.Search_Preview := not Persist;
-         if Persist then E.Save.Active.Stored_Search := Store (Data); end if;
+         Restore (E, Valid);
+         if not Valid then
+            E.Save := Previous_Save;
+            E.Search := Previous_Search;
+            E.Search_Preview := Previous_Preview;
+            return Invalid_Data;
+         end if;
+         -- Stored references omit the original coin balance.
+         E.Search := State;
          E.Reference_Eligible := False;
          E.Fresh_Starter := False;
          E.Opening_Left := 0;
          E.Prologue_Next := 0;
-         E.Save.Snapshot_Occupied_Mask := 0;
-         E.Save.Snapshots := [others => (others => <>)];
          Bump_Save_Revision (E);
-         E.Save.Persistent_Coins := State.Coins;
-         E.Save.Active.Round_Index := 1;
-         E.Save.Win_Count := 1;
-         E.Save.Earned_Souls_Bitset := State.Acquired;
-         E.Save.Active.Souls_Swallowed := State.Acquired;
-         Restore (E, Valid);
-         if not Valid then return Invalid_Data; end if;
       end;
       return OK;
    end Load_Search_Reference;
@@ -2009,6 +2091,9 @@ package body OpenReflux.FFI is
      (Load_Search_Reference (View_Ptr, Persist => False));
 
    function Import_Search_Reference (View_Ptr : System.Address) return U8 is
+     (Load_Search_Reference (View_Ptr, Persist => True));
+
+   function Import_Profile (View_Ptr : System.Address) return U8 is
      (Load_Search_Reference (View_Ptr, Persist => True));
 
    function Query_Search_Offer (Offer_Ptr : System.Address) return U8 is
@@ -2342,7 +2427,7 @@ package body OpenReflux.FFI is
             when Zone_Room_Door =>
                Enter_Femme_Room (B, Triggered);
                if B.Location = Loc_Room then
-                  if not Triggered and then E.Save.Mode = Reflux_Extended then
+                  if not Triggered then
                      E.Save.Lust_Tip := True;
                      Bump_Save_Revision (E);
                   end if;

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.1]
+
+2026-12-26
+
+- RefluxPack 0.1.7 exports original UE 5.8 profiles as `OPF1`. Classic 101 and Reflux Extended can import saves with or without an active search, preserving verified coins, unlocks, ranks, endings and campaign progress. Unsupported input fails before creating a save.
+- Classic now applies `Soul_Trick_Ranks` and records the Lust tip on room visits. Imported Rank V boosts expire after one duel.
+- Added `test_profile_transfer` for both rulesets, save and resume, duel completion, all 11 endings and corrupt input rejection.
+- Updated release links, package filenames, checksums and the documented installer default.
+
 ## [1.0.0]
 
 2026-12-26

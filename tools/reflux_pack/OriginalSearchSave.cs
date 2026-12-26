@@ -10,10 +10,17 @@ internal static class OriginalSearchSave
     private static readonly UnicodeEncoding Utf16 = new(false, false, true);
 
     internal sealed record Assignment(string Spot, string SoulId);
-    internal sealed record SearchState(bool InProgress, int PlayerAlcohol, int RemainingSearchCount,
+    internal sealed record SearchState(bool InProgress, bool? Win, int PlayerAlcohol, int RemainingSearchCount,
         int MaxSearchCount, IReadOnlyList<Assignment> Assignments);
-    internal sealed record Snapshot(int SaveDataVersion, int ClearRoundIndex, int LevelWinCount, int Coins,
-        IReadOnlyDictionary<string, int> AcquiredSoulCounts, IReadOnlyList<string> RecentAcquiredSoulIds,
+    internal sealed record Snapshot(int SaveDataVersion, int ClearRoundIndex, int? GameLevel, int LevelWinCount,
+        int ChallengeBattleRound, int Coins, int LP, int? PlayerLevel, int TotalXP, string? Difficulty,
+        int OneNightCount, bool HasWonAgainstFam, bool BarDrinkBonusPending, int PersistentAlcoholMaxBonus,
+        int? AlcoholMax, IReadOnlyList<int> UnlockedDrinkIds, IReadOnlyDictionary<int, int> SkillItemRanks,
+        IReadOnlyDictionary<int, int> SeenSkillRanks, IReadOnlyList<int> AchievedEndingIds,
+        IReadOnlyList<int> EndingIdsReachedThisRun, IReadOnlyList<string> AcquiredTipIds,
+        IReadOnlyList<string> SeenPaintingIds, IReadOnlyList<string> OwnedKeyItemIds,
+        IReadOnlyList<string> EverAcquiredKeyItemIds, IReadOnlyList<string> PendingNextRoundSoulIds,
+        IReadOnlyList<string> RecentAcquiredSoulIds, IReadOnlyDictionary<string, int> AcquiredSoulCounts,
         SearchState? Search);
     private sealed record PropertyType(string Name, PropertyType[] Parameters);
     private sealed record Property(PropertyType Type, long Start, long End, byte Flags);
@@ -42,10 +49,54 @@ internal static class OriginalSearchSave
         var fields = ReadProperties(reader, file.Length);
         if (file.Length - file.Position != sizeof(int) || reader.ReadInt32() != 0)
             throw new InvalidDataException("Unexpected end marker for the saved game.");
-        return new Snapshot(
-            Number(reader, fields, "SaveDataVersion"), Number(reader, fields, "ClearRoundIndex"),
-            Number(reader, fields, "LevelWinCount"), Number(reader, fields, "Coins"),
-            ReadAcquired(reader, fields), ReadRecent(reader, fields), ReadSearch(reader, fields));
+        int N(string name) => Number(reader, fields, name);
+        int? Optional(string name) => fields.ContainsKey(name) ? N(name) : null;
+        int[] Ids(string name) => ReadArray(reader, fields, name, "IntProperty", ReadInt);
+        string[] Names(string name) => ReadArray(reader, fields, name, "NameProperty", ReadName);
+        Dictionary<int, int> Ranks(string name) => ReadMap(reader, fields, name, "IntProperty", ReadInt);
+        if (Optional("GameLevel") is < 1 or > 5 || Optional("PlayerLevel") is < 1 or > 20)
+            throw new InvalidDataException("Invalid saved game or player level.");
+        return new Snapshot(N("SaveDataVersion"), N("ClearRoundIndex"), Optional("GameLevel"), N("LevelWinCount"),
+            N("ChallengeBattleRound"), N("Coins"), N("LP"), Optional("PlayerLevel"), N("TotalXP"),
+            ReadDifficulty(reader, fields), N("OneNightCount"), BooleanField(fields, "bHasWonAgainstFam") ?? false,
+            BooleanField(fields, "bBarDrinkBonusPending") ?? false, N("PersistentAlcoholMaxBonus"), Optional("AlcoholMax"),
+            Ids("UnlockedDrinkIDs"), Ranks("SkillItemRanks"), Ranks("SeenSkillRanks"), Ids("AchievedEndingIDs"),
+            Ids("EndingIDsReachedThisRun"), Names("AcquiredTipIDs"), Names("SeenPaintingIDs"), Names("OwnedKeyItemIDs"),
+            Names("EverAcquiredKeyItemIDs"), Names("PendingNextRoundSoulIDs"), Names("RecentAcquiredSoulIDs"),
+            ReadMap(reader, fields, "AcquiredSoulCounts", "NameProperty", ReadName, StringComparer.OrdinalIgnoreCase),
+            ReadSearch(reader, fields));
+    }
+
+    private static bool? BooleanField(Dictionary<string, Property> fields, string name)
+    {
+        if (!fields.TryGetValue(name, out var property)) return null;
+        RequireType(property.Type, "BoolProperty", 0);
+        if (property.Start != property.End || property.Flags is not (0 or BoolTrue))
+            throw new InvalidDataException($"Invalid saved boolean {name}.");
+        return property.Flags == BoolTrue;
+    }
+
+    private static string? ReadDifficulty(BinaryReader reader, Dictionary<string, Property> fields)
+    {
+        if (!fields.TryGetValue("Difficulty", out var property)) return null;
+        var type = property.Type;
+        var args = type.Parameters;
+        bool isByte = type.Name == "ByteProperty";
+        if (isByte ? args.Length > 1 : type.Name != "EnumProperty" || args.Length is < 1 or > 2)
+            throw new InvalidDataException("Invalid saved difficulty type.");
+        if (args.Length > 0)
+        {
+            if (args[0].Parameters.Length == 0) RequireType(args[0], "EBCS_Difficulty", 0);
+            else RequireStruct(args[0], "EBCS_Difficulty");
+        }
+        if (args.Length == 2) RequireType(args[1], "ByteProperty", 0);
+        reader.BaseStream.Position = property.Start;
+        const string normal = "EBCS_Difficulty::Normal", hard = "EBCS_Difficulty::Hard";
+        string value = isByte && property.End - property.Start == 1
+            ? ReadByte(reader, property.End) switch { 0 => normal, 1 => hard, _ => throw new InvalidDataException("Unknown difficulty byte.") }
+            : ReadString(reader, property.End);
+        RequireEnd(reader, property.End);
+        return value is normal or hard ? value : throw new InvalidDataException("Unknown saved difficulty.");
     }
 
     private static SearchState? ReadSearch(BinaryReader reader, Dictionary<string, Property> root)
@@ -58,13 +109,6 @@ internal static class OriginalSearchSave
         var fields = ReadProperties(reader, state.End);
         RequireEnd(reader, state.End);
 
-        bool inProgress = false;
-        if (fields.TryGetValue("bInProgress", out var active))
-        {
-            RequireType(active.Type, "BoolProperty", 0);
-            if (active.Start != active.End) throw new InvalidDataException("Unexpected search status encoding.");
-            inProgress = active.Flags == BoolTrue;
-        }
         var assignments = new List<Assignment>();
         if (fields.TryGetValue("SoulAssignments", out var property))
         {
@@ -85,42 +129,46 @@ internal static class OriginalSearchSave
             }
             RequireEnd(reader, property.End);
         }
-        return new SearchState(inProgress, Number(reader, fields, "PlayerAlcohol"),
-            Number(reader, fields, "RemainingSearchCount"), Number(reader, fields, "MaxSearchCount"), assignments);
+        int remaining = Number(reader, fields, "RemainingSearchCount"), max = Number(reader, fields, "MaxSearchCount");
+        if (remaining < 0 || max < 0 || remaining > max) throw new InvalidDataException("Invalid saved search counts.");
+        return new SearchState(BooleanField(fields, "bInProgress") ?? false, BooleanField(fields, "bWin"),
+            Number(reader, fields, "PlayerAlcohol"), remaining, max, assignments);
     }
 
-    private static Dictionary<string, int> ReadAcquired(BinaryReader reader, Dictionary<string, Property> fields)
+    private static Dictionary<T, int> ReadMap<T>(BinaryReader reader, Dictionary<string, Property> fields,
+        string name, string keyType, Func<BinaryReader, long, T> readKey, IEqualityComparer<T>? comparer = null) where T : notnull
     {
-        var acquired = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (!fields.TryGetValue("AcquiredSoulCounts", out var property)) return acquired;
+        var result = new Dictionary<T, int>(comparer);
+        if (!fields.TryGetValue(name, out var property)) return result;
         RequireType(property.Type, "MapProperty", 2);
-        RequireType(property.Type.Parameters[0], "NameProperty", 0);
+        RequireType(property.Type.Parameters[0], keyType, 0);
         RequireType(property.Type.Parameters[1], "IntProperty", 0);
         reader.BaseStream.Position = property.Start;
         if (ReadCount(reader, property.End, 256) != 0)
-            throw new InvalidDataException("Unexpected removed keys in the saved acquisition map.");
+            throw new InvalidDataException($"Unexpected removed keys in {name}.");
         int count = ReadCount(reader, property.End, 256);
         for (int i = 0; i < count; ++i)
         {
-            string soul = ReadString(reader, property.End);
-            int quantity = ReadInt(reader, property.End);
-            if (soul.Length == 0 || quantity <= 0 || !acquired.TryAdd(soul, quantity))
-                throw new InvalidDataException("Invalid saved acquisition count.");
+            T key = readKey(reader, property.End);
+            int value = ReadInt(reader, property.End);
+            if (value < 0 || (name == "AcquiredSoulCounts" && value == 0) || !result.TryAdd(key, value))
+                throw new InvalidDataException($"Invalid or duplicate entry in {name}.");
         }
         RequireEnd(reader, property.End);
-        return acquired;
+        return result;
     }
 
-    private static string[] ReadRecent(BinaryReader reader, Dictionary<string, Property> fields)
+    private static T[] ReadArray<T>(BinaryReader reader, Dictionary<string, Property> fields,
+        string name, string elementType, Func<BinaryReader, long, T> readElement)
     {
-        if (!fields.TryGetValue("RecentAcquiredSoulIDs", out var property)) return [];
+        if (!fields.TryGetValue(name, out var property)) return [];
         RequireType(property.Type, "ArrayProperty", 1);
-        RequireType(property.Type.Parameters[0], "NameProperty", 0);
+        RequireType(property.Type.Parameters[0], elementType, 0);
         reader.BaseStream.Position = property.Start;
-        var recent = new string[ReadCount(reader, property.End, 256)];
-        for (int i = 0; i < recent.Length; ++i) recent[i] = ReadString(reader, property.End);
+        var result = new T[ReadCount(reader, property.End, 256)];
+        for (int i = 0; i < result.Length; ++i) result[i] = readElement(reader, property.End);
         RequireEnd(reader, property.End);
-        return recent;
+        return result;
     }
 
     private static int Number(BinaryReader reader, Dictionary<string, Property> fields, string name)
@@ -130,6 +178,7 @@ internal static class OriginalSearchSave
         reader.BaseStream.Position = property.Start;
         int value = ReadInt(reader, property.End);
         RequireEnd(reader, property.End);
+        if (value < 0) throw new InvalidDataException($"Negative saved value for {name}.");
         return value;
     }
 
@@ -138,10 +187,15 @@ internal static class OriginalSearchSave
         if (!fields.TryGetValue(name, out var property)) throw new InvalidDataException($"Missing saved field {name}.");
         RequireType(property.Type, "NameProperty", 0);
         reader.BaseStream.Position = property.Start;
-        string value = ReadString(reader, property.End);
+        string value = ReadName(reader, property.End);
         RequireEnd(reader, property.End);
-        if (value.Length == 0) throw new InvalidDataException($"Empty saved field {name}.");
         return value;
+    }
+
+    private static string ReadName(BinaryReader reader, long end)
+    {
+        string value = ReadString(reader, end);
+        return !string.IsNullOrWhiteSpace(value) ? value : throw new InvalidDataException("Empty saved name.");
     }
 
     private static Dictionary<string, Property> ReadProperties(BinaryReader reader, long end)

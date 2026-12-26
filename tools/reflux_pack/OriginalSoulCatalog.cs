@@ -24,6 +24,7 @@ internal static class OriginalSoulCatalog
     {
         var ids = new HashSet<string>(snapshot.AcquiredSoulCounts.Keys, StringComparer.OrdinalIgnoreCase);
         ids.UnionWith(snapshot.RecentAcquiredSoulIds);
+        ids.UnionWith(snapshot.PendingNextRoundSoulIds);
         if (snapshot.Search is { } search) ids.UnionWith(search.Assignments.Select(a => a.SoulId));
         ids.Remove("None");
         ids.Remove(string.Empty);

@@ -584,7 +584,7 @@ static bool effective_bloom_enabled(enum rfx_render_resolution res, const rfx_ho
 static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream, "Usage: %s [--pak path] [--save path | --search-reference path] "
-            "[--import-search path] [--ruleset classic|extended] [--seed n] [--pvp-port port] "
+            "[--import-profile path | --import-search path] [--ruleset classic|extended] [--seed n] [--pvp-port port] "
             "[--headless] [--frames n] [--soak-99] [--show-fps] [--help]\n", program);
 }
 
@@ -603,13 +603,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--soak-99")) soak = true;
         else if (!strcmp(argv[i], "--show-fps")) cli_show_fps = true;
         else if ((!strcmp(argv[i], "--pak") || !strcmp(argv[i], "--save") ||
-                  !strcmp(argv[i], "--search-reference") || !strcmp(argv[i], "--import-search") || !strcmp(argv[i], "--ruleset") || !strcmp(argv[i], "--seed") ||
+                  !strcmp(argv[i], "--search-reference") || !strcmp(argv[i], "--import-search") ||
+                  !strcmp(argv[i], "--import-profile") || !strcmp(argv[i], "--ruleset") || !strcmp(argv[i], "--seed") ||
                   !strcmp(argv[i], "--pvp-port") || !strcmp(argv[i], "--frames")) && i + 1 < argc) {
             const char *opt = argv[i++], *arg = argv[i];
             if (!strcmp(opt, "--pak")) pak_path = arg;
             else if (!strcmp(opt, "--save")) save_path = arg;
             else if (!strcmp(opt, "--search-reference")) search_path = arg;
-            else if (!strcmp(opt, "--import-search")) import_path = arg;
+            else if (!strcmp(opt, "--import-search") || !strcmp(opt, "--import-profile")) {
+                if (import_path) goto usage;
+                import_path = arg;
+            }
             else if (!strcmp(opt, "--ruleset")) {
                 if (!strcmp(arg, "classic")) ruleset = RFX_RULESET_CLASSIC_101;
                 else if (!strcmp(arg, "extended")) ruleset = RFX_RULESET_EXTENDED;
@@ -622,8 +626,8 @@ int main(int argc, char **argv)
     if (search_path && (!pak_path || save_path || soak || ruleset != RFX_RULESET_EXTENDED)) {
         fprintf(stderr, "--search-reference requires --pak and an isolated extended session\n"); return 1;
     }
-    if (import_path && (!pak_path || !save_path || search_path || soak || ruleset != RFX_RULESET_EXTENDED)) {
-        fprintf(stderr, "--import-search requires --pak and a new --save in extended mode\n"); return 1;
+    if (import_path && (!save_path || search_path || soak)) {
+        fprintf(stderr, "Profile import requires a new --save and excludes preview and soak modes\n"); return 1;
     }
     if (import_path) {
 #if defined(_WIN32)
@@ -633,7 +637,7 @@ int main(int argc, char **argv)
         struct stat st;
         if (lstat(save_path, &st) == 0 || errno != ENOENT) {
 #endif
-            fprintf(stderr, "Search import requires an unused save path: %s\n", save_path); return 1;
+            fprintf(stderr, "Profile import requires an unused save path: %s\n", save_path); return 1;
         }
     }
     if (soak && (!pak_path || (frames && frames < 99))) {
@@ -732,17 +736,17 @@ int main(int argc, char **argv)
         if (openreflux_ada_mount_pak(&view) != RFX_OK) { fprintf(stderr, "Cannot mount pak\n"); goto done; }
     }
     if (search_path || import_path) {
-        uint8_t reference[176]; /* SRO1 header and up to three recorded offers. */
+        uint8_t reference[304]; /* OPF1 plus at most three SRO offers. */
         size_t length;
         if (!rfx_load_save_blob(import_path ? import_path : search_path, reference, sizeof reference, &length)) {
-            fprintf(stderr, "Cannot read search reference\n");
+            fprintf(stderr, "Cannot read profile or search reference\n");
             goto done;
         }
         const rfx_mmap_view_t view = {reference, length};
-        const enum rfx_status status = import_path ? openreflux_ada_import_search_reference(&view) :
+        const enum rfx_status status = import_path ? openreflux_ada_import_profile(&view) :
                                                      openreflux_ada_mount_search_reference(&view);
         if (status != RFX_OK) {
-            fprintf(stderr, "Cannot load search reference with this pack\n");
+            fprintf(stderr, "Invalid transfer or missing search navigation pack\n");
             goto done;
         }
         if (import_path) {
