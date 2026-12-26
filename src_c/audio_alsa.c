@@ -106,11 +106,13 @@ struct rfx_audio_ctx {
     _Atomic uint8_t scene_mode;
     _Atomic float drunk_pct;
     struct room_dsp room_sfx, room_voice;
-    float smooth_vb, smooth_vs, smooth_vv, smooth_reverb_wet;
+    float smooth_vb, smooth_vs, smooth_vv, smooth_reverb_wet, declick_gain;
     bool smooth_init;
     _Atomic size_t atomic_cursor;
     _Atomic uint16_t atomic_banter_id;
     _Atomic uint8_t atomic_reaction_id;
+    _Atomic bool atomic_paused;
+    _Atomic uint8_t reaction_valid[RFX_REACTION_VOICE_COUNT];
     _Atomic bool atomic_has_music;
     uint8_t pending_bar_voice_id;
     uint32_t pending_stem_id;
@@ -143,6 +145,7 @@ struct rfx_audio_ctx {
     unsigned bar_voice_count;
     uint8_t bar_voice_id;
     size_t bar_voice_cursor, bar_voice_frames;
+    unsigned bar_voice_active;
     const uint8_t *ending_voice_rows, *ending_voice_data;
     const uint8_t *ending_voice_pcm;
     unsigned ending_voice_count;
@@ -174,8 +177,7 @@ struct rfx_audio_ctx {
 };
 
 static struct rfx_audio_ctx g_audio_ctx;
-static uint8_t bar_voice_pcm[2u * BAR_VOICE_MAX_FRAMES];
-static uint8_t bar_voice_staging[2u * BAR_VOICE_MAX_FRAMES];
+static uint8_t bar_voice_buf[2][2u * BAR_VOICE_MAX_FRAMES];
 static union { max_align_t align; uint8_t bytes[131072]; } inflate_arena;
 static size_t inflate_used;
 
@@ -190,8 +192,8 @@ static inline float flush_small(float sample_value)
     return fabsf(sample_value) < 1e-18f ? 0.0f : sample_value;
 }
 
-static float room_process(struct room_dsp *d, unsigned c, float input,
-                          const struct room_params *params)
+static float room_process(struct room_dsp *restrict d, unsigned c, float input,
+                          const struct room_params *restrict params)
 {
     const bool active = fabsf(input) > 1e-6f;
     if (active)
@@ -307,6 +309,9 @@ static void sync_audio_atomics_locked(rfx_audio_ctx_t *ctx)
     atomic_store(&ctx->atomic_has_music, ctx->music && ctx->frames);
     atomic_store(&ctx->atomic_banter_id, ctx->banter_voice_id);
     atomic_store(&ctx->atomic_reaction_id, ctx->reaction.data ? ctx->reaction_id : 0);
+    atomic_store(&ctx->atomic_paused, ctx->paused);
+    for (unsigned i = 0; i < RFX_REACTION_VOICE_COUNT; ++i)
+        atomic_store(&ctx->reaction_valid[i], ctx->reaction_tracks[i].data != NULL);
 }
 
 static void *bar_voice_thread_fn(void *arg);
@@ -396,6 +401,9 @@ bool rfx_audio_init(rfx_audio_ctx_t *ctx, bool headless)
     atomic_init(&ctx->atomic_has_music, false);
     atomic_init(&ctx->atomic_banter_id, 0);
     atomic_init(&ctx->atomic_reaction_id, 0);
+    atomic_init(&ctx->atomic_paused, false);
+    for (unsigned i = 0; i < RFX_REACTION_VOICE_COUNT; ++i)
+        atomic_init(&ctx->reaction_valid[i], 0);
     const char *dump_path = getenv("OPENREFLUX_AUDIO_DUMP");
     if (dump_path && *dump_path) {
         ctx->dump_fp = fopen(dump_path, "wb");
@@ -596,6 +604,8 @@ static bool mount_pak_locked(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
     ctx->banter_rng = UINT32_C(0x9e3779b9);
     clear_banter(ctx);
     memset(ctx->reaction_tracks, 0, sizeof(ctx->reaction_tracks));
+    for (unsigned i = 0; i < RFX_REACTION_VOICE_COUNT; ++i)
+        atomic_store(&ctx->reaction_valid[i], 0);
     ctx->reaction = (struct pcm_effect){0};
     ctx->reaction_cursor = 0;
     ctx->reaction_duck = 0;
@@ -699,6 +709,8 @@ static bool mount_pak_locked(rfx_audio_ctx_t *ctx, const rfx_mapped_file_t *pak)
             drop_inactive_pages(data, length, page_size);
         }
     }
+    for (unsigned i = 0; i < RFX_REACTION_VOICE_COUNT; ++i)
+        atomic_store(&ctx->reaction_valid[i], ctx->reaction_tracks[i].data != NULL);
     /* The mapping must remain alive until unmount or shutdown. */
     ctx->toc = toc;
     ctx->count = count;
@@ -779,7 +791,7 @@ static void play_extra(rfx_audio_ctx_t *ctx, unsigned idx)
 
 void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scene)
 {
-    if (!ctx || !scene || ctx->paused) return;
+    if (!ctx || !scene || atomic_load(&ctx->atomic_paused)) return;
     pthread_mutex_lock(&ctx->lock);
     if (scene->trick_sfx_card >= 1 && scene->trick_sfx_card <= 12) {
         struct pcm_effect effect = ctx->trick_effects[scene->trick_sfx_card - 1];
@@ -831,7 +843,7 @@ void rfx_audio_ending_scene(rfx_audio_ctx_t *ctx, const rfx_ending_scene_t *scen
 
 void rfx_audio_ui_extra(rfx_audio_ctx_t *ctx, const rfx_ui_extra_state_t *extra)
 {
-    if (!ctx || !extra || ctx->paused) return;
+    if (!ctx || !extra || atomic_load(&ctx->atomic_paused)) return;
     pthread_mutex_lock(&ctx->lock);
     if (extra->cutin_sfx_pulse != ctx->last_cutin_pulse) {
         ctx->last_cutin_pulse = extra->cutin_sfx_pulse;
@@ -915,7 +927,12 @@ void rfx_audio_set_paused(rfx_audio_ctx_t *ctx, bool paused, uint32_t next_stem)
 {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
+    if (ctx->paused == paused && ctx->pending_stem_valid && ctx->pending_stem_id == next_stem) {
+        pthread_mutex_unlock(&ctx->lock);
+        return;
+    }
     ctx->paused = paused;
+    atomic_store(&ctx->atomic_paused, paused);
     ctx->pending_stem_id = next_stem;
     ctx->pending_stem_valid = true;
     if (!paused && audio_async_active(ctx) && ctx->bar_thread_running &&
@@ -927,14 +944,12 @@ void rfx_audio_set_paused(rfx_audio_ctx_t *ctx, bool paused, uint32_t next_stem)
 uint8_t rfx_audio_reaction_active(const rfx_audio_ctx_t *ctx, uint8_t pending)
 {
     if (!ctx) return 0;
-    pthread_mutex_lock((pthread_mutex_t *)&ctx->lock);
     uint8_t result = 0;
-    if (!ctx->paused) {
+    if (!atomic_load(&ctx->atomic_paused)) {
         if (pending && pending <= RFX_REACTION_VOICE_COUNT)
-            result = ctx->reaction_tracks[pending - 1].data ? pending : 0;
+            result = atomic_load(&ctx->reaction_valid[pending - 1]) ? pending : 0;
         else result = atomic_load(&ctx->atomic_reaction_id);
     }
-    pthread_mutex_unlock((pthread_mutex_t *)&ctx->lock);
     return result;
 }
 
@@ -1264,20 +1279,23 @@ uint16_t rfx_audio_banter_active(const rfx_audio_ctx_t *ctx)
     return ctx ? atomic_load(&ctx->atomic_banter_id) : 0;
 }
 
-static size_t decode_bar_voice(uint8_t *pcm, uint8_t line, const uint8_t *rows,
-                               const uint8_t *data, unsigned count)
+static size_t decode_bar_voice(uint8_t *restrict pcm, uint8_t line,
+                               const uint8_t *restrict rows,
+                               const uint8_t *restrict data, unsigned count)
 {
     if (!line || line > count) return 0;
     const uint8_t *row = rows + (line - 1u) * BAR_VOICE_ROW_BYTES;
     size_t frames = read32(row + 8);
     if (!frames || !decode_voice(pcm, frames, data + read32(row), read32(row + 4))) return 0;
 
+    uint8_t *restrict low = pcm;
+    uint8_t *restrict high = pcm + frames;
     uint16_t previous = 0;
     for (size_t frame = 0; frame < frames; ++frame) {
-        uint16_t delta = (uint16_t)pcm[frame] | (uint16_t)pcm[frames + frame] << 8;
+        uint16_t delta = (uint16_t)low[frame] | (uint16_t)high[frame] << 8;
         previous = (uint16_t)(previous + delta);
-        pcm[frame] = (uint8_t)previous;
-        pcm[frames + frame] = (uint8_t)(previous >> 8);
+        low[frame] = (uint8_t)previous;
+        high[frame] = (uint8_t)(previous >> 8);
     }
     return frames;
 }
@@ -1287,7 +1305,7 @@ static void select_bar_voice(rfx_audio_ctx_t *ctx, uint8_t line)
     if (line == ctx->bar_voice_id) return;
     ctx->bar_voice_id = line;
     ctx->bar_voice_cursor = 0;
-    ctx->bar_voice_frames = decode_bar_voice(bar_voice_pcm, line, ctx->bar_voice_rows,
+    ctx->bar_voice_frames = decode_bar_voice(bar_voice_buf[ctx->bar_voice_active], line, ctx->bar_voice_rows,
                                              ctx->bar_voice_data, ctx->bar_voice_count);
 }
 
@@ -1310,13 +1328,14 @@ static void *bar_voice_thread_fn(void *arg)
         ctx->bar_voice_decoding = true;
         pthread_mutex_unlock(&ctx->lock);
 
-        size_t frames = decode_bar_voice(bar_voice_staging, target, rows, data, count);
+        unsigned staging = 1u - ctx->bar_voice_active;
+        size_t frames = decode_bar_voice(bar_voice_buf[staging], target, rows, data, count);
 
         pthread_mutex_lock(&ctx->lock);
         if (ctx->pending_bar_voice_id == target && !atomic_load(&ctx->stop_thread)) {
             ctx->bar_voice_id = target;
             if (frames) {
-                memcpy(bar_voice_pcm, bar_voice_staging, 2u * frames);
+                ctx->bar_voice_active = staging;
                 ctx->bar_voice_frames = frames;
             }
             ctx->bar_voice_cursor = 0;
@@ -1341,6 +1360,8 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
     float vb = atomic_load(&ctx->vol_bgm) * vm;
     float vs = atomic_load(&ctx->vol_sfx) * vm;
     float vv = atomic_load(&ctx->vol_voice) * vm;
+    const float declick_alpha = 1.0f - expf(-1.0f / (0.008f * 48000.0f));
+    const float declick_target = ctx->paused ? 0.0f : 1.0f;
     const uint8_t *pcm_data = freeze_narrative ? NULL : ctx->music;
     if (!freeze_narrative && turbo != ctx->turbo) { ctx->turbo = turbo; ctx->ws_ready = false; ctx->ws_pos = WS_HOP; }
     const bool enhanced = atomic_load(&ctx->room_reverb);
@@ -1358,6 +1379,9 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
     if ((enhanced || ctx->smooth_reverb_wet > 0.0f) &&
         scene < sizeof(room_presets) / sizeof(room_presets[0]) && room_presets[scene].sfx_wet > 0.0f)
         room = &room_presets[scene];
+    const float room_sfx_wet = room ? room->sfx_wet : 0.0f;
+    const float room_voice_wet = room ? room->voice_wet : 0.0f;
+    const float effect_scale = 0.28f * 32767.0f;
 
     float eff_muffle = muffle;
     float pan_gain[2] = {1.0f, 1.0f};
@@ -1381,6 +1405,8 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
             ctx->smooth_vs += (vs - ctx->smooth_vs) * 0.002f;
             ctx->smooth_vv += (vv - ctx->smooth_vv) * 0.002f;
             ctx->smooth_reverb_wet += (target_wet - ctx->smooth_reverb_wet) * 0.002f;
+            ctx->declick_gain += (declick_target - ctx->declick_gain) * declick_alpha;
+            if (fabsf(ctx->declick_gain - declick_target) < 1e-4f) ctx->declick_gain = declick_target;
             /* Clear muted tails once their gains have faded to silence. */
             if (vb == 0.0f && ctx->smooth_vb < 1e-4f) ctx->smooth_vb = 0.0f;
             if (vs == 0.0f && ctx->smooth_vs > 0.0f && ctx->smooth_vs < 1e-4f) {
@@ -1409,7 +1435,8 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
             bool bar_voice_active = !freeze_narrative && ctx->bar_voice_cursor < ctx->bar_voice_frames;
             if (bar_voice_active) {
                 size_t frame = ctx->bar_voice_cursor++;
-                uint16_t v = (uint16_t)bar_voice_pcm[frame] | (uint16_t)bar_voice_pcm[ctx->bar_voice_frames + frame] << 8;
+                const uint8_t *bar_pcm = bar_voice_buf[ctx->bar_voice_active];
+                uint16_t v = (uint16_t)bar_pcm[frame] | (uint16_t)bar_pcm[ctx->bar_voice_frames + frame] << 8;
                 speech = v < 32768u ? (float)v : (float)((int32_t)v - 65536);
             }
             bool ending_voice_active = !freeze_narrative && ctx->ending_voice_pcm &&
@@ -1445,7 +1472,7 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
                     y *= (1.0f - ctx->reaction_duck) * ctx->smooth_vb;
                 }
                 if (enhanced) effects[c] *= pan_gain[c];
-                y += effects[c] * (0.28f * 32767.0f) * ctx->smooth_vs;
+                y += effects[c] * effect_scale * ctx->smooth_vs;
                 y += 0.8f * speech * ctx->smooth_vv;
                 float reaction = 0.0f;
                 if (reaction_active) {
@@ -1453,8 +1480,8 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
                     y += 0.8f * reaction * ctx->smooth_vv;
                 }
                 if (room && ctx->smooth_reverb_wet > 0.0f) {
-                    float sfx_in = enhanced ? effects[c] * (0.28f * 32767.0f) * room->sfx_wet : 0.0f;
-                    float voice_in = enhanced ? 0.8f * (speech + reaction) * room->voice_wet : 0.0f;
+                    float sfx_in = enhanced ? effects[c] * effect_scale * room_sfx_wet : 0.0f;
+                    float voice_in = enhanced ? 0.8f * (speech + reaction) * room_voice_wet : 0.0f;
                     if (ctx->smooth_vs > 0.0f)
                         y += room_process(&ctx->room_sfx, c, sfx_in, room) * ctx->smooth_vs * ctx->smooth_reverb_wet;
                     if (ctx->smooth_vv > 0.0f)
@@ -1465,7 +1492,7 @@ static void mix_audio_chunk_locked(rfx_audio_ctx_t *ctx, int16_t *out, unsigned 
                     y = copysignf(knee + room_left * tanhf((fabsf(y) - knee) / room_left), y);
                 if (y > 32767.0f) y = 32767.0f;
                 if (y < -32768.0f) y = -32768.0f;
-                out[i * 2u + c] = (int16_t)y;
+                out[i * 2u + c] = (int16_t)(y * ctx->declick_gain);
             }
             if (reaction_active && ++ctx->reaction_cursor == ctx->reaction.frames)
                 ctx->reaction = (struct pcm_effect){0};

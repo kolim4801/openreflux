@@ -25,6 +25,7 @@ bool rfx_mmap_open_ro(const char *path, rfx_mapped_file_t *out);
 void rfx_mmap_close(rfx_mapped_file_t *f);
 void rfx_mmap_release_cold_pages(const rfx_mapped_file_t *f);
 void rfx_mmap_prefetch(const void *addr, size_t len);
+void rfx_mmap_hint(const void *ptr, size_t len, bool need);
 bool rfx_atomic_write_file(const char *path, const uint8_t *buf, size_t len);
 bool rfx_atomic_write_save(const char *path, const uint8_t *buf, size_t len);
 bool rfx_atomic_create_save(const char *path, const uint8_t *buf, size_t len);

@@ -29,6 +29,45 @@ void main() {
         frag_color = texture(u_glyph, v_uv);
         return;
     }
+    if (mode == 9.0) {
+        // Queued duel foregrounds use a separate texture from the rest of the batch.
+        frag_color = (v_params.z > 0.5 ? texture(u_duel_fg, v_uv) : texture(u_glyph, v_uv)) * v_color;
+        return;
+    }
+    if (mode == 13.0) {
+        frag_color = texture(u_glyph, v_uv) * v_color;
+        return;
+    }
+    if (mode < 1.5) {
+        float coverage;
+        float radius = clamp(v_params.x, 0.0, 0.5 * min(v_size.x, v_size.y));
+        vec2 q = abs((v_uv - 0.5) * v_size) - (0.5 * v_size - radius);
+        float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        float aa = max(fwidth(dist), 0.5);
+        if (mode < 0.5) {
+            coverage = 1.0 - smoothstep(-aa, aa, dist);
+        } else {
+            float ring = abs(dist + 0.5 * v_params.y) - 0.5 * v_params.y;
+            float sharp = 1.0 - smoothstep(-aa, aa, ring);
+            float glow = v_params.z > 0.0
+                ? exp(-max(ring, 0.0) / v_params.z) : 0.0;
+            coverage = max(sharp, glow * 0.5);
+        }
+        frag_color = vec4(v_color.rgb, v_color.a * coverage);
+        return;
+    }
+    if (mode == 2.0 || mode == 3.0 || mode == 5.0 || mode == 10.0) {
+        float sample_value = texture(u_glyph, v_uv).r;
+        float coverage;
+        if (mode < 2.5 || mode == 5.0 || mode == 10.0) {
+            coverage = sample_value;
+        } else {
+            float aa = max(fwidth(sample_value), 0.001);
+            coverage = smoothstep(0.5 - aa, 0.5 + aa, sample_value);
+        }
+        frag_color = vec4(v_color.rgb, v_color.a * coverage);
+        return;
+    }
     if (mode == 8.0) {
         vec2 pixel = v_params.xy * 128.0 + mix(vec2(0.5), vec2(127.5), v_uv);
         vec4 tex = texture(u_glyph, pixel / vec2(textureSize(u_glyph, 0)));
@@ -60,11 +99,6 @@ void main() {
         frag_color = vec4(col, tex.a) * v_color;
         return;
     }
-    if (mode == 9.0) {
-        // Queued duel foregrounds use a separate texture from the rest of the batch.
-        frag_color = (v_params.z > 0.5 ? texture(u_duel_fg, v_uv) : texture(u_glyph, v_uv)) * v_color;
-        return;
-    }
     if (mode == 11.0) {
         vec4 t = texture(u_glyph, v_uv);
         float lum = dot(t.rgb, vec3(0.299, 0.587, 0.114));
@@ -73,10 +107,6 @@ void main() {
     }
     if (mode == 12.0) {
         frag_color = texture(u_glyph, vec2(1.0 - v_uv.x, v_uv.y)) * v_color;
-        return;
-    }
-    if (mode == 13.0) {
-        frag_color = texture(u_glyph, v_uv) * v_color;
         return;
     }
     if (mode == 14.0) {

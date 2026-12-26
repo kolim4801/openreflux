@@ -15,6 +15,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#include <sched.h>
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
@@ -279,8 +283,21 @@ static void pace_frame(bool vsync, bool interactive, double *next, struct timesp
             double remaining = (double)(abs_next->tv_sec - now.tv_sec) +
                                (abs_next->tv_nsec - now.tv_nsec) / 1e9;
             if (remaining > 0) {
-                struct timespec delay = {(time_t)remaining, (long)((remaining - (time_t)remaining) * 1e9)};
-                while (nanosleep(&delay, &delay) && errno == EINTR && !g_stop) {}
+                mach_timebase_info_data_t timebase;
+                if (mach_timebase_info(&timebase) == KERN_SUCCESS && timebase.denom != 0) {
+                    const uint64_t now_ticks = mach_absolute_time();
+                    const long double ns_per_tick = (long double)timebase.numer / timebase.denom;
+                    const uint64_t wait_ticks = (uint64_t)((long double)remaining * 1000000000.0L / ns_per_tick);
+                    const uint64_t target_ticks = now_ticks + wait_ticks;
+                    if (remaining > 0.0005) {
+                        const uint64_t sleep_target = now_ticks + (uint64_t)((long double)(remaining - 0.0005) * 1000000000.0L / ns_per_tick);
+                        if (!g_stop) (void)mach_wait_until(sleep_target);
+                    }
+                    while (!g_stop && mach_absolute_time() < target_ticks) sched_yield();
+                } else {
+                    struct timespec delay = {(time_t)remaining, (long)((remaining - (time_t)remaining) * 1e9)};
+                    while (nanosleep(&delay, &delay) && errno == EINTR && !g_stop) {}
+                }
             }
         }
 #else
@@ -1079,7 +1096,7 @@ int main(int argc, char **argv)
                                         host_settings.show_fps != 0, fps_ema, frame_ms_ema,
                                         video_ok ? rfx_video_backend_name(video) : "NONE");
             rfx_render_state_t render_state = state;
-            if (accum_sim && rfx_display_refresh_hz(display) > 65.0f && have_prev_state && !paused &&
+            if (accum_sim && (rfx_display_refresh_hz(display) > 60.5f || ticks == 0) && have_prev_state && !paused &&
                 prev_state.scene_mode == state.scene_mode &&
                 (state.scene_mode == RFX_SCENE_BAR3D || state.scene_mode == RFX_SCENE_RESTROOM3D ||
                  state.scene_mode == RFX_SCENE_ROOM3D || state.scene_mode == RFX_SCENE_PROLOGUE_WALK)) {
@@ -1097,6 +1114,13 @@ int main(int argc, char **argv)
                     render_state.cam_yaw_rad = prev_state.cam_yaw_rad + alpha * yaw_delta;
                     render_state.cam_pitch_rad = prev_state.cam_pitch_rad + alpha * (state.cam_pitch_rad - prev_state.cam_pitch_rad);
                     render_state.drunk_shader_pct = prev_state.drunk_shader_pct + alpha * (state.drunk_shader_pct - prev_state.drunk_shader_pct);
+                    render_state.rim_glow_warn = (uint8_t)lrintf(prev_state.rim_glow_warn + alpha *
+                        ((float)state.rim_glow_warn - prev_state.rim_glow_warn));
+                    if (abs((int)state.scene_blackout - (int)prev_state.scene_blackout) < 200) {
+                        const float blackout = prev_state.scene_blackout + alpha *
+                            ((float)state.scene_blackout - prev_state.scene_blackout);
+                        render_state.scene_blackout = (uint8_t)lrintf(fminf(fmaxf(blackout, 0.0f), 255.0f));
+                    }
                 }
             }
             rfx_render_frame(renderer, &render_state, &hud, &menu, player_hand, subtitle,

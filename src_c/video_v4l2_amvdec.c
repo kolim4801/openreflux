@@ -21,6 +21,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 static _Atomic uint64_t g_frame_serial = 1;
 #if defined(__linux__)
@@ -907,7 +910,17 @@ static bool open_software(rfx_video_ctx_t *ctx)
     if (atomic_load(&ctx->hwdec_active)) ctx->av_ctx->thread_count = 1;
     else {
         ctx->av_ctx->thread_type = FF_THREAD_SLICE;
-        ctx->av_ctx->thread_count = 4;
+        long online_cpus = 1;
+#if defined(_WIN32)
+        SYSTEM_INFO system_info;
+        GetSystemInfo(&system_info);
+        online_cpus = (long)system_info.dwNumberOfProcessors;
+#else
+        online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+        if (online_cpus < 1) online_cpus = 1;
+        if (online_cpus > 4) online_cpus = 4;
+        ctx->av_ctx->thread_count = (int)online_cpus;
     }
     ctx->av_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     if (avcodec_open2(ctx->av_ctx, codec, NULL) < 0 ||

@@ -1,6 +1,6 @@
 name = "openreflux"
 description = "OpenReflux Ada core library"
-version = "0.2.7"
+version = "1.0.0"
 project-files = ["openreflux.gpr"]
 
 [[depends-on]]

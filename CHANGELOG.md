@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0]
+
+2026-12-26
+
+- **Smoothness (S1–S20):** 16-slot lazy LRU `ui_str` texture cache; `dt`-damped `PREP_CARDS` hover, `GLASS_PICK` focus, and menu cursor glide; broadened `>60.5 Hz` camera/`rim_glow_warn`/`scene_blackout` interpolation; macOS Mach `mach_wait_until` pacing; radial deadzone and cubic stick curve; lock-free `rfx_audio_reaction_active` and pause fast-paths; O(1) double-buffered `bar_voice_buf[2]` swap; 8 ms exponential de-click ramp; serial-matched video upload/DMA-BUF skip; duel hold-last-frame guard; `dt`-damped `smooth_drunk_pct`; 2-pass batched candle halos/flames; resize FBO recovery; epsilon `bar_cache` camera compare; visual-only discrete yaw smoothing; and KMSDRM stepped walking resolution (`720p/540p/native → 360p`, `360p → 216p`, snapping crisp when stationary).
+- **Performance (P1–P20):** 2-pass opaque-first front-to-back AABB sorting in `draw_free_lit_geometry` and `draw_free_mobile_geometry`; texture tie-break/bind dedup; precomputed AABB center/extent and branchless `bar_batch_visible`; transient FBO invalidations; bloom/cache tracking; viewport/FBO bind dedup; branchless CRT phosphor mask (`post_fx.frag`, `-7 inst`, `-0.25 cyc` on Mali-G31); `ui_sdf.frag` hot-mode reorder; branchless `etc2_decode.c` plus `restrict`; `restrict` tight loops in `decode_dialogue_text` and `decode_bar_voice`; hoisted invariants in `mix_audio_chunk_locked` / Room DSP; `flush_ui` state caching with full invalidation across non-UI passes; auto-scaled SW video decoder threads (`min(4, online CPUs)`); Linux page-aligned `madvise(MADV_WILLNEED)` hint; and C23 Release `-O3 -fno-math-errno -fno-trapping-math` (Ada flags unchanged for determinism).
+- **Shader verification:** VIM1S Mali-G31 Panfrost shaderdb reports `60/60` shaders at `0:0 spills:fills` with `MESA_SHADER_CACHE_DISABLE=true BIFROST_MESA_DEBUG=shaderdb`; zero compile errors.
+- **Desktop metrics:** `soak-99` improved from `57.61` to `57.97 fps`, with `51.00 MiB` RSS, `extra_sfx=45/45`, and `7/7` CTest PASS.
+- **VIM1S metrics:** Mali-G31 Panfrost AV1 HW `soak-99` improved from `9.78` to `9.86 fps`; RSS fell from `120.76` to `93.39 MiB` (`-22.7%`); `max_switch_ms` improved from `0.026` to `0.025 ms`; `hw_active=1`.
+
 ## [0.2.7]
 
 2026-12-25

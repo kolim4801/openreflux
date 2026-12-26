@@ -1,7 +1,7 @@
-# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v0.2.7)
+# OpenReflux — Native C23 + Ada 2022 Port of Drunken Goddess Reflux (v1.0.0 Stable)
 
-> **Status — Still in Active Development (`v0.2.7` Early Preview)**
-> The release includes native Linux `x86_64`, Linux `ARM64` (`aarch64`), Windows `x64`, and macOS `arm64` engines, plus RefluxPack for all three desktop OSes. Scene work, polish, and platform support are ongoing.
+> **Status — Stable Release (v1.0.0)**
+> OpenReflux v1.0.0 is the first stable release with native Linux `x86_64`, Linux `ARM64` (`aarch64`), Windows `x64`, and macOS `arm64` engines, plus RefluxPack `0.1.6` compatibility (`0.1.5` packs remain compatible).
 >
 > **Clean-Room Release (Zero Game Data)**  
 > OpenReflux is licensed under `GPL-3.0-or-later` and ships zero copyrighted game assets. It requires a legal Steam copy of [*Drunken Goddess Reflux* (`PUKEY GODDESS SHOT TRICK`, Steam AppID `4150720`)](https://store.steampowered.com/app/4150720/).
@@ -28,6 +28,12 @@ The OpenReflux v0.2.5 comparison videos showcase visual and audio polish side-by
 | Windows x64 | Native Windows build. | `openreflux.exe`, Wine soak-99: `57.09 fps`, `0.004 ms` average switch, `99/99` switches, `extra_sfx=42/42`. |
 | macOS arm64 | Not available. | Apple Silicon native Mach-O, `7/7` CTests PASS (`3.38s`). |
 | Saves and determinism | Unreal Engine save format. | Deterministic 2,560-byte atomic saves (`v1`–`v5`) with reproducible PRNG duel seeds. |
+
+### v1.0.0 Stable (2026-12-26)
+
+- **Smoothness (S1–S20):** 16-slot lazy LRU `ui_str` texture cache; `dt`-damped `PREP_CARDS` hover, `GLASS_PICK` focus, and menu cursor glide; broadened `>60.5 Hz` camera/`rim_glow_warn`/`scene_blackout` interpolation; macOS Mach `mach_wait_until` pacing; radial deadzone and cubic stick curve; lock-free `rfx_audio_reaction_active` and pause fast-paths; O(1) double-buffered `bar_voice_buf[2]` swap; 8 ms exponential de-click ramp; serial-matched video upload/DMA-BUF skip; duel hold-last-frame guard; `dt`-damped `smooth_drunk_pct`; 2-pass batched candle halos/flames; resize FBO recovery; epsilon `bar_cache` camera compare; visual-only discrete yaw smoothing; and KMSDRM stepped walking resolution (`720p/540p/native → 360p`, `360p → 216p`, snapping crisp when stationary).
+- **Performance (P1–P20):** 2-pass opaque-first front-to-back AABB sorting in `draw_free_lit_geometry` and `draw_free_mobile_geometry`; texture tie-break/bind dedup; precomputed AABB center/extent and branchless `bar_batch_visible`; transient FBO invalidations; bloom/cache tracking; viewport/FBO bind dedup; branchless CRT phosphor mask (`post_fx.frag`, `-7 inst`, `-0.25 cyc` on Mali-G31); `ui_sdf.frag` hot-mode reorder; branchless `etc2_decode.c` plus `restrict`; `restrict` tight loops in `decode_dialogue_text` and `decode_bar_voice`; hoisted invariants in `mix_audio_chunk_locked` / Room DSP; `flush_ui` state caching with full invalidation across non-UI passes; auto-scaled SW video decoder threads (`min(4, online CPUs)`); Linux page-aligned `madvise(MADV_WILLNEED)` hint; and C23 Release `-O3 -fno-math-errno -fno-trapping-math` (Ada flags unchanged for determinism).
+- **Verified metrics:** Desktop `soak-99` `57.61 → 57.97 fps`, `51.00 MiB` RSS, `extra_sfx=45/45`, `7/7` CTest PASS. VIM1S Mali-G31 Panfrost AV1 HW `soak-99` `9.78 → 9.86 fps`, `120.76 → 93.39 MiB` RSS (`-22.7%`), `max_switch_ms` `0.026 → 0.025 ms`, `hw_active=1`, and `60/60` shaders `0:0 spills:fills` (`MESA_SHADER_CACHE_DISABLE=true BIFROST_MESA_DEBUG=shaderdb`); zero compile errors.
 
 ### v0.2.6 graphics and audio (2026-12-25)
 

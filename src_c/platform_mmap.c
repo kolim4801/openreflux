@@ -55,6 +55,7 @@ void rfx_mmap_close(rfx_mapped_file_t *f)
 
 void rfx_mmap_release_cold_pages(const rfx_mapped_file_t *f) { (void)f; }
 void rfx_mmap_prefetch(const void *addr, size_t len) { (void)addr; (void)len; }
+void rfx_mmap_hint(const void *ptr, size_t len, bool need) { (void)ptr; (void)len; (void)need; }
 
 static bool publish_file(const char *path, const uint8_t *buf, size_t len, bool new_file)
 {
@@ -118,6 +119,7 @@ bool rfx_mmap_open_ro(const char *path, rfx_mapped_file_t *out)
     if (p == MAP_FAILED) { close(fd); return false; }
     if ((uintptr_t)p % 4096 != 0) { munmap(p, size); close(fd); return false; }
     *out = (rfx_mapped_file_t){ .data = p, .size = size, .fd = fd };
+    rfx_mmap_hint(p, size < 4096u ? size : 4096u, true);
     return true;
 }
 
@@ -154,6 +156,26 @@ void rfx_mmap_prefetch(const void *addr, size_t len)
     (void)posix_madvise((void *)page, (size_t)span, POSIX_MADV_WILLNEED);
 #else
     (void)madvise((void *)page, (size_t)span, MADV_WILLNEED);
+#endif
+}
+
+void rfx_mmap_hint(const void *ptr, size_t len, bool need)
+{
+#if defined(__linux__)
+    if (!ptr || !len) return;
+    const uintptr_t mask = 4095;
+    const uintptr_t start = (uintptr_t)ptr;
+    const uintptr_t page = start & ~mask;
+    if (len > UINTPTR_MAX - start) return;
+    const uintptr_t end = start + len;
+    if (end > UINTPTR_MAX - mask) return;
+    const uintptr_t span = ((end + mask) & ~mask) - page;
+    if (span > SIZE_MAX) return;
+    (void)madvise((void *)page, (size_t)span, need ? MADV_WILLNEED : MADV_DONTNEED);
+#else
+    (void)ptr;
+    (void)len;
+    (void)need;
 #endif
 }
 

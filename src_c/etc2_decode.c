@@ -34,13 +34,9 @@ static const int rgb_modifiers[8][4] = {
 
 static const int distances[8] = {3, 6, 11, 16, 23, 32, 41, 64};
 
-static uint8_t clamp_byte(int value)
+static inline uint8_t clamp_byte(int value)
 {
-    if (value < 0)
-        return 0;
-    if (value > 255)
-        return 255;
-    return (uint8_t)value;
+    return (unsigned)value > 255u ? (uint8_t)-(value >= 0) : (uint8_t)value;
 }
 
 static int expand5(int value)
@@ -48,7 +44,7 @@ static int expand5(int value)
     return (value << 3) | (value >> 2);
 }
 
-static void decode_planar(const uint8_t *rgb, uint8_t pixels[16][3])
+static void decode_planar(const uint8_t *restrict rgb, uint8_t pixels[restrict 16][3])
 {
     /* Each row is an RGB676 endpoint in origin, horizontal, vertical order. */
     int endpoints[3][3] = {
@@ -123,7 +119,7 @@ static void h_palette(const uint8_t *rgb, uint8_t colors[4][3])
     }
 }
 
-static void decode_rgb(const uint8_t *rgb, uint8_t pixels[16][3])
+static void decode_rgb(const uint8_t *restrict rgb, uint8_t pixels[restrict 16][3])
 {
     bool differential = (rgb[3] & 2) != 0;
     int base[2][3];
@@ -178,8 +174,8 @@ static void decode_rgb(const uint8_t *rgb, uint8_t pixels[16][3])
     }
 }
 
-bool rfx_decode_etc2_rgba8_eac(const uint8_t *src, size_t src_bytes,
-                              unsigned width, unsigned height, uint8_t *dst_rgba)
+bool rfx_decode_etc2_rgba8_eac(const uint8_t *restrict src, size_t src_bytes,
+                              unsigned width, unsigned height, uint8_t *restrict dst_rgba)
 {
     if (!src || !dst_rgba || width == 0 || height == 0)
         return false;

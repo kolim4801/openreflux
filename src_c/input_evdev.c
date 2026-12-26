@@ -90,14 +90,25 @@ static void cursor(rfx_input_ctx_t *ctx, int delta)
 }
 
 #if defined(RFX_BACKEND_SDL3)
-static float stick_axis(SDL_Gamepad *pad, SDL_GamepadAxis axis)
+static void stick_pair(SDL_Gamepad *pad, SDL_GamepadAxis ax, SDL_GamepadAxis ay, float *ox, float *oy)
 {
-    const Sint16 raw = SDL_GetGamepadAxis(pad, axis);
-    const float value = raw < 0 ? (float)raw / 32768.0f : (float)raw / 32767.0f;
+    const Sint16 raw_x = SDL_GetGamepadAxis(pad, ax);
+    const Sint16 raw_y = SDL_GetGamepadAxis(pad, ay);
+    const float x = raw_x < 0 ? (float)raw_x / 32768.0f : (float)raw_x / 32767.0f;
+    const float y = raw_y < 0 ? (float)raw_y / 32768.0f : (float)raw_y / 32767.0f;
+    const float magnitude = sqrtf(x * x + y * y);
     const float dead_zone = 0.18f;
-    if (value > dead_zone) return (value - dead_zone) / (1.0f - dead_zone);
-    if (value < -dead_zone) return (value + dead_zone) / (1.0f - dead_zone);
-    return 0.0f;
+    if (magnitude <= dead_zone) {
+        *ox = 0.0f;
+        *oy = 0.0f;
+        return;
+    }
+    const float radius = fminf(magnitude, 1.0f);
+    const float normalized = (radius - dead_zone) / (1.0f - dead_zone);
+    const float curved = normalized * (0.45f + 0.55f * normalized * normalized);
+    const float scale = curved / magnitude;
+    *ox = x * scale;
+    *oy = y * scale;
 }
 
 static void open_gamepad(rfx_input_ctx_t *ctx, SDL_JoystickID id)
@@ -386,13 +397,15 @@ void rfx_input_poll(rfx_input_ctx_t *ctx, rfx_input_frame_t *out_frame,
             continue;
         }
         const float previous_x = ctx->axes[i][0];
-        const float next_x = stick_axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+        float next_x, next_y, right_x, right_y;
+        stick_pair(pad, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, &next_x, &next_y);
+        stick_pair(pad, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, &right_x, &right_y);
         if (next_x < -0.5f && previous_x >= -0.5f) cursor(ctx, -1);
         if (next_x > 0.5f && previous_x <= 0.5f) cursor(ctx, 1);
         ctx->axes[i][0] = next_x;
-        ctx->axes[i][1] = stick_axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        ctx->axes[i][2] = 2.8f * stick_axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
-        ctx->axes[i][3] = 2.8f * stick_axis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+        ctx->axes[i][1] = next_y;
+        ctx->axes[i][2] = 2.8f * right_x;
+        ctx->axes[i][3] = 2.8f * right_y;
         ctx->turbo_device[i] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384;
     }
 #else

@@ -172,12 +172,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src_c/main_host.c")
     if(WIN32)
         target_compile_options(openreflux PRIVATE
             "$<$<STREQUAL:${RFX_BUILD_MODE},Debug>:-O0;-g>"
-            "$<$<STREQUAL:${RFX_BUILD_MODE},Release>:-O2;-ffunction-sections>"
+            "$<$<STREQUAL:${RFX_BUILD_MODE},Release>:-O3;-fno-math-errno;-fno-trapping-math;-ffunction-sections>"
         )
     else()
         target_compile_options(openreflux PRIVATE
             "$<$<STREQUAL:${RFX_BUILD_MODE},Debug>:-O0;-g>"
-            "$<$<STREQUAL:${RFX_BUILD_MODE},Release>:-O2;-ffunction-sections;-fdata-sections>"
+            "$<$<STREQUAL:${RFX_BUILD_MODE},Release>:-O3;-fno-math-errno;-fno-trapping-math;-ffunction-sections;-fdata-sections>"
         )
     endif()
     if(RFX_ARCH STREQUAL "aarch64" AND RFX_BUILD_MODE STREQUAL "Release")
