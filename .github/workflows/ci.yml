@@ -79,12 +79,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: brew install sdl3 ffmpeg libpng zlib cmake pkg-config
       - name: Install GNAT and GPRbuild
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ada"
           for package in gnat-aarch64-darwin-15.3.0-1 gprbuild-aarch64-darwin-26.0.0-1; do
-            url=$(curl -fsSL 'https://api.github.com/repos/alire-project/GNAT-FSF-builds/releases?per_page=100' | jq -r --arg name "$package.tar.gz" '.[].assets[] | select(.name == $name) | .browser_download_url' | head -n 1)
+            url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" 'https://api.github.com/repos/alire-project/GNAT-FSF-builds/releases?per_page=100' | jq -r --arg name "$package.tar.gz" '.[].assets[] | select(.name == $name) | .browser_download_url' | head -n 1)
             test -n "$url"
             curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/ada"
           done
