@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.2]
+
+2026-12-27
+
+- Matched UE5 Bar search capacity (`clamp(1 + alcohol / 5, 1, 4)`), flat pricing (50c Bar soul, 10c Restroom Cursed Soul, free Mirror Key), and removed wall-frame glows for unavailable or exhausted offers. Added Sin Soul icons, names and effect text to `RFX_MENU_SEARCH_OFFER`, plus top-right Bar/Restroom coin and search counters.
+- Added Stage-5 *99 Showdowns* Stool skip bribes: +5 rounds for 400c or +10 rounds for 800c, with clickable pointer support.
+- Completed Femme's Deception parity: one-turn rule lifecycle via `bEndsFamSkillOnBegin`; `Rule_Roll_Serial` tracking for consecutive identical rolls, suggest modals and cut-ins; UE5 single/combo swap costs (50/100/200/300, `(A+B)*7/10`, 210 for Sudden Death + Chaos Trick, without Double/Triple multiplication); and Stage-5 `Fam_Table_Level` pools and combo rates.
+- Matched bottle transforms for Sudden Death, Water Chaser, Hellspirytus, Armageddon and Astaquila, including halved Femme ABV, swap restore and immediate PvP rule lineup reroll. Trick Tax costs 100c (x2/x3 under Double/Triple) and blocks when broke; Puzzle retains its legacy 10c. Added 3x Cool Off Ending #02, uniform Blessed starting-card draw and the Classic 101 Rank-V 2x drink weight boost.
+- Added direct duel mouse controls (`rfx_render_duel_pointer`) for Lineup Change/Lock In and styled/fallback Glass Pick slots, plus dual-rule `RFX_MENU_RULE_SUGGEST` and Prep HUD parity.
+- Added `test_parity_full`: 9/9 CTests and 6/6 real-pack checks, with zero post-boot heap allocations.
+
 ## [1.0.1]
 
 2026-12-26

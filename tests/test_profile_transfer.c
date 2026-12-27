@@ -153,8 +153,24 @@ static void duel(bool lose)
                 if (lose ? h.tray_intox_delta[j] > h.tray_intox_delta[slot]
                          : h.tray_intox_delta[j] < h.tray_intox_delta[slot]) slot = j;
         }
+        uint32_t button = RFX_BTN_CONFIRM;
+        if (!lose && h.match_phase == RFX_PHASE_LINEUP_AND_CHANGE) {
+            rfx_v2_state_t v2 = {0};
+            (void)openreflux_ada_query_v2(&v2);
+            bool sudden_death = h.active_rule_id == RFX_RULE_SUDDEN_DEATH ||
+                                v2.active_rule2_id == RFX_RULE_SUDDEN_DEATH;
+            if (sudden_death && h.active_rule_swap_cost > 0 &&
+                render.coins >= 420u + h.active_rule_swap_cost) {
+                button = RFX_BTN_VIEW_HAND;
+            } else if (!sudden_death && h.free_changes_left > 0) {
+                bool all_high = true;
+                for (uint8_t j = 0; j < h.tray_count; ++j)
+                    if (h.tray_intox_delta[j] < 5) all_high = false;
+                if (all_high) button = RFX_BTN_CHANGE;
+            }
+        }
         frame(0, 0, 0, slot);
-        frame(0, 0, RFX_BTN_CONFIRM, slot);
+        frame(0, 0, button, slot);
         if (render.scene_mode != RFX_SCENE_TABLETOP) { CHECK(over); return; }
     }
     CHECK(false);

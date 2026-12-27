@@ -153,6 +153,7 @@ package body OpenReflux.FFI is
       Vfx_Kind, Vfx_Slot, Vfx_Tick, Vfx_Duration, Cutin_Kind, Cutin_Tick,
         Cutin_Duration, Cutin_Sfx_Pulse, Cutin_Pulse_Seq : U8 := 0;
       Last_Rules : OpenReflux.Match.Rule_Slots := [others => Rule_None];
+      Last_Rule_Roll_Serial : Natural := 0;
       Audio_Stem_Id, Active_Clip_Id, Video_Timer_Ms : U32;
       Active_Reel_Id : U8 := 0;
       Prev_Match_Clip : U32 := 0;
@@ -357,11 +358,76 @@ package body OpenReflux.FFI is
       E.Extra_Soul_Offer_Open := False;
    end Clear_Extra_Soul_Offer;
 
+   function Stage5_Skip_Can_Advance10 (E : Engine_State) return Boolean is
+     (E.Save.Active.Round_Index <= 88 and then E.Match.Coins >= 800);
+
+   function Search_Capacity_For_Intox (Alcohol : Intox_Value) return U8 is
+     (U8 (Integer'Max (1, Integer'Min (4, 1 + Integer (Alcohol) / 5))));
+
+   function Search_Exhausted (S : Save.Save_State) return Boolean is
+      Used : constant U8 := S.Search_Used_And_Cap and 15;
+      Cap : constant U8 := Shift_Right (S.Search_Used_And_Cap, 4);
+   begin
+      return Cap > 0 and then Used >= Cap;
+   end Search_Exhausted;
+
+   procedure Spend_Search_Use (E : in out Engine_State) is
+      Used : constant U8 := E.Save.Search_Used_And_Cap and 15;
+      Cap : constant U8 := Shift_Right (E.Save.Search_Used_And_Cap, 4);
+   begin
+      if Cap > 0 and then Used < Cap then
+         E.Save.Search_Used_And_Cap := Shift_Left (Cap, 4) or (Used + 1);
+         Bump_Save_Revision (E);
+      end if;
+   end Spend_Search_Use;
+
+   procedure Trigger_Rule_Cutin (E : in out Engine_State) is
+      M renames E.Match;
+      function Category (Rule : Rule_Id) return U8 is
+      begin
+         case Rule is
+            when Rule_Water_Chaser | Rule_Hellspirytus | Rule_Astaquila |
+                 Rule_Sudden_Death | Rule_Armageddon => return 0;
+            when Rule_Double | Rule_Triple | Rule_Demons_Decree |
+                 Rule_Last_Call | Rule_Femmes_Blessing | Rule_Trick_Tax => return 1;
+            when Rule_Chaos_Trick | Rule_Brain_Fog | Rule_Limit | Rule_Hangover => return 2;
+            when Rule_None => return 0;
+         end case;
+      end Category;
+      Cutin, Sfx : U8 := 0;
+   begin
+      if M.Active_Rules (1) /= Rule_None and then M.Active_Rules (2) /= Rule_None then
+         declare
+            A : constant U8 := Category (M.Active_Rules (1));
+            B : constant U8 := Category (M.Active_Rules (2));
+            C1 : constant U8 := U8'Min (A, B);
+            C2 : constant U8 := U8'Max (A, B);
+         begin
+            Cutin := (if C1 = 0 then 4 + C2 else 5 + C1 + C2);
+            Sfx := (if Match.Fam_Table_Level (M.Config.Story_Stage, M.Config.Round_Index) >= 4
+                    then 5 else 4);
+         end;
+      elsif M.Active_Rules (1) /= Rule_None then
+         Cutin := Category (M.Active_Rules (1)) + 1;
+         Sfx := Cutin;
+      elsif M.Active_Rules (2) /= Rule_None then
+         Cutin := Category (M.Active_Rules (2)) + 1;
+         Sfx := Cutin;
+      end if;
+      if Cutin /= 0 then
+         E.Cutin_Kind := Cutin;
+         E.Cutin_Tick := 0;
+         E.Cutin_Duration := 54;
+         E.Cutin_Pulse_Seq := (E.Cutin_Pulse_Seq + 1) and 15;
+         E.Cutin_Sfx_Pulse := Shift_Left (E.Cutin_Pulse_Seq, 4) or Sfx;
+      end if;
+   end Trigger_Rule_Cutin;
+
    procedure Sync_Bar_Extra_Spots (E : in out Engine_State) is
       S renames E.Save;
    begin
-      E.Bar3D.Stat_Soul_Available := not S.Active.Search_After_Loss and then S.Stat_Soul_Offer_Id in 1 .. 10;
-      E.Bar3D.Buff_Soul_Available := not S.Active.Search_After_Loss and then S.Buff_Soul_Offer_Id in 1 .. 4;
+      E.Bar3D.Stat_Soul_Available := not S.Active.Search_After_Loss and then not Search_Exhausted (S) and then S.Stat_Soul_Offer_Id in 1 .. 10;
+      E.Bar3D.Buff_Soul_Available := not S.Active.Search_After_Loss and then not Search_Exhausted (S) and then S.Buff_Soul_Offer_Id in 1 .. 4;
       E.Bar3D.Relic_Shop_Available := S.Mode = Reflux_Extended and then not S.Active.Search_After_Loss;
    end Sync_Bar_Extra_Spots;
 
@@ -594,7 +660,7 @@ package body OpenReflux.FFI is
                  Starting_Cards => 0, Party_Count => 1, PvP_Femme_Controlled => False,
                  Ai_Personality => Natural (E.Daily_AI), Ascension_Level => 0,
                  Mutator_Mask => E.Daily_Mutators, Reverse_Boss_Mode => False,
-                 Dual_Rules_Always => False, Endless_Mode => False, Endless_Round => 0);
+                 Dual_Rules_Always => False, Endless_Mode => False, Endless_Round => 0, Puzzle_Legacy_Tax => False);
          Challenges.Apply_Run_Modifiers (Cfg, 0, Cfg.Mutator_Mask);
          return Cfg;
       end if;
@@ -637,7 +703,7 @@ package body OpenReflux.FFI is
                                elsif E.Run_Kind = 3 then S.Mutator_Mask else 0),
               Reverse_Boss_Mode => E.Reverse_Boss_Active,
               Dual_Rules_Always => E.Run_Kind = 4 and E.Endless_Round >= 4,
-              Endless_Mode => E.Run_Kind = 4, Endless_Round => Natural (E.Endless_Round));
+              Endless_Mode => E.Run_Kind = 4, Endless_Round => Natural (E.Endless_Round), Puzzle_Legacy_Tax => False);
       if E.Run_Kind in 2 | 3 then
          Challenges.Apply_Run_Modifiers (Cfg, U8 (Cfg.Ascension_Level), Cfg.Mutator_Mask);
       end if;
@@ -790,6 +856,7 @@ package body OpenReflux.FFI is
       E.Cutin_Sfx_Pulse := 0;
       E.Cutin_Pulse_Seq := 0;
       E.Last_Rules := E.Match.Active_Rules;
+      E.Last_Rule_Roll_Serial := E.Match.Rule_Roll_Serial;
       if E.Save.Mode = Reflux_Extended and E.Save.Active.Bag.Remaining > 0 then
          E.Match.Bag := E.Save.Active.Bag;
       end if;
@@ -849,6 +916,7 @@ package body OpenReflux.FFI is
          E.RNG.Mode := Reflux_Extended;
          Puzzles.Load_Puzzle (Integer (E.Puzzle_Idx), E.Match, E.RNG);
          E.Last_Rules := E.Match.Active_Rules;
+         E.Last_Rule_Roll_Serial := E.Match.Rule_Roll_Serial;
          E.Prev_Match_Clip := 0;
          E.Prev_Femme_Drink := 0;
          E.Scene := Scene_Tabletop;
@@ -999,7 +1067,7 @@ package body OpenReflux.FFI is
             end if;
          when Reverse_Rule_Pick =>
             if Arg0 not in 1 .. 3 then return Invalid_Argument; end if;
-            Match.Apply_PvP_Rule_Choice (M, Natural (Arg0), Accepted);
+            Match.Apply_PvP_Rule_Choice (M, Natural (Arg0), E.RNG, Accepted);
             if not Accepted then return Invalid_Data; end if;
          when Reverse_Glass_Pick =>
             if Arg0 not in 1 .. 5 then return Invalid_Argument; end if;
@@ -1600,6 +1668,7 @@ package body OpenReflux.FFI is
       Previous_Stat_Offer : constant U8 := S.Stat_Soul_Offer_Id;
       Previous_Buff_Offer : constant U8 := S.Buff_Soul_Offer_Id;
       Previous_Cursed_Claim : constant U8 := S.Cursed_Offer_Claimed;
+      Previous_Search_Cap : constant U8 := S.Search_Used_And_Cap;
       Triggered : Boolean;
       Ending : Ending_Id;
    begin
@@ -1641,6 +1710,7 @@ package body OpenReflux.FFI is
       end if;
       Visit (E, Loc_Bar);
       if not Won then
+         S.Search_Used_And_Cap := 0;
          S.Cursed_Offer_Claimed := 0;
          A.Has_Lost_This_Run := True;
          if E.Bar3D.Active_Candles > 0 then
@@ -1687,6 +1757,7 @@ package body OpenReflux.FFI is
             A.Round_Index := A.Round_Index + 1;
          end if;
          if E.Selected_Ending = 0 and then E.PvP.Connected_Mask = 0 then
+            S.Search_Used_And_Cap := Shift_Left (Search_Capacity_For_Intox (M.Player_Intox), 4);
             if A.Story_Stage <= 5 and then E.Navigation.Cells /= System.Null_Address then
                -- Derive the search draw from the duel checkpoint without advancing its bottle stream.
                A.Stored_Search := Search_Draw.Roll
@@ -1705,6 +1776,7 @@ package body OpenReflux.FFI is
       S.Next_Round_Soul_Flags := 0;
       if Previous_Buffs /= S.Next_Round_Soul_Flags or else Previous_Stat_Offer /= S.Stat_Soul_Offer_Id
         or else Previous_Buff_Offer /= S.Buff_Soul_Offer_Id or else Previous_Cursed_Claim /= S.Cursed_Offer_Claimed
+        or else Previous_Search_Cap /= S.Search_Used_And_Cap
       then
          Bump_Save_Revision (E);
       end if;
@@ -2119,8 +2191,10 @@ package body OpenReflux.FFI is
             Output.Key := U8 (Ready_Key (E));
          end if;
          if Is_Reference_Search (E) then
-            Output.Available := Search_Reference.Available
-              (E.Search, Search_Reference.Taken (E.Save.Active.Stored_Search, E.Bar3D.Earned_Souls_Mask));
+            if not Search_Exhausted (E.Save) then
+               Output.Available := Search_Reference.Available
+                 (E.Search, Search_Reference.Taken (E.Save.Active.Stored_Search, E.Bar3D.Earned_Souls_Mask));
+            end if;
             if E.Soul_Playback /= Soul_Inactive then
                Output.Drink := U8 (E.Soul_Drink);
                Output.Rank := U8 (E.Soul_Grade);
@@ -2268,10 +2342,43 @@ package body OpenReflux.FFI is
       E.Search_Focus := 0;
       Sync_Bar_Extra_Spots (E);
       if E.Stool_Menu /= 0 then
-         Cycle (E, Dir_Y, (if E.Stool_Menu = 2 then 3 else 2));
+         declare
+            Row_Count : constant Positive :=
+              (if E.Stool_Menu = 2 then 3 elsif E.Stool_Menu = 4 then 2
+               elsif Stage5_Skip_Can_Advance10 (E) then 4 else 3);
+         begin
+            Cycle (E, Dir_Y, Row_Count);
+         end;
          if (Pressed and Confirm) /= 0 then
-            E.Stool_Menu := 0;
-            Stool (E, E.Ui_Cursor);
+            if E.Stool_Menu = 6 then
+               if E.Ui_Cursor = 0 then
+                  E.Stool_Menu := 0;
+                  Stool (E, 0);
+               elsif E.Ui_Cursor = 1 or else
+                 (Stage5_Skip_Can_Advance10 (E) and then E.Ui_Cursor = 2)
+               then
+                  declare
+                     Cost : constant Natural := (if E.Ui_Cursor = 1 then 400 else 800);
+                     Rounds : constant Natural := (if E.Ui_Cursor = 1 then 5 else 10);
+                  begin
+                     if E.Match.Coins >= Cost then
+                        E.Match.Coins := E.Match.Coins - Cost;
+                        E.Save.Active.Round_Index := E.Save.Active.Round_Index + Rounds;
+                        Sync (E);
+                        Bump_Save_Revision (E);
+                        E.Stool_Menu := 0;
+                        Start (E);
+                     else
+                        Sound (E, 4);
+                     end if;
+                  end;
+               else
+                  E.Stool_Menu := 0;
+               end if;
+            else
+               E.Stool_Menu := 0;
+               Stool (E, E.Ui_Cursor);
+            end if;
          elsif (Pressed and Cancel) /= 0 then
             E.Stool_Menu := 0;
          end if;
@@ -2370,7 +2477,7 @@ package body OpenReflux.FFI is
          E.Mirror_Open := not E.Mirror_Open;
          E.Ui_Cursor := 0;
       end if;
-      if Is_Reference_Search (E) and then not E.Mirror_Open and then
+      if Is_Reference_Search (E) and then not Search_Exhausted (E.Save) and then not E.Mirror_Open and then
         not E.Bar_Map_Open and then not E.Bar_Dialogue_Open
       then
          E.Search_Focus := Search_Reference.Focus
@@ -2402,6 +2509,9 @@ package body OpenReflux.FFI is
                   E.Ui_Cursor := 0;
                elsif E.Save.Active.Story_Stage = 4 and E.Save.Active.Round_Index >= 3 then
                   E.Stool_Menu := 4;
+                  E.Ui_Cursor := 0;
+               elsif E.Save.Active.Story_Stage = 5 and then E.Save.Active.Round_Index <= 93 and then E.Match.Coins >= 400 then
+                  E.Stool_Menu := 6;
                   E.Ui_Cursor := 0;
                else
                   Stool (E, 0);
@@ -2938,6 +3048,17 @@ package body OpenReflux.FFI is
                return Invalid_Argument;
             end if;
             E.Key_Talk_Choice := Row;
+         elsif E.Stool_Menu /= 0 then
+            declare
+               Rows : constant Positive :=
+                 (if E.Stool_Menu = 2 then 3 elsif E.Stool_Menu = 4 then 2
+                  elsif Stage5_Skip_Can_Advance10 (E) then 4 else 3);
+            begin
+               if Natural (Row) >= Rows or else Action not in Pointer_Focus | Pointer_Activate then
+                  return Invalid_Argument;
+               end if;
+               E.Ui_Cursor := Row;
+            end;
          elsif E.Scene = Scene_Title and then E.Opening_Left = 0 then
             if Natural (Row) >= Title_Rows (E) then return Invalid_Argument; end if;
             E.Ui_Cursor := Row;
@@ -2991,6 +3112,11 @@ package body OpenReflux.FFI is
       Id : constant Natural := Natural (E.Extra_Soul_Id);
       Price : constant Natural := Natural (E.Extra_Soul_Price);
    begin
+      if E.Extra_Soul_Kind in 1 | 2 | 4 and then Search_Exhausted (S) then
+         Sound (E, 4);
+         Clear_Extra_Soul_Offer (E);
+         return;
+      end if;
       if E.Match.Coins < Price then
          Sound (E, 4);
          Clear_Extra_Soul_Offer (E);
@@ -3027,6 +3153,7 @@ package body OpenReflux.FFI is
       Sync (E);
       E.Match.Config := Configuration (E);
       E.Match.Player_Max := Effective_Player_Max (E.Match.Config);
+      if E.Extra_Soul_Kind in 1 | 2 | 4 then Spend_Search_Use (E); end if;
       Sync_Bar_Extra_Spots (E);
       Bump_Save_Revision (E);
       E.Acquired_Key := 0;
@@ -3227,26 +3354,19 @@ package body OpenReflux.FFI is
             begin
                One_Shot_Exact (E, Yes.Reel, Yes.Clip);
                E.Prev_Match_Clip := E.Match.Active_Clip_Id;
+               Trigger_Rule_Cutin (E);
             end;
          elsif (Pressed and Change) /= 0 or else (E.Pause_Cursor = 0 and then (Pressed and Confirm) /= 0) then
             declare
                Slot : constant Positive :=
-                 (if E.Match.Active_Rules (1) /= Rule_None then 1 else 2);
+                 (if E.Match.Locked_Permanent_Rule then 2 elsif E.Match.Active_Rules (1) /= Rule_None then 1 else 2);
                Swapped : Boolean;
             begin
                Match.Buy_Rule_Swap (E.Match, Slot, E.RNG, Swapped);
                if Swapped then
-                  declare
-                     Yes : constant Pak.Fam_Clip_Ref :=
-                       Resolve_Fam_Fallback (E, Pak.Fam_Suggest_Yes, E.Match, E.Match.Femme_Intox);
-                  begin
-                     Sound (E, 64);
-                     E.Last_Rules := E.Match.Active_Rules;
-                     E.Pause_Page := Menu_Closed;
-                     E.Pause_Cursor := 0;
-                     One_Shot_Exact (E, Yes.Reel, Yes.Clip);
-                     E.Prev_Match_Clip := E.Match.Active_Clip_Id;
-                  end;
+                  Sound (E, 64);
+                  E.Last_Rules := E.Match.Active_Rules;
+                  E.Pause_Cursor := 1;
                else
                   Sound (E, 4);
                end if;
@@ -3476,6 +3596,11 @@ package body OpenReflux.FFI is
                end if;
                E.Chosen_Key := 0;
             elsif E.Pause_Cursor = 0 and then Is_Reference_Search (E) and then E.Search_Focus > 0 then
+               if Search_Exhausted (E.Save) then
+                  Sound (E, 4);
+                  E.Pause_Page := Menu_Closed;
+                  return;
+               end if;
                declare
                   Item renames E.Search.Offers (E.Search_Focus);
                   A renames E.Save.Active;
@@ -3492,6 +3617,8 @@ package body OpenReflux.FFI is
                      Sound (E, 4);
                      return;
                   end if;
+                  Spend_Search_Use (E);
+                  Sync_Bar_Extra_Spots (E);
                   if Unique then
                      A.Souls_Swallowed := A.Souls_Swallowed or Bits;
                      if Item.Upgrade /= Card_None then
@@ -4014,7 +4141,7 @@ package body OpenReflux.FFI is
                E.Ui_Cursor := E.Ui_Cursor mod 3;
                Cycle (E, Dir_Y, 3);
                if (Pressed and Confirm) /= 0 then
-                  Match.Apply_PvP_Rule_Choice (M, Natural (E.Ui_Cursor) + 1, Done);
+                  Match.Apply_PvP_Rule_Choice (M, Natural (E.Ui_Cursor) + 1, E.RNG, Done);
                end if;
             elsif M.Phase = Phase_Resolution_And_Rules then
                M.Hover_Slot := Slot;
@@ -4057,8 +4184,17 @@ package body OpenReflux.FFI is
             case M.Phase is
                when Phase_Lineup_And_Change =>
                   if (Pressed and View_Hand) /= 0 then
-                     Match.Buy_Rule_Swap (M, 1, E.RNG, Done);
-                     if Done then Sound (E, 64); end if;
+                     declare
+                        Swap_Slot : constant Positive :=
+                          (if M.Locked_Permanent_Rule then 2 elsif M.Active_Rules (1) /= Rule_None then 1 else 2);
+                     begin
+                        Match.Buy_Rule_Swap (M, Swap_Slot, E.RNG, Done);
+                        if Done then
+                           Sound (E, 64);
+                           E.Last_Rules := M.Active_Rules;
+                           Trigger_Rule_Cutin (E);
+                        end if;
+                     end;
                   end if;
                   if (Pressed and Change) /= 0 then
                      Match.Change_Lineup (M, E.RNG, Done);
@@ -4203,65 +4339,29 @@ package body OpenReflux.FFI is
          else
             Explore (E, Input, Pressed, Dir_X, Dir_Y, Float (Bar_Walk_DT));
          end if;
-         if E.Scene = Scene_Tabletop and then M.Active_Rules /= Old_Rules then
-            Sound (E, 64);
-            declare
-               function Category (Rule : Rule_Id) return U8 is
-               begin
-                  case Rule is
-                     when Rule_Water_Chaser | Rule_Hellspirytus | Rule_Astaquila |
-                          Rule_Sudden_Death | Rule_Armageddon => return 0;
-                     when Rule_Double | Rule_Triple | Rule_Demons_Decree |
-                          Rule_Last_Call | Rule_Femmes_Blessing | Rule_Trick_Tax => return 1;
-                     when Rule_Chaos_Trick | Rule_Brain_Fog | Rule_Limit |
-                          Rule_Hangover => return 2;
-                     when Rule_None => return 0;
-                  end case;
-               end Category;
-               Cutin, Sfx : U8;
-            begin
-               if M.Active_Rules /= E.Last_Rules then
+         declare
+            Rule_Rolled : constant Boolean := M.Rule_Roll_Serial /= E.Last_Rule_Roll_Serial;
+         begin
+            if E.Scene = Scene_Tabletop and then (Rule_Rolled or else M.Active_Rules /= Old_Rules) then
+               E.Last_Rule_Roll_Serial := M.Rule_Roll_Serial;
+               if not Rule_Rolled
+                 and then (M.Active_Rules = [Rule_None, Rule_None]
+                           or else (M.Active_Rules (1) = Old_Rules (1)
+                                    and then M.Active_Rules (2) = Rule_None
+                                    and then Old_Rules (2) /= Rule_None))
+               then
                   E.Last_Rules := M.Active_Rules;
-                  if M.Active_Rules (1) /= Rule_None and then M.Active_Rules (2) /= Rule_None then
-                     declare
-                        A : constant U8 := Category (M.Active_Rules (1));
-                        B : constant U8 := Category (M.Active_Rules (2));
-                        C1 : constant U8 := U8'Min (A, B);
-                        C2 : constant U8 := U8'Max (A, B);
-                     begin
-                        if C1 = 0 then
-                           Cutin := 4 + C2;
-                           Sfx := 4;
-                        else
-                           Cutin := 5 + C1 + C2;
-                           Sfx := 5;
-                        end if;
-                     end;
-                  elsif M.Active_Rules (1) /= Rule_None then
-                     Cutin := Category (M.Active_Rules (1)) + 1;
-                     Sfx := Cutin;
-                  elsif M.Active_Rules (2) /= Rule_None then
-                     Cutin := Category (M.Active_Rules (2)) + 1;
-                     Sfx := Cutin;
+               elsif Rule_Rolled or else M.Active_Rules /= E.Last_Rules then
+                  E.Last_Rules := M.Active_Rules;
+                  Sound (E, 64);
+                  if E.Has_Ui_Extras and then E.PvP.Connected_Mask = 0 and then E.Run_Kind /= 1 then
+                     E.Rule_Modal_Pending := True;
                   else
-                     Cutin := 0;
-                     Sfx := 0;
-                  end if;
-                  if Cutin /= 0 then
-                     E.Cutin_Kind := Cutin;
-                     E.Cutin_Tick := 0;
-                     E.Cutin_Duration := 54;
-                     E.Cutin_Pulse_Seq := (E.Cutin_Pulse_Seq + 1) and 15;
-                     E.Cutin_Sfx_Pulse := Shift_Left (E.Cutin_Pulse_Seq, 4) or Sfx;
-                     if E.Has_Ui_Extras and then E.PvP.Connected_Mask = 0
-                       and then (M.Active_Rules (1) /= Rule_None or else M.Active_Rules (2) /= Rule_None)
-                     then
-                        E.Rule_Modal_Pending := True;
-                     end if;
+                     Trigger_Rule_Cutin (E);
                   end if;
                end if;
-            end;
-         end if;
+            end if;
+         end;
          if M.Outcome /= Old_Outcome and then M.Outcome /= Match.Outcome_Ongoing then
             declare
                Won : constant Boolean := M.Outcome in Match.Outcome_Player_Win | Match.Outcome_Player_Overkill_Win;
@@ -4771,7 +4871,7 @@ package body OpenReflux.FFI is
          H.Tray_Count := U8 (M.Tray_Count);
          H.Hand_Count := U8 (M.Hand_Count);
          H.Active_Rule_Id := Rule_Id'Enum_Rep (M.Active_Rules (1));
-         H.Active_Rule_Swap_Cost := Unsigned_16 (Match.Current_Rule_Swap_Cost (M, 1));
+         H.Active_Rule_Swap_Cost := Unsigned_16 (Match.Current_Rule_Swap_Cost (M, (if M.Locked_Permanent_Rule then 2 elsif M.Active_Rules (1) /= Rule_None then 1 else 2)));
          for I in Tray_Slot loop
             if M.Phase = Phase_Lineup_And_Change then
                H.Tray_Drink_Ids (I - 1) := Drink_Id'Enum_Rep (M.Lineup_Drinks (I));
@@ -4784,7 +4884,7 @@ package body OpenReflux.FFI is
                           Drink_Leviavit | Drink_Beelzebourbon => 5,
                      when Drink_Water => -3,
                      when Drink_Hellspirytus => 9,
-                     when Drink_Astaquila => Integer_16 (Integer'Min (99, M.Femme_Intox / 2)));
+                     when Drink_Astaquila => Integer_16 (Integer'Min (99, Integer'Max (1, M.Femme_Intox))));
             else
                H.Tray_Drink_Ids (I - 1) := Drink_Id'Enum_Rep (M.Tray_Drinks (I));
                H.Tray_Intox_Delta (I - 1) := Integer_16 (M.Tray_Effective_ABVs (I));

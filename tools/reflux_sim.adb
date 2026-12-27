@@ -174,12 +174,12 @@ procedure Reflux_Sim is
                end loop;
             elsif Target = Pollution then
                for I in reverse 1 .. State.Hand_Count loop
+                  exit when State.Cool_Off_Count_This_Match >= 3 or else State.Player_Max = 0;
                   if State.Hand (I).Card = Card_Cool_Off then
                      M.Play_Card (State, Random, I, Low, Played);
-                     exit when State.Player_Max = 0;
                   end if;
                end loop;
-               if State.Player_Max > 0 then
+               if State.Cool_Off_Count_This_Match < 3 and then State.Player_Max > 0 then
                   for I in reverse 1 .. State.Hand_Count loop
                      if State.Hand (I).Card = Card_Resetting_Shot
                        or else (State.Hand_Count = 3 and State.Hand (I).Card = Card_Check)
@@ -204,7 +204,7 @@ procedure Reflux_Sim is
                 when Lose => State.Outcome in M.Outcome_Player_Loss |
                   M.Outcome_Player_Overkill_Loss,
                 when Pollution => State.Outcome = M.Outcome_Self_Pollution
-                  and then State.Cool_Off_Count_This_Match = 5 and then State.Player_Max = 0,
+                  and then State.Cool_Off_Count_This_Match = 3,
                 when Lose_Big => State.Outcome = M.Outcome_Player_Overkill_Loss,
                 when Win_Big => State.Outcome = M.Outcome_Player_Overkill_Win,
                 when Win => Won,
@@ -343,7 +343,7 @@ begin
    Save.Active.Story_Stage := 5;
    Save.Active.Round_Index := 98;
    Loadout (3, 0, 1, 0);
-   Story (Pollution, "02 five Cool Off plays");
+   Story (Pollution, "02 three Cool Off plays");
    After_Match (Ending_Self_Pollution, "ending 02");
 
    Save.Active.Story_Stage := 3;

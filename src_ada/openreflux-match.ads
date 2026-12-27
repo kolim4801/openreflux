@@ -46,6 +46,7 @@ package OpenReflux.Match is
       Dual_Rules_Always   : Boolean := False;
       Endless_Mode        : Boolean := False;
       Endless_Round       : Natural := 0;
+      Puzzle_Legacy_Tax    : Boolean := False;
    end record;
 
    subtype Rule_Slot_Index is Positive range 1 .. 2;
@@ -64,6 +65,7 @@ package OpenReflux.Match is
       Player_Intox               : Intox_Value := 0;
       Player_Max                 : Max_Cap_Value := 0;
       Femme_Intox                : Intox_Value := 0;
+      Pre_Astaquila_Femme_Intox  : Integer range -1 .. Intox_Value'Last := -1;
       Femme_Max                  : Max_Cap_Value := 0;
       Coins                      : Coin_Balance := 0;
       Tray_Count                 : Tray_Slot := 3;
@@ -79,6 +81,7 @@ package OpenReflux.Match is
       Hand                       : Match_Hand;
       Hand_Count                 : Natural range 0 .. 10 := 0;
       Active_Rules               : Rule_Slots := [others => Rule_None];
+      Rule_Roll_Serial           : Natural := 0;
       Locked_Permanent_Rule      : Boolean := False;
       Rule_Gauge                 : Natural range 0 .. 6 := 0;
       Rule_Draft_Pending         : Boolean := False;
@@ -129,6 +132,8 @@ package OpenReflux.Match is
    procedure Challenge_Bonus_Stats
      (State : Match_State; Base, Specials, Mult_X10, Bonus : out Natural);
    function Current_Change_Cost (State : Match_State) return Coin_Balance;
+   function Fam_Table_Level (Stage : Positive; Round_Index : Natural) return Positive;
+   function Current_Trick_Tax (State : Match_State) return Natural;
    function Current_Rule_Swap_Cost
      (State : Match_State; Rule_Slot : Rule_Slot_Index) return Coin_Balance;
    procedure Change_Lineup
@@ -162,7 +167,8 @@ package OpenReflux.Match is
    procedure Bribe_Skip_Round
      (State : in out Match_State; Tier : Bribe_Tier; OK : out Boolean);
    procedure Apply_PvP_Rule_Choice
-     (State : in out Match_State; Candidate_Idx : Rule_Candidate_Index; OK : out Boolean);
+     (State : in out Match_State; Candidate_Idx : Rule_Candidate_Index;
+      RNG : in out OpenReflux.RNG.RNG_State; OK : out Boolean);
    -- Queue a choice for Step_Femme_Turn, which applies it with the match RNG.
    procedure Apply_PvP_Glass_Choice
      (State : in out Match_State; Slot : Tray_Slot; OK : out Boolean);

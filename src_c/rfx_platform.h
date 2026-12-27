@@ -158,6 +158,8 @@ bool rfx_render_menu_pointer(const rfx_render_ctx_t *ctx, float x, float y, rfx_
 void rfx_render_prep_clear_focus(rfx_render_ctx_t *ctx);
 void rfx_render_prep_focus_card(rfx_render_ctx_t *ctx, uint8_t card_index);
 bool rfx_render_prep_pointer(rfx_render_ctx_t *ctx, float x, float y, bool activate, uint32_t *out_buttons);
+bool rfx_render_duel_pointer(rfx_render_ctx_t *ctx, float x, float y, bool activate,
+                             uint8_t *io_cursor_slot, uint32_t *out_buttons);
 void rfx_render_shutdown(rfx_render_ctx_t *ctx);
 
 typedef struct rfx_pvp_net_ctx rfx_pvp_net_ctx_t;

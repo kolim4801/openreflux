@@ -890,9 +890,18 @@ int main(int argc, char **argv)
                 if (hit.action != RFX_POINTER_FOCUS)
                     (void)openreflux_ada_menu_pointer(hit.row, pointer.activate ? hit.action : RFX_POINTER_FOCUS);
                 else if (!captured) {
-                    const bool handled = prep && rfx_render_prep_pointer(renderer, pointer.x, pointer.y,
-                                                                        pointer.activate, &input.buttons_pressed);
-                    if (pointer.activate && !handled) input.buttons_pressed |= RFX_BTN_CONFIRM;
+                    const bool duel = menu.menu_page == RFX_MENU_CLOSED && state.scene_mode == RFX_SCENE_TABLETOP &&
+                        (hud.match_phase == RFX_PHASE_LINEUP_AND_CHANGE || hud.match_phase == RFX_PHASE_GLASS_PICK);
+                    bool handled = false;
+                    if (prep) handled = rfx_render_prep_pointer(renderer, pointer.x, pointer.y,
+                                                               pointer.activate, &input.buttons_pressed);
+                    else if (duel) {
+                        const bool lock_slot = (pending_buttons & RFX_BTN_CONFIRM) != 0 && !pointer.activate;
+                        handled = rfx_render_duel_pointer(renderer, pointer.x, pointer.y, pointer.activate,
+                                                          lock_slot ? NULL : &input.cursor_slot, &input.buttons_pressed);
+                        if (handled && !lock_slot) g_input_ctx.cursor_slot = input.cursor_slot;
+                    }
+                    if (pointer.activate && !handled && !duel) input.buttons_pressed |= RFX_BTN_CONFIRM;
                 }
             }
             if (prep && ((input.buttons_pressed & RFX_BTN_CANCEL) != 0 || input.move_x > 0.5f))

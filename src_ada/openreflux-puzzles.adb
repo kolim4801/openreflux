@@ -446,6 +446,7 @@ package body OpenReflux.Puzzles is
             Next_Round_Blessed => False,
             Next_Round_Drunkard => False,
             Next_Round_Miser => False,
+            Puzzle_Legacy_Tax => True,
             others => <>),
          Phase => Phase_Prep_Cards,
          Outcome => Outcome_Ongoing,

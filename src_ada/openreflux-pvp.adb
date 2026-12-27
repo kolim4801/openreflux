@@ -225,7 +225,7 @@ package body OpenReflux.PvP is
          when 2 =>
             if Cmd.Arg_Primary in 1 .. 3 then
                OpenReflux.Match.Apply_PvP_Rule_Choice
-                 (Match, Natural (Cmd.Arg_Primary), Accepted);
+                 (Match, Natural (Cmd.Arg_Primary), RNG, Accepted);
             end if;
          when 3 =>
             if Cmd.Arg_Primary in 1 .. Unsigned_8 (Match.Tray_Count) then
@@ -296,7 +296,7 @@ package body OpenReflux.PvP is
             if Vote = 0 then Vote := 1; end if;
             Controlled := Match.Config.PvP_Femme_Controlled;
             Match.Config.PvP_Femme_Controlled := True;
-            OpenReflux.Match.Apply_PvP_Rule_Choice (Match, Vote, OK);
+            OpenReflux.Match.Apply_PvP_Rule_Choice (Match, Vote, RNG, OK);
             Match.Config.PvP_Femme_Controlled := Controlled;
             PvP.Crowd_Votes := [others => 0];
             PvP.Crowd_Voted_Mask := 0;

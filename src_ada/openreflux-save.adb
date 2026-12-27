@@ -338,7 +338,7 @@ package body OpenReflux.Save is
    procedure Evaluate_Ending_After_Match (Save : in out Save_State; Player_Intox, Player_Max_Intox : Integer; Entering_Glass_Pick, Won : Boolean; Triggered : out Boolean; Ending : out Ending_Id) is
    begin
       Triggered := True; Ending := Ending_Perdition;
-      if Entering_Glass_Pick and then Player_Max_Intox <= 0 then Ending := Ending_Self_Pollution;
+      if Entering_Glass_Pick then Ending := Ending_Self_Pollution;
       elsif not Won and then Player_Intox >= Player_Max_Intox and then Save.Active.Candles_Left = 0 then null;
       elsif Won and then Save.Active.Story_Stage = 5 and then Save.Active.Round_Index = 98 then Ending := Ending_Toast_To_Hell;
       else Triggered := False; end if;

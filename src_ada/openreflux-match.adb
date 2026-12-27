@@ -24,12 +24,20 @@ package body OpenReflux.Match is
    function Bit (Slot : Positive) return U8 is
      (Interfaces.Shift_Left (U8'(1), Slot - 1));
 
+   function Has_Rule (Rules : Rule_Slots; Rule : Rule_Id) return Boolean is
+     (Rules (1) = Rule or else Rules (2) = Rule);
+
    function Has_Rule (State : Match_State; Rule : Rule_Id) return Boolean is
-     (State.Active_Rules (1) = Rule or else State.Active_Rules (2) = Rule);
+     (Has_Rule (State.Active_Rules, Rule));
 
    function Coin_Multiplier (State : Match_State) return Positive is
      ((if Has_Rule (State, Rule_Double) then 2 else 1)
       * (if Has_Rule (State, Rule_Triple) then 3 else 1));
+
+   function Current_Trick_Tax (State : Match_State) return Natural is
+     (if Has_Rule (State, Rule_Trick_Tax)
+      then (if State.Config.Puzzle_Legacy_Tax then 10 else 100) * Coin_Multiplier (State)
+      else 0);
 
    function Extended (State : Match_State) return Boolean is
      (State.Config.Mode = Reflux_Extended);
@@ -63,7 +71,7 @@ package body OpenReflux.Match is
               Drink_Leviavit | Drink_Beelzebourbon => 5,
          when Drink_Water => -3,
          when Drink_Hellspirytus => 9,
-         when Drink_Astaquila => ABV_Value'Min (99, Femme_Intox / 2));
+         when Drink_Astaquila => ABV_Value'Min (99, Integer'Max (1, Femme_Intox)));
 
    procedure Challenge_Bonus_Stats
      (State : Match_State; Base, Specials, Mult_X10, Bonus : out Natural) is
@@ -216,43 +224,55 @@ package body OpenReflux.Match is
    end Resolve_KO;
 
    subtype Sin_Drink is Drink_Id range Drink_Lucifabsinthe .. Drink_Beelzebourbon;
-   type Drink_Pool is array (Drink_Id) of Drink_Id;
 
    procedure Roll_Bottle
      (RNG : in out Random.RNG_State; Mode : Ruleset_Mode;
       Eligible, Boost : Random.Drink_Mask;
       Pity : in out Random.Bottle_Pity_State;
       Selected : out Drink_Id) is
-      Pool : Drink_Pool := [others => Drink_None];
-      Size : Natural := 0;
+      Weights : array (Drink_Id) of Natural := [others => 0];
+      Total_Weight : Natural := 0;
+      Roll : Natural;
    begin
       if Mode = Reflux_Extended then
          Random.Roll_Bottle_Weighted (RNG, Pity, Eligible, Boost, Selected);
       else
+         Selected := Drink_None;
          for Drink in Drink_Id loop
             if Eligible (Drink) then
-               Pool (Drink_Id'Val (Size)) := Drink;
-               Size := Size + 1;
+               Weights (Drink) := (if Boost (Drink) then 2 else 1);
+               Total_Weight := Total_Weight + Weights (Drink);
             end if;
          end loop;
-         Selected := Pool (Drink_Id'Val (Random.Next_Range
-           (RNG, Random.Stream_Bottles, 0, Size - 1)));
+         if Total_Weight = 0 then return; end if;
+         Roll := Random.Next_Range (RNG, Random.Stream_Bottles, 1, Total_Weight);
+         for Drink in Drink_Id loop
+            if Roll <= Weights (Drink) then
+               Selected := Drink;
+               return;
+            end if;
+            Roll := Roll - Weights (Drink);
+         end loop;
       end if;
    end Roll_Bottle;
 
    procedure Roll_Lineup
-     (Cfg : Match_Config; Count : Tray_Slot; RNG : in out Random.RNG_State;
+     (Cfg : Match_Config; Count : Tray_Slot; Rules : Rule_Slots; RNG : in out Random.RNG_State;
       Pity : in out Random.Bottle_Pity_State; Drinks : out Tray_Drink_Array)
    is
       Roll : constant Natural := Random.Next_Percent (RNG, Random.Stream_Bottles);
+      Sudden_Death : constant Boolean := Has_Rule (Rules, Rule_Sudden_Death);
       Strong_Count : constant Natural :=
-        (if Cfg.Mode = Reflux_Extended and then (Cfg.Mutator_Mask and Mut_All_Strong) /= 0 then Count
+        (if Sudden_Death or else
+           (Cfg.Mode = Reflux_Extended and then (Cfg.Mutator_Mask and Mut_All_Strong) /= 0) then Count
          elsif Roll < 45 then 1 elsif Roll < 90 then 2 elsif Roll < 95 then 0 else 3);
       Eligible_Weak : Random.Drink_Mask := [Drink_Hellmouth => True, others => False];
       Eligible_Strong : Random.Drink_Mask := [Drink_Hellquila => True, others => False];
       Boost : Random.Drink_Mask := [others => False];
 
    begin
+      Eligible_Strong (Drink_Hellspirytus) := Sudden_Death;
+      Eligible_Weak (Drink_Water) := Has_Rule (Rules, Rule_Water_Chaser);
       for Drink in Sin_Drink loop
          declare
             Mask : constant U8 := Bit (Drink_Id'Pos (Drink) - Drink_Id'Pos (Sin_Drink'First) + 1);
@@ -277,6 +297,55 @@ package body OpenReflux.Match is
       end loop;
    end Roll_Lineup;
 
+   procedure Apply_Drink_Transforms
+     (Drinks : in out Tray_Drink_Array; Count : Tray_Slot; Rules : Rule_Slots;
+      RNG : in out Random.RNG_State; Ferment_Stacks : in out Ferment_Stack_Array)
+   is
+      Armageddon : constant Boolean := Has_Rule (Rules, Rule_Armageddon);
+      Water_Chaser : constant Boolean := Has_Rule (Rules, Rule_Water_Chaser);
+      Hellspirytus : constant Boolean := Has_Rule (Rules, Rule_Hellspirytus);
+      Astaquila : constant Boolean := Has_Rule (Rules, Rule_Astaquila);
+   begin
+      for Slot in 1 .. Count loop
+         declare
+            Original : constant Drink_Id := Drinks (Slot);
+            Drink : Drink_Id := Original;
+         begin
+            if Armageddon then
+               if ABV (Drink, 0) >= 5 then
+                  Drink := Drink_Hellspirytus;
+               elsif ABV (Drink, 0) <= 1 then
+                  Drink := Drink_Water;
+               end if;
+            end if;
+            if Water_Chaser and then Random.Next_Percent (RNG, Random.Stream_Bottles) < 30 then
+               Drink := Drink_Water;
+            end if;
+            if Hellspirytus and then
+              (Drink = Drink_Hellmouth or else
+               (ABV (Drink, 0) >= 5 and then Random.Next_Percent (RNG, Random.Stream_Bottles) < 20))
+            then
+               Drink := Drink_Hellspirytus;
+            end if;
+            if Astaquila and then Drink = Drink_Hellquila then
+               Drink := Drink_Astaquila;
+            end if;
+            if Drink /= Original then
+               Drinks (Slot) := Drink;
+               Ferment_Stacks (Slot) := 0;
+            end if;
+         end;
+      end loop;
+   end Apply_Drink_Transforms;
+
+   procedure Reroll_Lineup (State : in out Match_State; RNG : in out Random.RNG_State) is
+   begin
+      Roll_Lineup (State.Config, State.Tray_Count, State.Active_Rules, RNG,
+                   State.Bottle_Pity, State.Lineup_Drinks);
+      Apply_Drink_Transforms (State.Lineup_Drinks, State.Tray_Count, State.Active_Rules,
+                              RNG, State.Chemistry.Ferment_Stacks);
+   end Reroll_Lineup;
+
    function Specials_Count (State : Match_State) return Natural is
       Count : Natural := 0;
    begin
@@ -288,44 +357,62 @@ package body OpenReflux.Match is
       return Count;
    end Specials_Count;
 
+   function Fam_Table_Level (Stage : Positive; Round_Index : Natural) return Positive is
+     (case Stage is
+         when 1 .. 4 => Stage,
+         when 5 => (if Round_Index mod 10 = 9 then 4
+                    elsif Round_Index <= 25 then 1
+                    elsif Round_Index <= 52 then 2 else 3),
+         when others => 4);
+
    function Rule_Weight (State : Match_State; Rule : Rule_Id) return Natural is
-      Stage : constant Positive range 1 .. 6 := State.Config.Story_Stage;
+      Level : constant Positive range 1 .. 4 :=
+        Fam_Table_Level (State.Config.Story_Stage, State.Config.Round_Index);
       Half_Full : constant Boolean := State.Femme_Intox * 2 >= State.Femme_Max;
    begin
       case Rule is
          when Rule_None => return 0;
-         when Rule_Double => return (case Stage is when 1 => 20, when 2 => 10, when 3 .. 6 => 0);
-         when Rule_Triple => return (if Stage >= 3 then 10 else 0);
-         when Rule_Water_Chaser => return (if Stage <= 2 then 5 else 0);
-         when Rule_Hellspirytus => return (if Stage = 1 then 20 else 0);
+         when Rule_Double => return (case Level is when 1 => 20, when 2 => 10, when 3 .. 4 => 0);
+         when Rule_Triple => return (if Level >= 3 then 10 else 0);
+         when Rule_Water_Chaser => return (if Level <= 2 then 5 else 0);
+         when Rule_Hellspirytus => return (if Level = 1 then 20 else 0);
          when Rule_Astaquila =>
-            return (if Stage >= 3 and then State.Config.Fragment_Seen and then Half_Full then 20 else 0);
+            return (if Level >= 3 and then State.Config.Fragment_Seen and then Half_Full then 20 else 0);
          when Rule_Chaos_Trick =>
             return (if Specials_Count (State) >= 2 then 10 else 0);
          when Rule_Sudden_Death | Rule_Brain_Fog =>
-            return (case Stage is when 1 => 0, when 2 => 15, when 3 .. 6 => 10);
+            return (case Level is when 1 => 0, when 2 => 15, when 3 .. 4 => 10);
          when Rule_Armageddon | Rule_Limit =>
-            return (case Stage is when 1 .. 2 => 0, when 3 => 15, when 4 .. 6 => 10);
-         when Rule_Trick_Tax => return (if Stage >= 2 then 15 else 0);
-         when Rule_Demons_Decree => return (if Stage >= 3 then 15 else 0);
-         when Rule_Hangover | Rule_Femmes_Blessing => return (if Stage >= 4 then 15 else 0);
-         when Rule_Last_Call => return (if Stage < 3 then 0 elsif Half_Full then 20 else 10);
+            return (case Level is when 1 .. 2 => 0, when 3 => 15, when 4 => 10);
+         when Rule_Trick_Tax => return (if Level >= 2 then 15 else 0);
+         when Rule_Demons_Decree => return (if Level >= 3 then 15 else 0);
+         when Rule_Hangover | Rule_Femmes_Blessing => return (if Level = 4 then 15 else 0);
+         when Rule_Last_Call => return (if Level < 3 then 0 elsif Half_Full then 20 else 10);
       end case;
    end Rule_Weight;
 
-   function Rule_Allowed (State : Match_State; Rule : Rule_Id) return Boolean is
-     (Rule_Weight (State, Rule) > 0);
+   function Is_Bottle_Rule (Rule : Rule_Id) return Boolean is
+     (Rule in Rule_Water_Chaser | Rule_Hellspirytus | Rule_Astaquila
+      | Rule_Sudden_Death | Rule_Armageddon);
+
+   function Can_Pair (First, Second : Rule_Id) return Boolean is
+     (First /= Second
+      and then not (Is_Bottle_Rule (First) and then Is_Bottle_Rule (Second)));
 
    function Choose_Rule
-     (State : Match_State; RNG : in out Random.RNG_State) return Rule_Id
+     (State : Match_State; RNG : in out Random.RNG_State; Exclude : Rule_Id := Rule_None;
+      Partner : Rule_Id := Rule_None)
+      return Rule_Id
    is
       Weights : array (Rule_Id) of Natural := [others => 0];
       Total : Natural := 0;
       Roll : Natural;
    begin
       for Rule in Rule_Id loop
-         if not Has_Rule (State, Rule)
-           and then (for all Candidate of State.Candidate_Rules => Candidate /= Rule)
+         if Rule /= Exclude
+           and then (Partner = Rule_None or else Can_Pair (Rule, Partner))
+           and then (for all Active of State.Active_Rules => Active = Rule_None or else Can_Pair (Rule, Active))
+           and then (for all Candidate of State.Candidate_Rules => Rule /= Candidate)
          then
             Weights (Rule) := Rule_Weight (State, Rule);
             if (case State.Config.Ai_Personality is
@@ -363,27 +450,14 @@ package body OpenReflux.Match is
       end loop;
    end Fill_Rule_Slots;
 
-   procedure Apply_Lineup_Rules (State : in out Match_State) is
-      Slot : constant Tray_Slot := State.Tray_Count;
+   procedure Apply_Astaquila (State : in out Match_State) is
    begin
-      if Has_Rule (State, Rule_Armageddon) then
-         for S in 1 .. Slot loop
-            State.Lineup_Drinks (S) :=
-              (if S mod 2 = 1 then Drink_Hellspirytus else Drink_Water);
-         end loop;
-         State.Chemistry.Ferment_Stacks := [others => 0];
-      elsif Has_Rule (State, Rule_Astaquila) then
-         State.Lineup_Drinks (Slot) := Drink_Astaquila;
-         State.Chemistry.Ferment_Stacks (Slot) := 0;
-      elsif Has_Rule (State, Rule_Hellspirytus) then
-         State.Lineup_Drinks (Slot) := Drink_Hellspirytus;
-         State.Chemistry.Ferment_Stacks (Slot) := 0;
-      elsif Has_Rule (State, Rule_Water_Chaser) then
-         State.Lineup_Drinks (Slot) := Drink_Water;
-         State.Chemistry.Ferment_Stacks (Slot) := 0;
-      end if;
-   end Apply_Lineup_Rules;
+      State.Pre_Astaquila_Femme_Intox := State.Femme_Intox;
+      State.Femme_Intox := State.Femme_Intox / 2;
+   end Apply_Astaquila;
 
+   procedure Add_Card (State : in out Match_State; Card : Card_Id;
+                       Tier : Play_Tier; TTL : Natural := 0);
    procedure Deal_Basic_Card (State : in out Match_State; RNG : in out Random.RNG_State);
    procedure Randomize_Hand (State : in out Match_State; RNG : in out Random.RNG_State);
 
@@ -428,13 +502,21 @@ package body OpenReflux.Match is
             State.Locked_Permanent_Rule := True;
          end if;
       end if;
-      Roll_Lineup (Cfg, State.Tray_Count, RNG, State.Bottle_Pity, State.Lineup_Drinks);
-      Apply_Lineup_Rules (State);
+      if Has_Rule (State, Rule_Astaquila) and then State.Pre_Astaquila_Femme_Intox < 0 then
+         Apply_Astaquila (State);
+      end if;
+      Reroll_Lineup (State, RNG);
       for I in 1 .. Cfg.Starting_Cards loop
          Deal_Basic_Card (State, RNG);
       end loop;
       if Cfg.Next_Round_Blessed then
-         Deal_Basic_Card (State, RNG);
+         declare
+            Choices : constant array (1 .. 3) of Card_Id :=
+              [Card_Check, Card_Double_Fist, Card_Cool_Off];
+            C : constant Card_Id := Choices (Random.Next_Range (RNG, Random.Stream_Cards, 1, 3));
+         begin
+            Add_Card (State, C, Card_Tier'Max (Cfg.Active_Lost_Tier + 1, Cfg.Soul_Trick_Ranks (C)));
+         end;
       end if;
       if (Cfg.Mutator_Mask and Mut_Chaos_Deck) /= 0 then
          Randomize_Hand (State, RNG);
@@ -462,6 +544,7 @@ package body OpenReflux.Match is
       Cost : constant Coin_Balance := Current_Change_Cost (State);
       Drinks : Tray_Drink_Array;
       Pity : Random.Bottle_Pity_State := State.Bottle_Pity;
+      Chemistry : Tray_Chemistry_State;
    begin
       Paid_OK := False;
       if State.Phase /= Phase_Lineup_And_Change or else State.Rule_Draft_Pending then
@@ -471,7 +554,9 @@ package body OpenReflux.Match is
          return;
       end if;
       for Attempt in 1 .. Max_Change_Rolls loop
-         Roll_Lineup (State.Config, State.Tray_Count, RNG, Pity, Drinks);
+         Roll_Lineup (State.Config, State.Tray_Count, State.Active_Rules, RNG, Pity, Drinks);
+         Apply_Drink_Transforms (Drinks, State.Tray_Count, State.Active_Rules,
+                                 RNG, Chemistry.Ferment_Stacks);
          if not Extended (State)
            or else not Random.Paid_Change_Matches_Lineup
              (State.Lineup_Drinks (1), State.Lineup_Drinks (2), State.Lineup_Drinks (3),
@@ -485,9 +570,8 @@ package body OpenReflux.Match is
             end if;
             State.Lineup_Drinks := Drinks;
             State.Bottle_Pity := Pity;
-            State.Chemistry := (others => <>);
+            State.Chemistry := Chemistry;
             State.Tray_Peeked_Mask := 0;
-            Apply_Lineup_Rules (State);
             Paid_OK := True;
             return;
          end if;
@@ -613,15 +697,6 @@ package body OpenReflux.Match is
       State.Active_Clip_Id := 5;
       State.Round_Player_ABV := 0;
       State.Round_Femme_ABV := 0;
-      if Has_Rule (State, Rule_Sudden_Death) then
-         for I in 1 .. State.Tray_Count loop
-            if State.Lineup_Drinks (I) in Drink_Hellmouth | Drink_Lucifabsinthe ..
-              Drink_Asmoretto
-            then
-               State.Lineup_Drinks (I) := Drink_Hellquila;
-            end if;
-         end loop;
-      end if;
       State.Tray_Drinks := State.Lineup_Drinks;
       for I in reverse 2 .. State.Tray_Count loop
          declare
@@ -709,7 +784,7 @@ package body OpenReflux.Match is
 
    procedure Enter_Glass_Pick (State : in out Match_State) is
    begin
-      if State.Player_Max = 0 then
+      if State.Player_Max = 0 or else State.Cool_Off_Count_This_Match >= 3 then
          End_Match (State, Outcome_Self_Pollution);
       elsif State.Player_Picks_Remaining = 0 then
          State.Phase := Phase_Resolution_And_Rules;
@@ -727,6 +802,7 @@ package body OpenReflux.Match is
       Chance : Natural;
       Lost : Natural;
       Terminal : Boolean := False;
+      Tax : constant Natural := Current_Trick_Tax (State);
    begin
       Played := False;
       if State.Phase /= Phase_Prep_Cards or else Slot > State.Hand_Count
@@ -766,13 +842,12 @@ package body OpenReflux.Match is
          end if;
          if State.Player_Intox < Req then return; end if;
       end;
-      if Has_Rule (State, Rule_Trick_Tax) then
-         declare
-            Tax : constant Natural := 10 * Coin_Multiplier (State);
-         begin
-            if State.Coins >= Tax then State.Coins := State.Coins - Tax;
-            else Add_Intox (State.Player_Intox, 1); end if;
-         end;
+      if State.Coins >= Tax then
+         State.Coins := State.Coins - Tax;
+      elsif State.Config.Puzzle_Legacy_Tax then
+         Add_Intox (State.Player_Intox, 1);
+      else
+         return;
       end if;
       Remove_Card (State, Slot);
       case C is
@@ -1166,7 +1241,9 @@ package body OpenReflux.Match is
       if Rule = Rule_None then return; end if;
       if State.Active_Rules (1) = Rule_None then State.Active_Rules (1) := Rule;
       else State.Active_Rules (2) := Rule; end if;
-      if Rule = Rule_Astaquila then State.Femme_Intox := State.Femme_Intox / 2; end if;
+      if Rule = Rule_Astaquila then
+         Apply_Astaquila (State);
+      end if;
    end Install_Rule;
 
    function Femme_Drink_Cue
@@ -1191,6 +1268,76 @@ package body OpenReflux.Match is
                             return Interfaces.Unsigned_32 is
      (Femme_Drink_Cue (State.Config.Story_Stage, State.Config.Round_Index,
                        State.Femme_Pre_Drink_Intox, Strong, State.Femme_Defeat_Sealed));
+
+   procedure Roll_Femme_Rules (State : in out Match_State; RNG : in out Random.RNG_State) is
+      type Rule_Pair is record
+         First, Second : Rule_Id;
+         Min_Stage, Max_Stage : Positive;
+         Half_Double : Boolean;
+      end record;
+      Combos : constant array (Positive range <>) of Rule_Pair :=
+        [(Rule_Sudden_Death, Rule_Brain_Fog, 2, 2, False),
+         (Rule_Double, Rule_Trick_Tax, 2, 2, False),
+         (Rule_Sudden_Death, Rule_Chaos_Trick, 2, 2, False),
+         (Rule_Sudden_Death, Rule_Double, 2, 2, False),
+         (Rule_Water_Chaser, Rule_Trick_Tax, 2, 2, False),
+         (Rule_Femmes_Blessing, Rule_Armageddon, 4, 6, False),
+         (Rule_Femmes_Blessing, Rule_Astaquila, 4, 6, False),
+         (Rule_Femmes_Blessing, Rule_Triple, 4, 6, False),
+         (Rule_Hangover, Rule_Trick_Tax, 4, 6, False),
+         (Rule_Hangover, Rule_Brain_Fog, 4, 6, False),
+         (Rule_Hangover, Rule_Triple, 4, 6, False),
+         (Rule_Triple, Rule_Limit, 3, 6, False),
+         (Rule_Trick_Tax, Rule_Armageddon, 3, 6, False),
+         (Rule_Last_Call, Rule_Trick_Tax, 3, 6, True),
+         (Rule_Last_Call, Rule_Limit, 3, 6, True),
+         (Rule_Last_Call, Rule_Brain_Fog, 3, 6, True),
+         (Rule_Demons_Decree, Rule_Armageddon, 3, 6, False),
+         (Rule_Demons_Decree, Rule_Astaquila, 3, 6, False),
+         (Rule_Demons_Decree, Rule_Triple, 3, 6, False)];
+      Level : constant Positive := Fam_Table_Level (State.Config.Story_Stage, State.Config.Round_Index);
+      Combo_Chance : constant Natural :=
+        (case Level is when 1 => 0, when 2 => 40, when 3 => 70, when others => 100);
+      Random_Pair_Weight : constant Natural := 1;
+      Weights : array (Combos'Range) of Natural := [others => 0];
+      Total : Natural := 0;
+      Roll : Natural;
+      First, Second : Rule_Id := Rule_None;
+   begin
+      if not State.Locked_Permanent_Rule and then Combo_Chance > 0
+        and then Random.Next_Percent (RNG, Random.Stream_Femme_AI) < Combo_Chance
+      then
+         for I in Combos'Range loop
+            if Level in Combos (I).Min_Stage .. Combos (I).Max_Stage
+              and then Rule_Weight (State, Combos (I).First) > 0
+              and then Rule_Weight (State, Combos (I).Second) > 0
+            then
+               Weights (I) := (if Combos (I).Half_Double
+                 and then State.Femme_Intox * 2 >= State.Femme_Max then 2 else 1);
+               Total := Total + Weights (I);
+            end if;
+         end loop;
+         Total := Total + Random_Pair_Weight;
+         Roll := Random.Next_Range (RNG, Random.Stream_Femme_AI, 1, Total);
+         if Roll <= Total - Random_Pair_Weight then
+            for I in Combos'Range loop
+               if Roll <= Weights (I) then
+                  First := Combos (I).First;
+                  Second := Combos (I).Second;
+                  exit;
+               end if;
+               Roll := Roll - Weights (I);
+            end loop;
+         else
+            First := Choose_Rule (State, RNG);
+            Second := Choose_Rule (State, RNG, Exclude => First, Partner => First);
+         end if;
+         Install_Rule (State, First);
+         Install_Rule (State, Second);
+      else
+         Install_Rule (State, Choose_Rule (State, RNG));
+      end if;
+   end Roll_Femme_Rules;
 
    procedure Step_Femme_Turn
      (State : in out Match_State; RNG : in out Random.RNG_State; Strong_Min : Positive := 4) is
@@ -1261,6 +1408,15 @@ package body OpenReflux.Match is
          State.Check_Mirror_Used := True;
          Peek_Another (State, RNG);
       end if;
+      if not State.Locked_Permanent_Rule and then not Dual_Rules (State.Config)
+        and then (State.Config.Mutator_Mask and Mut_Sudden_Overkill) = 0
+        and then State.Config.Ascension_Level < 8
+      then
+         State.Active_Rules := [others => Rule_None];
+      elsif State.Locked_Permanent_Rule and then not Dual_Rules (State.Config) then
+         State.Active_Rules (2) := Rule_None;
+      end if;
+      State.Pre_Astaquila_Femme_Intox := -1;
       if State.Rule_Gauge >= 3 then
          State.Rule_Gauge := State.Rule_Gauge - 3;
          State.Candidate_Rules := [others => Rule_None];
@@ -1278,82 +1434,19 @@ package body OpenReflux.Match is
             end if;
             State.Active_Rules (2) := Rule_None;
             Fill_Rule_Slots (State, RNG);
+            if State.Active_Rules (1) /= Rule_None or else State.Active_Rules (2) /= Rule_None then
+               State.Rule_Roll_Serial := State.Rule_Roll_Serial + 1;
+            end if;
             State.Active_Clip_Id := 9;
          else
-            declare
-               type Rule_Pair is record
-                  First, Second : Rule_Id;
-                  Min_Stage, Max_Stage : Positive;
-                  Half_Double : Boolean := False;
-               end record;
-               Combos : constant array (Positive range <>) of Rule_Pair :=
-                 [(Rule_Sudden_Death, Rule_Brain_Fog, 2, 2, False),
-                  (Rule_Double, Rule_Trick_Tax, 2, 2, False),
-                  (Rule_Sudden_Death, Rule_Chaos_Trick, 2, 2, False),
-                  (Rule_Sudden_Death, Rule_Double, 2, 2, False),
-                  (Rule_Water_Chaser, Rule_Trick_Tax, 2, 2, False),
-                  (Rule_Femmes_Blessing, Rule_Armageddon, 4, 6, False),
-                  (Rule_Femmes_Blessing, Rule_Astaquila, 4, 6, False),
-                  (Rule_Femmes_Blessing, Rule_Triple, 4, 6, False),
-                  (Rule_Hangover, Rule_Trick_Tax, 4, 6, False),
-                  (Rule_Hangover, Rule_Brain_Fog, 4, 6, False),
-                  (Rule_Hangover, Rule_Triple, 4, 6, False),
-                  (Rule_Triple, Rule_Limit, 3, 6, False),
-                  (Rule_Trick_Tax, Rule_Armageddon, 3, 6, False),
-                  (Rule_Last_Call, Rule_Trick_Tax, 3, 6, True),
-                  (Rule_Last_Call, Rule_Limit, 3, 6, True),
-                  (Rule_Last_Call, Rule_Brain_Fog, 3, 6, True),
-                  (Rule_Demons_Decree, Rule_Armageddon, 3, 6, False),
-                  (Rule_Demons_Decree, Rule_Astaquila, 3, 6, False),
-                  (Rule_Demons_Decree, Rule_Triple, 3, 6, False)];
-               Stage : constant Positive := State.Config.Story_Stage;
-               Combo_Chance : constant Natural :=
-                 (case Stage is when 2 => 40, when 3 => 70, when 4 => 100, when others => 0);
-               Weights : array (Combos'Range) of Natural := [others => 0];
-               Total, Roll : Natural := 0;
-               First, Second : Rule_Id := Rule_None;
-            begin
-               if not State.Locked_Permanent_Rule then
-                  State.Active_Rules := [others => Rule_None];
-               end if;
-               if not State.Locked_Permanent_Rule and then Combo_Chance > 0
-                 and then Random.Next_Percent (RNG, Random.Stream_Femme_AI) < Combo_Chance
-               then
-                  for I in Combos'Range loop
-                     if Stage in Combos (I).Min_Stage .. Combos (I).Max_Stage
-                       and then Rule_Allowed (State, Combos (I).First)
-                       and then Rule_Allowed (State, Combos (I).Second)
-                     then
-                        Weights (I) := (if Combos (I).Half_Double
-                          and then State.Femme_Intox * 2 >= State.Femme_Max then 2 else 1);
-                        Total := Total + Weights (I);
-                     end if;
-                  end loop;
-                  if Total > 0 then
-                     Roll := Random.Next_Range (RNG, Random.Stream_Femme_AI, 1, Total);
-                     for I in Combos'Range loop
-                        if Roll <= Weights (I) then
-                           First := Combos (I).First;
-                           Second := Combos (I).Second;
-                           exit;
-                        end if;
-                        Roll := Roll - Weights (I);
-                     end loop;
-                  else
-                     First := Choose_Rule (State, RNG);
-                     State.Candidate_Rules (1) := First;
-                     Second := Choose_Rule (State, RNG);
-                     State.Candidate_Rules := [others => Rule_None];
-                  end if;
-                  Install_Rule (State, First);
-                  Install_Rule (State, Second);
-               else
-                  Install_Rule (State, Choose_Rule (State, RNG));
-               end if;
-               if State.Active_Rules (1) /= Rule_None or else State.Active_Rules (2) /= Rule_None then
-                  State.Active_Clip_Id := 9;
-               end if;
-            end;
+            if not State.Locked_Permanent_Rule then
+               State.Active_Rules := [others => Rule_None];
+            end if;
+            Roll_Femme_Rules (State, RNG);
+            if State.Active_Rules (1) /= Rule_None or else State.Active_Rules (2) /= Rule_None then
+               State.Rule_Roll_Serial := State.Rule_Roll_Serial + 1;
+               State.Active_Clip_Id := 9;
+            end if;
          end if;
       end if;
       declare I : Natural := 1; begin
@@ -1384,8 +1477,7 @@ package body OpenReflux.Match is
       State.Double_Fist_Halve := False;
       State.Limit_Allowed_Card := Card_None;
       State.Tray_Peeked_Mask := 0;
-      Roll_Lineup (State.Config, State.Tray_Count, RNG, State.Bottle_Pity, State.Lineup_Drinks);
-      Apply_Lineup_Rules (State);
+      Reroll_Lineup (State, RNG);
       State.Phase := Phase_Lineup_And_Change;
       Refresh_Warning (State);
    end Step_Femme_Turn;
@@ -1400,29 +1492,106 @@ package body OpenReflux.Match is
 
    function Current_Rule_Swap_Cost (State : Match_State; Rule_Slot : Rule_Slot_Index) return Coin_Balance is
       Base : constant Natural :=
-        (if State.Active_Rules (1) /= Rule_None and then State.Active_Rules (2) /= Rule_None
-         then (Rule_Swap_Cost (State.Active_Rules (1)) + Rule_Swap_Cost (State.Active_Rules (2))) * 7 / 10
-         else Rule_Swap_Cost (State.Active_Rules (Rule_Slot)));
+        (if State.Locked_Permanent_Rule then
+            (if State.Active_Rules (2) /= Rule_None then Rule_Swap_Cost (State.Active_Rules (2)) else 0)
+         elsif State.Active_Rules (1) /= Rule_None and then State.Active_Rules (2) /= Rule_None
+         then (if (State.Active_Rules (1) = Rule_Sudden_Death and then State.Active_Rules (2) = Rule_Chaos_Trick)
+                   or else (State.Active_Rules (1) = Rule_Chaos_Trick and then State.Active_Rules (2) = Rule_Sudden_Death)
+               then 210
+               else (Rule_Swap_Cost (State.Active_Rules (1)) + Rule_Swap_Cost (State.Active_Rules (2))) * 7 / 10)
+         elsif State.Active_Rules (Rule_Slot) /= Rule_None then Rule_Swap_Cost (State.Active_Rules (Rule_Slot))
+         elsif State.Active_Rules (1) /= Rule_None then Rule_Swap_Cost (State.Active_Rules (1))
+         elsif State.Active_Rules (2) /= Rule_None then Rule_Swap_Cost (State.Active_Rules (2))
+         else 0);
    begin
-      return Coin_Balance'Min (Coin_Balance'Last, Base * Coin_Multiplier (State));
+      return Coin_Balance'Min (Coin_Balance'Last, Base);
    end Current_Rule_Swap_Cost;
 
    procedure Buy_Rule_Swap
      (State : in out Match_State; Rule_Slot : Rule_Slot_Index;
       RNG : in out Random.RNG_State; Swapped : out Boolean) is
       Cost : constant Coin_Balance := Current_Rule_Swap_Cost (State, Rule_Slot);
+      Old_Rules : constant Rule_Slots := State.Active_Rules;
+      Saved_Intox : constant Intox_Value := State.Femme_Intox;
+      Saved_Pre : constant Integer := State.Pre_Astaquila_Femme_Intox;
+      Reroll_Intox : Intox_Value := Saved_Intox;
       New_Rule : Rule_Id;
+
+      function Same_Rules return Boolean is
+        (State.Active_Rules = Old_Rules
+         or else (State.Active_Rules (1) = Old_Rules (2)
+                  and then State.Active_Rules (2) = Old_Rules (1)));
    begin
       Swapped := False;
-      if State.Phase /= Phase_Lineup_And_Change or else State.Rule_Draft_Pending
-        or else State.Coins < Cost or else State.Active_Rules (Rule_Slot) = Rule_None
-        or else (State.Locked_Permanent_Rule and then Rule_Slot = 1) then return; end if;
-      New_Rule := Choose_Rule (State, RNG);
-      if New_Rule = Rule_None then return; end if;
+      if State.Phase /= Phase_Lineup_And_Change or else State.Rule_Draft_Pending or else State.Coins < Cost then
+         return;
+      end if;
+      if State.Locked_Permanent_Rule then
+         if Rule_Slot /= 2 or else Old_Rules (2) = Rule_None then
+            return;
+         end if;
+         if Old_Rules (2) = Rule_Astaquila and then Saved_Pre >= 0 then
+            State.Femme_Intox := Saved_Pre;
+         end if;
+         State.Active_Rules (2) := Rule_None;
+         New_Rule := Choose_Rule (State, RNG, Exclude => Old_Rules (2));
+         if New_Rule = Rule_None then
+            State.Active_Rules (2) := Old_Rules (2);
+            State.Femme_Intox := Saved_Intox;
+            return;
+         end if;
+         if Old_Rules (2) = Rule_Astaquila then
+            State.Pre_Astaquila_Femme_Intox := -1;
+         end if;
+         State.Active_Rules (2) := New_Rule;
+         if New_Rule = Rule_Astaquila then
+            Apply_Astaquila (State);
+         end if;
+      else
+         if Old_Rules = [Rule_None, Rule_None] then
+            return;
+         end if;
+         if Has_Rule (State, Rule_Astaquila) and then Saved_Pre >= 0 then
+            Reroll_Intox := Saved_Pre;
+         end if;
+         for Attempt in 1 .. 16 loop
+            State.Active_Rules := [others => Rule_None];
+            State.Pre_Astaquila_Femme_Intox := -1;
+            State.Femme_Intox := Reroll_Intox;
+            if Dual_Rules (State.Config) then
+               Fill_Rule_Slots (State, RNG);
+            else
+               Roll_Femme_Rules (State, RNG);
+            end if;
+            exit when not Same_Rules;
+         end loop;
+         if Same_Rules then
+            State.Active_Rules := [others => Rule_None];
+            State.Pre_Astaquila_Femme_Intox := -1;
+            State.Femme_Intox := Reroll_Intox;
+            New_Rule := Choose_Rule (State, RNG, Exclude => Old_Rules (1));
+            Install_Rule (State, New_Rule);
+            if Dual_Rules (State.Config) then
+               Fill_Rule_Slots (State, RNG);
+            end if;
+         end if;
+         if State.Active_Rules = [Rule_None, Rule_None] or else Same_Rules
+           or else (Dual_Rules (State.Config)
+                    and then (State.Active_Rules (1) = Rule_None or else State.Active_Rules (2) = Rule_None))
+         then
+            State.Active_Rules := Old_Rules;
+            State.Femme_Intox := Saved_Intox;
+            State.Pre_Astaquila_Femme_Intox := Saved_Pre;
+            return;
+         end if;
+      end if;
       State.Coins := State.Coins - Cost;
-      State.Active_Rules (Rule_Slot) := New_Rule;
-      if New_Rule = Rule_Astaquila then State.Femme_Intox := State.Femme_Intox / 2; end if;
-      Apply_Lineup_Rules (State);
+      if (for some R of Old_Rules => Is_Bottle_Rule (R))
+        or else (for some R of State.Active_Rules => Is_Bottle_Rule (R))
+      then
+         State.Chemistry := (others => <>);
+         Reroll_Lineup (State, RNG);
+      end if;
       Swapped := True;
       State.Active_Clip_Id := 9;
    end Buy_Rule_Swap;
@@ -1438,13 +1607,22 @@ package body OpenReflux.Match is
    end Bribe_Skip_Round;
 
    procedure Apply_PvP_Rule_Choice
-     (State : in out Match_State; Candidate_Idx : Rule_Candidate_Index; OK : out Boolean) is
+     (State : in out Match_State; Candidate_Idx : Rule_Candidate_Index;
+      RNG : in out OpenReflux.RNG.RNG_State; OK : out Boolean) is
    begin
       OK := False;
       if not State.Config.PvP_Femme_Controlled or else not State.Rule_Draft_Pending
         or else State.Candidate_Rules (Candidate_Idx) = Rule_None then return; end if;
       Install_Rule (State, State.Candidate_Rules (Candidate_Idx));
-      State.Candidate_Rules := [others => Rule_None];
+      declare
+         Picked : constant Rule_Id := State.Candidate_Rules (Candidate_Idx);
+      begin
+         State.Candidate_Rules := [others => Rule_None];
+         if Is_Bottle_Rule (Picked) then
+            State.Chemistry := (others => <>);
+            Reroll_Lineup (State, RNG);
+         end if;
+      end;
       State.Rule_Draft_Pending := False;
       OK := True;
    end Apply_PvP_Rule_Choice;
